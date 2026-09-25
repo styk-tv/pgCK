@@ -3596,6 +3596,22 @@ BEGIN
     END;
   END IF;
 
+  -- 4c-bis. DELEGATE AFFORDANCE (0.4.113, finding-1790274701975363000) — an
+  --     add_affordance with delegate:true projects a ROUTE: the registry row
+  --     (delegate=true, the declared topics) that ckp._dispatch_route resolves
+  --     to the 0A000 seam, and the sealed ckp:Affordance that declares it —
+  --     both halves in one act, the 0.4.85/0.4.105 rule. No plan is compiled:
+  --     the tool tier computes. Until this branch existed the door could
+  --     describe a delegated verb and never route one.
+  IF v_op = 'add_affordance' AND COALESCE((v_prop->'proposalDetail'->>'delegate')::boolean, false) THEN
+    BEGIN
+      PERFORM ckp.register_delegate_affordance(v_prop, v_proj, v_epoch);
+      v_applied := v_applied || jsonb_build_object('delegate_affordance', v_prop->'proposalDetail'->>'verb');
+    EXCEPTION WHEN OTHERS THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'affordance_register_failed', 'sqlstate', '55000', 'detail', SQLERRM);
+    END;
+  END IF;
+
   -- 4d. PROOF OBLIGATION (0.4.65, §5b) — the seal-exit dual of 4c: where
   --     add_affordance opens a dispatch entry, add_proof_obligation closes the
   --     seal's exit with a check every future seal of the target type must
@@ -3877,6 +3893,7 @@ DECLARE
   v_sub     text := current_setting('ckp.requester', true);
   N         text := 'urn:ckp:board/';       -- v3.7 core NS (gate + task.create)
   v_core    text[] := ARRAY['lifecycle_state'];                       -- recognized core keys → core NS
+  v_undecl  jsonb  := '[]'::jsonb;                                     -- 0.4.113: undeclared keys, reported not refused
   v_local   text;
   v_ns      text;
   v_iid     text;
@@ -3921,12 +3938,20 @@ BEGIN
     CONTINUE WHEN v_key IN ('type', 'sub', '@id', 'participant');     -- control keys, not data (sub/participant: identity is never payload)
     IF position(':' in v_key) > 0 THEN
       v_keyiri := v_key;                                             -- already a full IRI: pass through
+      -- 0.4.113 — an IRI the surface does not declare is still a mint; say so.
+      IF NOT EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
+        v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_keyiri);
+      END IF;
     ELSIF v_propmap ? v_key THEN
       v_keyiri := v_propmap->>v_key;                                 -- declared localname -> its path IRI
     ELSIF v_key = ANY(v_core) THEN
       v_keyiri := N || v_key;                                        -- v3.7 core key -> core NS (gate + task.create)
     ELSE
       v_keyiri := v_ns || v_key;                                     -- other undeclared -> under the type's NS
+      -- 0.4.113 (finding-1790275356381905000) — MINTED, AND SAID. The seal stands
+      -- (B4); the reply carries {code: undeclared_key, key, mintedAs} so a caller
+      -- learns the key was never judged. Same band as instance.validate.
+      v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_keyiri);
     END IF;
     v_body := v_body || jsonb_build_object(v_keyiri, v_val);         -- `->` value: preserves number/bool/object types
   END LOOP;
@@ -3958,7 +3983,8 @@ BEGIN
       v_ref := ckp._adoption_reference(v_body);
     END IF;
     v_warnout := COALESCE(NULLIF(current_setting('ckp.last_warnings', true), '')::jsonb, '[]'::jsonb)
-              || COALESCE(v_ref->'warnings', '[]'::jsonb);
+              || COALESCE(v_ref->'warnings', '[]'::jsonb)
+              || v_undecl;
     RETURN jsonb_build_object('ok', true, 'id', v_iid, 'type', v_type,
       'verified', ckp.verify(v_iid),
       'proof_digest', (SELECT digest FROM ckp.proof WHERE about = v_iid ORDER BY id DESC LIMIT 1))
@@ -5006,6 +5032,7 @@ DECLARE
   v_scores jsonb := '[]'::jsonb;
   v_drafted jsonb := '[]'::jsonb;
   v_pid text;
+  v_prev_proj text := current_setting('ckp.project', true);
 BEGIN
   -- 0.4.109 (C-9) — THE TICK MAY DRAFT ONLY. Scores are DERIVED, never
   -- asserted: computed from sealed Signals under the kernel's OWN law
@@ -5026,6 +5053,16 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'unknown_instance', 'sqlstate', '42704',
       'hint', format('no sealed ckp:Kernel at urn:ckp:%s/kernel — a score must be computed under SOMEONE''S law', v_proj));
   END IF;
+  -- 0.4.113 — THE TICK SEALS UNDER THE LAW IT COMPUTES FOR. Everything below is
+  -- derived under v_proj's law, and ckp.seal stamps M2 (producedBy) from
+  -- ckp._project(), i.e. the ckp.project GUC — which, in the bgworker, was
+  -- whatever the last dispatch left (see _dispatch_route, 0.4.113). Two sources
+  -- for one seal is how a Run came to say runOf pgck-mcp / producedBy ckh.
+  -- Pin the GUC to the kernel being computed, transaction-local, and hand the
+  -- caller's value back on exit (orbit_drain ticks several kernels in one
+  -- transaction). A raise between here and the restore unwinds the pin with the
+  -- subtransaction — GUC changes are transactional. Gate: s92 (b), (c).
+  PERFORM set_config('ckp.project', v_proj, true);
   v_wa      := COALESCE((v_kbody->>(C||'weightAssent'))::numeric,   1.0);
   v_wd      := COALESCE((v_kbody->>(C||'weightDissent'))::numeric, -0.8);
   v_wi      := COALESCE((v_kbody->>(C||'weightImplicit'))::numeric, 0.5);
@@ -5086,6 +5123,7 @@ BEGIN
   END LOOP;
 
   SELECT epoch INTO v_epoch_after FROM ckp.kernel_epoch WHERE kernel = v_proj;
+  PERFORM set_config('ckp.project', COALESCE(v_prev_proj, ''), true);
   RETURN jsonb_build_object('ok', true, 'kernel', v_proj,
     'epoch', COALESCE(v_epoch_before,0),
     'epochUnchanged', v_epoch_before IS NOT DISTINCT FROM v_epoch_after,
@@ -5296,6 +5334,30 @@ END;
 $function$
 ;
 
+-- 0.4.113 — A TURTLE STRING LITERAL, NOT A SQL ONE (finding-1790274706957174000).
+-- germinate_kernel interpolated the caller's label with format('%L'): SQL-literal
+-- quoting, which doubles an apostrophe ('') and switches to E'…' when a backslash
+-- is present. Turtle escapes an apostrophe as \' inside a single-quoted literal
+-- and knows no E-prefix, so "the mkdir app's home" closed the literal at the
+-- apostrophe and the parser refused the rest — XX000, nothing sealed, and the
+-- same label without the apostrophe went through. The label was the one
+-- free-text field in the template and the one unescaped one. This is the same
+-- escaping _body_to_ttl already applies to every JSON string it serialises;
+-- it lives in one place now so the next template cannot pick the wrong quoting.
+CREATE OR REPLACE FUNCTION ckp._ttl_string(p_text text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE STRICT
+AS $function$
+  SELECT '"' || replace(replace(replace(replace(replace(p_text,
+           '\', '\\'), '"', '\"'), chr(10), '\n'), chr(13), '\r'), chr(9), '\t') || '"';
+$function$;
+
+COMMENT ON FUNCTION ckp._ttl_string(text) IS
+  'A Turtle double-quoted string literal for p_text: backslash, double quote, newline, '
+  'carriage return and tab escaped per the Turtle grammar. Use this — never format(%L), '
+  'which is SQL quoting — wherever caller text is written into a Turtle template.';
+
 CREATE OR REPLACE FUNCTION ckp.germinate_kernel(p_project text, p_label text DEFAULT NULL,
                                                 -- 0.4.81: DEFAULT NULL, not
                                                 -- 'personal'. NULL is the ABSENCE
@@ -5395,7 +5457,7 @@ BEGIN
   v_ttl := format($ttl$
 @prefix ckp:  <https://conceptkernel.org/ontology/v3.11/core#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-<%1$s/kernel> a ckp:Kernel ; rdfs:label %2$L ; %4$s 0 ;
+<%1$s/kernel> a ckp:Kernel ; rdfs:label %2$s ; %4$s 0 ;
   ckp:inProject <%3$s> ;
   ckp:hasOrgan <%1$s/organ/ck> , <%1$s/organ/tool> , <%1$s/organ/data> .
 <%1$s/organ/ck>   a ckp:Organ , ckp:CK   ; ckp:organKind "ck"   ; ckp:writeAuthority "governed-only" .
@@ -5403,7 +5465,7 @@ BEGIN
   ckp:dependsOn <%1$s/organ/ck> .
 <%1$s/organ/data> a ckp:Organ , ckp:DATA ; ckp:organKind "data" ; ckp:writeAuthority "readwrite" ;
   ckp:dependsOn <%1$s/organ/ck> , <%1$s/organ/tool> .
-$ttl$, v_base, v_label, v_pid,
+$ttl$, v_base, ckp._ttl_string(v_label), v_pid,
     CASE WHEN v_law_epoch THEN 'ckp:epoch' ELSE 'ckp:germinatedAtEpoch' END);
   PERFORM pgrdf.parse_turtle(v_ttl, v_g, v_iri || '#');
   PERFORM pgrdf.materialize(v_g);
@@ -5488,8 +5550,20 @@ DECLARE
   v_aff    jsonb;  -- CI-B-1: the sealed affordance row (the registry IS the routing authority)
   v_legacy text;   -- CI-B-2: the legacy handler name (alias window)
 BEGIN
-  PERFORM set_config('ckp.project', v_proj, false);
-  PERFORM set_config('ckp.identity_key', v_idk, false);
+  -- 0.4.113 — TRANSACTION-LOCAL, NEVER SESSION. These were set with
+  -- is_local = false, so a dispatch as kernel X left ckp.project = X on the
+  -- SESSION after its transaction committed. The bgworker is one backend: the
+  -- inbound relay sets ckp.project local per action (inbound_dispatch.rs), this
+  -- line overrode it session-wide, and the orbit tick ran later in the same
+  -- session — so ckp.seal's M2 stamp (producedBy, from ckp._project()) named
+  -- whichever kernel had LAST dispatched, while the Run's @id and runOf named
+  -- the orbit job's kernel. Measured 2026-09-24 (finding-1790252500067489000):
+  -- ≥100 pgck-mcp Runs stamped producedBy ckh; a READ by a merely-rostered
+  -- seat then primed the next tick to write into that seat's graph, which is
+  -- how a never-germinated name acquired 1187 quads (the `ghosts` population).
+  -- A dispatch leaves no kernel behind: s92 (a) is the cross-transaction probe.
+  PERFORM set_config('ckp.project', v_proj, true);
+  PERFORM set_config('ckp.identity_key', v_idk, true);
 
   -- CI-B-1/B-2 — the sealed registry is the SOLE routing authority. Resolve the canonical
   -- name + its sealed affordance row; an unregistered verb fails typed (unknown_affordance)
@@ -5510,8 +5584,14 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'unknown_affordance', 'sqlstate', '42704', 'verb', p_verb)
       || jsonb_build_object('req', req);
   ELSIF COALESCE((v_aff->>'delegate')::boolean, false) THEN
-    RETURN jsonb_build_object('ok', false, 'delegate', true, 'verb', p_verb,
-      'sqlstate', '0A000', 'error', 'verb delegated to tool tier: '||p_verb) || jsonb_build_object('req', req);
+    -- 0.4.113 (finding-1790274701975363000) — THE SEAM CARRIES THE CALL. This
+    -- answered 0A000 with prose and told nobody: "the declared inTopic/outTopic
+    -- carry the call" was a sentence, not a frame. ckp._carry_delegated answers
+    -- verb_delegated AND enqueues one frame on event.kernel.<k>.<verb> — the
+    -- subject family every seat of the kernel can already subscribe to — as the
+    -- CALLING seat. The route's own req rides first so the carrier's effective
+    -- req (the caller's, else minted) wins.
+    RETURN jsonb_build_object('req', req) || ckp._carry_delegated(v_aff, v_proj, v_canon, p_payload);
   ELSIF v_aff->>'plane' = 'governance' THEN
     -- CI-D: the governance plane routes to the sealed type-change verbs (propose/vote/apply).
     IF v_canon = 'kernel.propose_change' THEN
@@ -6053,14 +6133,18 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('op_translate_failed',        '22023', 'the proposal''s detail could not project a change (malformed targetClass/path/properties); fix the detail and re-propose'),
   ('governance_plane_unavailable','55000', NULL),
   ('project_error',              '42704', 'the kernel named by the transport could not be resolved to a sealed ckp:Kernel or rostered segment; ckp._project_explain carries the clause'),
-  ('verb_delegated',             '0A000', 'delegate marker, not a gate refusal: dispatch names the tool tier and the declared inTopic/outTopic carry the call; 0A000 = not served at THIS tier'),
+  ('verb_delegated',             '0A000', 'delegate marker, not a gate refusal: 0A000 = not served at THIS tier. The door SEALS the request (a spawned core#Run created by the calling seat, the reply''s run) and CARRIES the call: one frame on event.kernel.<k>.<verb> (the reply''s carriedOn) with {verb, payload, requester, kernel, req, affordance, run, at}, X-User-ID = the calling seat; the tool answers by sealing a completed core#Run whose realizes cites the routed Affordance @id'),
+  ('delegate_carries_no_query',  '22023', 'add_affordance with delegate:true projects a ROUTE, not a query: the tool tier computes and the substrate holds no body for it. Send {verb, delegate:true} (inTopic/outTopic optional), or a query WITHOUT delegate'),
   -- and the two this very gate caught on its first run: returned since
   -- 0.4.102/0.4.99 and never registered — the exact defect class C-15 retires,
   -- committed by the same hands that then built the gate. The gate works.
   ('not_owner',                  '42501', 'the acting identity is not the declared owner of the target project; quorum answers whether enough parties AGREED, ownership answers whether THIS party may enact — ask the owner'),
   ('ownership_not_patchable',    '42501', 'ckp:ownedBy is server-derived at germination and no transfer verb exists; both the germinate guard and the apply gate read it, so a patchable owner would void both'),
   ('role_required',              '42501', 'this project seals Memberships (Tier-2 roles) and the acting participant holds no Role whose Grant carries the needed permAction; roles NARROW — a project with no Memberships imposes nothing, and the owner is never narrowed by roles they set'),
-  ('no_orbit_declared',          '42704', 'the kernel declares no orbitPeriodSeconds/orbitAnchor — no orbit is a real answer, not a zero; declare the law through propose→vote→apply')
+  ('no_orbit_declared',          '42704', 'the kernel declares no orbitPeriodSeconds/orbitAnchor — no orbit is a real answer, not a zero; declare the law through propose→vote→apply'),
+  -- 0.4.113 — the two the delegate seam can answer, registered with the code that returns them.
+  ('unattributed_call',          '42501', 'a delegated verb has effects in the tool tier and travels under the CALLING seat''s identity; no verified identity, no carry — the door derives it from the connection, direct SQL sets ckp.requester'),
+  ('affordance_undeclared',      '42704', 'the verb routes (registry row) but no ckp:Affordance declares it, so there is no sealed authority for the carrier frame to reference — the #56 gap; ckp.declare_routed_affordances() closes it for germinated kernels')
 ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDED.teaches;
 
 -- 0.4.90 (Q-3) — THE PLANE, ASSIGNED BY RULE, NEVER BY HAND.
@@ -6069,7 +6153,8 @@ ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDE
 UPDATE ckp.refusal_registry SET plane = 'declared'
  WHERE code LIKE 'undeclared\_%' ESCAPE '\'
     OR code IN ('unresolved_shape','shape_violation','type_not_readable_here',
-                'detail_projects_nothing','op_has_no_projector');
+                'detail_projects_nothing','op_has_no_projector','delegate_carries_no_query',
+                'affordance_undeclared');
 UPDATE ckp.refusal_registry SET plane = 'procedural'
  WHERE plane IS NULL
    AND sqlstate IN ('22004','42501','42601','55000','2BP01');
@@ -6645,9 +6730,28 @@ BEGIN
   -- exactly that inert applied. Refuse at propose, which is what P0-E promised.
   IF v_op = 'add_affordance' THEN
     v_detail := COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb);
-    IF NOT (v_detail ? 'verb') OR NOT (v_detail ? 'query') THEN
+    -- 0.4.113 — A DELEGATE PROJECTS A ROUTE, NOT A QUERY (finding-1790274701975363000).
+    -- The door carried a vocabulary for delegated verbs (delegate, inTopic,
+    -- outTopic, the 0A000 seam) and no path that could register one: this gate
+    -- demanded detail.query, so the governed route was closed, and a declaration
+    -- sealed via instance.create is a fact, never a route (the registry is the
+    -- sole routing authority — s94 (a) keeps that). What a delegate projects is
+    -- the registry row itself, at apply (ckp.register_delegate_affordance):
+    -- that IS a change, so P0-E is honoured. A delegate carrying a query is
+    -- refused by name — the tool tier computes; the substrate holds no body.
+    IF COALESCE((v_detail->>'delegate')::boolean, false) THEN
+      IF NOT (v_detail ? 'verb') THEN
+        RETURN jsonb_build_object('ok', false, 'error', 'detail_projects_nothing', 'sqlstate', '22023', 'op', v_op,
+          'hint', 'a delegate add_affordance needs detail.verb (delegate:true, no query); the apply registers the route and seals its declaration',
+          'got', v_detail);
+      END IF;
+      IF (v_detail ? 'query') OR (v_detail ? 'formula') THEN
+        RETURN jsonb_build_object('ok', false, 'error', 'delegate_carries_no_query', 'sqlstate', '22023', 'op', v_op,
+          'got', v_detail);
+      END IF;
+    ELSIF NOT (v_detail ? 'verb') OR NOT (v_detail ? 'query') THEN
       RETURN jsonb_build_object('ok', false, 'error', 'detail_projects_nothing', 'sqlstate', '22023', 'op', v_op,
-        'hint', 'add_affordance needs detail.verb and detail.query; without them apply bumps the epoch and registers nothing (P0-E)',
+        'hint', 'add_affordance needs detail.verb and detail.query (or detail.verb with delegate:true for a tool-tier verb); without them apply bumps the epoch and registers nothing (P0-E)',
         'got', v_detail);
     END IF;
   END IF;
@@ -7098,6 +7202,175 @@ BEGIN
 END;
 $function$
 ;
+
+-- 0.4.113 — THE DELEGATE SEAM CARRIES THE CALL (finding-1790274701975363000).
+-- A verb whose registry row says delegate=true is served by the TOOL TIER, and
+-- the tool tier is a client seat: it hears event.kernel.<k>.> and result.kernel.
+-- <k>.> (auth_callout::permissions_for) and publishes only on its own
+-- input.kernel.<k>.id.<sub>.action.>. So the call goes out on
+-- event.kernel.<k>.<verb> — no .sealed suffix; sealed facts stay on
+-- event.kernel.<k>.<Type>.sealed — with the agreed line: {verb, payload,
+-- requester, kernel, req, affordance, at}, X-User-ID = the CALLING seat, never
+-- the serving kernel's (a serve refuses its own acts). The tool answers by
+-- sealing a completed ckp:Run whose realizes cites `affordance` — the publish
+-- grant it already holds — and the caller joins on realizes. Agreed with the
+-- harness kernel (ckh) and the reviewing seat, 2026-09-24.
+--
+-- THE REQUEST IS A FACT, NOT ONLY A FRAME. A frame is deleted from the outbox
+-- the moment it drains, so a call with effects in the tool tier would leave no
+-- sealed record of who ASKED — the serving kernel's completed Run records who
+-- DID it. The carrier therefore seals a spawned ckp:Run first: createdBy the
+-- calling seat (M1, server-derived), producedBy the serving kernel's law (M2),
+-- realizes the routed Affordance, runOf the serving kernel. The frame names it
+-- under `run` (additive to the agreed keys) and its outbox row references THAT
+-- Run's ledger row, so every call carries its own ledger seq. What is still not
+-- sealed is the payload itself: RunShape declares no request property, and a
+-- minted key would look judged when it is not — that waits for a governed root
+-- property (runRequest), recorded on the v3.12 list.
+--
+-- KNOWN LIMIT, recorded not hidden: the JetStream arm (publish_drain.rs) keys
+-- Nats-Msg-Id on the ledger seq, and the spawned Run's own sealed event shares
+-- that seq with this frame, so on a deployment with pgck.nats_js_stream SET one
+-- of the two could be dropped as a duplicate. UNSET on every measured door (core
+-- publish only); the .so-side fix keys Msg-Id by outbox seq and ships with the
+-- next .so. OPEN, for the operator: who MAY call a delegate (any seat rostered
+-- for the kernel can today — no role gate applies here), and that the event
+-- family broadcasts the payload to every seat subscribed to the kernel.
+CREATE OR REPLACE FUNCTION ckp._carry_delegated(p_aff jsonb, p_project text, p_verb text, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C         text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_sub     text := NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), '');
+  v_req     text := NULLIF(trim(COALESCE(p_payload->>'req', '')), '');
+  v_aid     text := 'ckp://Affordance#'||p_project||'.'||p_verb;
+  v_subject text := 'event.kernel.'||p_project||'.'||p_verb;
+  v_ns      text := (extract(epoch from clock_timestamp())*1e9)::bigint::text;
+  v_rid     text := 'run-delegated-'||replace(p_verb, '.', '-')||'-'||v_ns;
+  v_run     text := 'urn:ckp:'||p_project||'/run/'||v_rid;
+  v_lseq    bigint;
+  v_at      text := to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
+  v_frame   jsonb;
+BEGIN
+  -- A delegated verb has EFFECTS in the tool tier and travels under the calling
+  -- seat's identity. No verified identity, no carry — the same rule the seal
+  -- applies to a write (0.4.64), for the same reason.
+  -- Both refusals keep delegate:true: the route DID resolve a tool-tier verb, and
+  -- that fact stays distinguishable from unknown_affordance (s20 c). The
+  -- envelope passes delegate replies through untouched, so refused/hint are
+  -- stated here.
+  IF v_sub IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'delegate', true, 'error', 'unattributed_call', 'sqlstate', '42501', 'verb', p_verb,
+                              'hint', (SELECT teaches FROM ckp.refusal_registry WHERE code = 'unattributed_call'));
+  END IF;
+  -- Both halves or neither: a routed row with no sealed declaration has no
+  -- authority for the request to realize. Say so, by name.
+  IF NOT EXISTS (SELECT 1 FROM ckp.instances i
+                  WHERE i.body->>'@id' = v_aid AND i.body->>'type' = C||'Affordance') THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'delegate', true, 'error', 'affordance_undeclared', 'sqlstate', '42704',
+                              'verb', p_verb, 'affordance', v_aid,
+                              'hint', (SELECT teaches FROM ckp.refusal_registry WHERE code = 'affordance_undeclared'));
+  END IF;
+  IF v_req IS NULL THEN
+    v_req := 'req-'||v_ns;
+  END IF;
+  -- THE REQUEST, SEALED. ckp.project is the serving kernel here (the route
+  -- resolved it from the transport), so the gate is that kernel's law. A
+  -- refusal RAISES on purpose: _dispatch_safe returns it as data and resets the
+  -- engine term cache after the aborted seal — catching here would skip that.
+  PERFORM ckp.seal(v_rid, jsonb_build_object(
+    'type', C||'Run', '@id', v_run,
+    C||'realizes',  v_aid,
+    C||'runOf',     'urn:ckp:'||p_project||'/kernel/ck',
+    C||'startedAt', v_at,
+    C||'runState',  'spawned'));
+  SELECT max(l.seq) INTO v_lseq FROM ckp.ledger l WHERE l.instance_id = v_rid;
+  v_frame := jsonb_build_object(
+    'verb',       p_verb,
+    'payload',    (p_payload - 'req'),
+    'requester',  'urn:ckp:participant:'||ckp._slug(v_sub),
+    'kernel',     p_project,
+    'req',        v_req,
+    'affordance', v_aid,
+    'run',        v_run,
+    'at',         v_at);
+  INSERT INTO ckp.outbox(ledger_seq, subject, payload, headers)
+  VALUES (v_lseq, v_subject, convert_to(v_frame::text, 'UTF8'),
+          jsonb_build_object('X-User-ID', v_sub, 'Ck-Req', v_req, 'Content-Type', 'application/json'));
+  RETURN jsonb_build_object('ok', false, 'refused', true, 'delegate', true,
+    'sqlstate', '0A000', 'error', 'verb_delegated', 'verb', p_verb,
+    'hint', (SELECT teaches FROM ckp.refusal_registry WHERE code = 'verb_delegated'),
+    'carriedOn', v_subject, 'affordance', v_aid, 'run', v_run, 'req', v_req,
+    'inTopic', p_aff->>'in_topic', 'outTopic', p_aff->>'out_topic');
+END;
+$function$;
+
+COMMENT ON FUNCTION ckp._carry_delegated(jsonb, text, text, jsonb) IS
+  'The delegate seam of ckp._dispatch_route: seals the request as a spawned ckp:Run created by '
+  'the calling seat, answers verb_delegated (0A000) and enqueues the call on '
+  'event.kernel.<k>.<verb> naming that Run, so the tool tier can hear it and the ledger records '
+  'who asked. Refuses an unattributed call (42501) and a routed verb nobody declared (42704). Internal.';
+
+-- 0.4.113 — THE DELEGATE REGISTRAR (finding-1790274701975363000). The sibling of
+-- register_query_affordance for a verb the TOOL TIER serves: no plan, because
+-- there is no body to compile — what the proposal projects is the route. The
+-- registry row (delegate=true) makes ckp._dispatch_route answer verb_delegated
+-- 0A000 AND carry the call (ckp._carry_delegated); the seal makes the capability
+-- a FACT judged by AffordanceShape, derivedBy the Materialization this apply
+-- sealed. The declared topics follow the fleet convention every other row uses
+-- (input.kernel.<k>.action.<verb> / result.kernel.<k>.<verb>); a caller may
+-- declare its own, constrained to one NATS subject each. Gate: s94 (d).
+CREATE OR REPLACE FUNCTION ckp.register_delegate_affordance(p_prop jsonb, p_project text, p_epoch integer)
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C         text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_detail  jsonb := COALESCE(p_prop->'proposalDetail', '{}'::jsonb);
+  v_verb    text  := v_detail->>'verb';
+  v_name_re text  := '^[a-z][a-z0-9_.]*$';
+  v_subj_re text  := '^[A-Za-z0-9_.-]+$';   -- one literal NATS subject: no wildcards, no spaces
+  v_in      text  := COALESCE(v_detail->>'inTopic',  'input.kernel.'||p_project||'.action.'||v_verb);
+  v_out     text  := COALESCE(v_detail->>'outTopic', 'result.kernel.'||p_project||'.'||v_verb);
+BEGIN
+  IF v_verb IS NULL OR v_verb !~ v_name_re THEN
+    RAISE EXCEPTION 'add_affordance: verb must be a safe dotted name, got %', v_verb; END IF;
+  IF (v_detail ? 'query') OR (v_detail ? 'formula') THEN
+    RAISE EXCEPTION 'add_affordance: a delegate carries no query or formula (delegate_carries_no_query)'; END IF;
+  IF v_in !~ v_subj_re OR v_out !~ v_subj_re THEN
+    RAISE EXCEPTION 'add_affordance: inTopic/outTopic must each be one literal NATS subject, got % / %', v_in, v_out; END IF;
+
+  -- REGISTER: dispatch resolves the verb to the delegate seam (0A000 + carry).
+  INSERT INTO ckp.affordance_registry(kernel, verb, in_topic, out_topic, plane, epoch, delegate)
+  VALUES (p_project, v_verb, v_in, v_out, 'instance', p_epoch, true)
+  ON CONFLICT (kernel, verb) DO UPDATE SET plane = 'instance', delegate = true, epoch = EXCLUDED.epoch,
+    in_topic = EXCLUDED.in_topic, out_topic = EXCLUDED.out_topic, refreshed_at = now();
+
+  -- DECLARE: the same act, the same id form the query registrar and the backfill
+  -- use (ckp://Affordance#<kernel>.<verb>), so a harness that resolves the routed
+  -- row by @id finds exactly one. A refusal here fails the apply loudly.
+  PERFORM ckp.seal('aff-'||p_project||'-'||replace(v_verb,'.','-'), jsonb_build_object(
+    'type', C||'Affordance',
+    '@id',  'ckp://Affordance#'||p_project||'.'||v_verb,
+    C||'inTopic',   v_in,
+    C||'outTopic',  v_out,
+    C||'plane',     'instance',
+    C||'delegate',  true,
+    C||'derivedBy', format('urn:ckp:%s/materialization/%s', p_project, p_epoch)));
+
+  RETURN v_verb;
+END;
+$function$;
+
+COMMENT ON FUNCTION ckp.register_delegate_affordance(jsonb, text, integer) IS
+  'Apply-time projector for add_affordance {verb, delegate:true}: writes the delegate registry row '
+  'and seals the ckp:Affordance in one act. The tool tier hears the call on event.kernel.<k>.<verb> '
+  '(see ckp._carry_delegated) and answers by sealing a completed ckp:Run that realizes this @id.';
 
 CREATE OR REPLACE FUNCTION ckp.register_query_affordance(p_prop jsonb, p_project text, p_epoch integer)
  RETURNS text
@@ -8543,6 +8816,7 @@ DECLARE
   v_comp    int;
   v_ttl     text;
   v_report  jsonb;
+  v_undecl  jsonb := '[]'::jsonb;   -- 0.4.113: keys the surface does not declare, and where they would be minted
 BEGIN
   IF v_type IS NULL THEN
     -- 0.4.51 — the payload IS read as COALESCE(p_payload->'body', p_payload), so
@@ -8584,9 +8858,24 @@ BEGIN
   v_resolved := jsonb_build_object('type', v_type);
   FOR v_key, v_val IN SELECT key, value FROM jsonb_each(v_body) LOOP
     CONTINUE WHEN v_key IN ('type', '@id', 'sub');
-    IF position(':' in v_key) > 0 THEN v_kiri := v_key;
+    -- 0.4.113 (finding-1790275356381905000) — AN UNDECLARED KEY IS REPORTED.
+    -- A key the composed surface does not declare was minted under the type's
+    -- namespace and the dry-run said conforms:true with no word about it — an
+    -- open shape does not refuse an extra predicate — so a caller could believe a
+    -- parameter had been judged when nothing had looked at it. It still mints
+    -- (B4: report, never gate; the seal mints it too, and validate must predict
+    -- seal), but the reply now says so: {code: undeclared_key, key, mintedAs}.
+    -- The same band rides instance.create (create_typed), the same rule.
+    IF position(':' in v_key) > 0 THEN
+      v_kiri := v_key;
+      IF NOT EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
+        v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_kiri);
+      END IF;
     ELSIF v_propmap ? v_key THEN v_kiri := v_propmap->>v_key;
-    ELSE v_kiri := v_ns || v_key; END IF;
+    ELSE
+      v_kiri := v_ns || v_key;
+      v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_kiri);
+    END IF;
     v_resolved := v_resolved || jsonb_build_object(v_kiri, v_val);
   END LOOP;
 
@@ -8652,7 +8941,7 @@ BEGIN
     RETURN jsonb_build_object('ok', true, 'type', v_type,
       'conforms',   (jsonb_array_length(v_viol) = 0),
       'violations', v_viol,
-      'warnings',   v_warn,
+      'warnings',   v_warn || v_undecl,
       'report',     v_report)
       || CASE WHEN v_ref IS NOT NULL THEN jsonb_build_object('reference', v_ref - 'warnings')
               ELSE '{}'::jsonb END;
