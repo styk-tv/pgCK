@@ -20,6 +20,13 @@
 --   s95  finding-1790275356381905000 — validate and create minted undeclared keys
 --        silently; both now report {code: undeclared_key, key, mintedAs} (B4).
 --
+--   s96  found by THIS release's own upgrade gate — the closing floor pass,
+--        ckp._enforce_internal_floor(), never hardened FUNCTIONS: a function new in
+--        an upgrade kept PUBLIC EXECUTE (callable by ck_participant past the door),
+--        its upgrader as owner, and possibly SECURITY INVOKER. Fresh installs were
+--        right (the completeness file's Ring-1 loop); upgrades were not. The pass
+--        now hardens every off-floor ckp function and re-pins the door.
+--
 -- NOT HERE: finding-1790275058888880000 (module.place) needs an operator scope the
 -- door does not have; it is a SECURITY-spec item first.
 --
@@ -37,6 +44,79 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
 ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDED.teaches;
 UPDATE ckp.refusal_registry SET plane = 'declared'   WHERE code IN ('delegate_carries_no_query','affordance_undeclared');
 UPDATE ckp.refusal_registry SET plane = 'procedural' WHERE code = 'unattributed_call';
+
+CREATE OR REPLACE PROCEDURE ckp._enforce_internal_floor()
+ LANGUAGE plpgsql
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $procedure$
+BEGIN
+  -- Single idempotent statement set: applies to EVERY table/sequence currently in
+  -- schema ckp (config + dictionary now; instances/ledger/proof/outbox after
+  -- bootstrap; plans after CI-C-4). No PUBLIC; ck_substrate is the operating role.
+  REVOKE ALL ON ALL TABLES    IN SCHEMA ckp FROM PUBLIC;
+  REVOKE ALL ON ALL SEQUENCES IN SCHEMA ckp FROM PUBLIC;
+  GRANT  ALL ON ALL TABLES    IN SCHEMA ckp TO ck_substrate;
+  GRANT  ALL ON ALL SEQUENCES IN SCHEMA ckp TO ck_substrate;
+  -- Schema USAGE for the operating roles (measured missing from zero,
+  -- 2026-08-08): the ring-1 definer set runs as ck_substrate and resolves
+  -- ckp.* by name, and the outbox drain connects as ck_drainer — without
+  -- USAGE both die on a FRESH install ('permission denied for schema ckp')
+  -- while every long-lived bench works, because its grants predate the
+  -- completeness file. The completeness pass grants ckp USAGE to
+  -- ck_participant only; these two were only ever granted by hand.
+  GRANT  USAGE ON SCHEMA ckp TO ck_substrate;
+  GRANT  USAGE ON SCHEMA ckp TO ck_drainer;
+  -- PROCEDURES (measured 2026-08-10, B2): 'ALL FUNCTIONS' does not cover
+  -- procedures, so boot/import_module/load_kernel/bootstrap_kernel kept
+  -- default PUBLIC EXECUTE on every route — mitigated only accidentally by
+  -- their pg_read_file superuser gate. Revoke PUBLIC (explicit role grants
+  -- survive a PUBLIC revoke untouched); ck_substrate keeps EXECUTE.
+  REVOKE ALL ON ALL PROCEDURES IN SCHEMA ckp FROM PUBLIC;
+  REVOKE ALL ON ALL PROCEDURES IN SCHEMA ckp FROM ck_participant;
+  GRANT  EXECUTE ON ALL PROCEDURES IN SCHEMA ckp TO ck_substrate;
+
+  -- 0.4.113 — FUNCTIONS TOO (s96). Every migration closes by calling this pass
+  -- and saying it "re-asserts owner + REVOKE-from-PUBLIC over everything in
+  -- ckp". For FUNCTIONS it did neither: only the fresh-install completeness
+  -- file's Ring-1 loop hardens them. So a function NEW in an upgrade arrived
+  -- owned by whoever ran ALTER EXTENSION, possibly SECURITY INVOKER, with
+  -- PostgreSQL's default PUBLIC EXECUTE — callable by ck_participant past the
+  -- one door. Measured on the 0.4.113 upgrade gate (three functions open) and
+  -- NOT on the fresh install of the same version. This mirrors the completeness
+  -- file's §3/§4 for functions, touching only what is OFF the floor, so on an
+  -- already-hardened install (and at runtime, from bootstrap_kernel) the loop
+  -- finds nothing and needs no privilege it does not already have.
+  DECLARE p record;
+  BEGIN
+    FOR p IN
+      SELECT pr.oid FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace
+       WHERE n.nspname = 'ckp' AND pr.prokind = 'f'
+         AND (pg_get_userbyid(pr.proowner) <> 'ck_substrate'
+              OR NOT pr.prosecdef
+              OR NOT COALESCE(pr.proconfig @> ARRAY['search_path=ckp, public, pg_temp'], false))
+    LOOP
+      EXECUTE format('ALTER FUNCTION %s OWNER TO ck_substrate', p.oid::regprocedure);
+      EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = ckp, public, pg_temp', p.oid::regprocedure);
+    END LOOP;
+    IF EXISTS (SELECT 1 FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace
+                WHERE n.nspname = 'ckp' AND pr.prokind = 'f'
+                  AND (has_function_privilege('public', pr.oid, 'execute')
+                       OR (pr.proname <> 'dispatch' AND has_function_privilege('ck_participant', pr.oid, 'execute')))) THEN
+      REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ckp FROM PUBLIC;
+      REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ckp FROM ck_participant;
+      GRANT  EXECUTE ON ALL FUNCTIONS IN SCHEMA ckp TO ck_substrate;
+      -- the door, re-pinned exactly: every ckp.dispatch overload, nothing else.
+      FOR p IN
+        SELECT pr.oid FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace
+         WHERE n.nspname = 'ckp' AND pr.proname = 'dispatch' AND pr.prokind = 'f'
+      LOOP
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO ck_participant', p.oid::regprocedure);
+      END LOOP;
+    END IF;
+  END;
+END;
+$procedure$
+;
 
 -- 0.4.113 — A TURTLE STRING LITERAL, NOT A SQL ONE (finding-1790274706957174000).
 -- germinate_kernel interpolated the caller's label with format('%L'): SQL-literal
@@ -1795,12 +1875,6 @@ END;
 $function$
 ;
 
--- Any function NEW in this version has never been covered by the Ring-1 floor.
--- The closing pass re-asserts owner + REVOKE-from-PUBLIC over everything in ckp,
--- which is the only thing standing between a new SECURITY DEFINER function and
--- PUBLIC EXECUTE — the defect B2 found when `ALL FUNCTIONS` never covered
--- procedures and four routes kept PUBLIC EXECUTE on every upgrade.
-CALL ckp._enforce_internal_floor();
 COMMENT ON FUNCTION ckp._ttl_string(text) IS
   'A Turtle double-quoted string literal for p_text: backslash, double quote, newline, '
   'carriage return and tab escaped per the Turtle grammar. Use this — never format(%L), '
@@ -1815,6 +1889,9 @@ COMMENT ON FUNCTION ckp.register_delegate_affordance(jsonb, text, integer) IS
   'and seals the ckp:Affordance in one act. The tool tier hears the call on event.kernel.<k>.<verb> '
   '(see ckp._carry_delegated) and answers by sealing a completed ckp:Run that realizes this @id.';
 
--- Three functions are NEW in this version and have never been covered by the
--- Ring-1 floor; the closing pass re-asserts owner + REVOKE-from-PUBLIC over ckp.
+-- Any function NEW in this version has never been covered by the Ring-1 floor.
+-- The closing pass re-asserts owner + REVOKE-from-PUBLIC over everything in ckp,
+-- which is the only thing standing between a new SECURITY DEFINER function and
+-- PUBLIC EXECUTE — the defect B2 found when `ALL FUNCTIONS` never covered
+-- procedures and four routes kept PUBLIC EXECUTE on every upgrade.
 CALL ckp._enforce_internal_floor();

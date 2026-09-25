@@ -456,6 +456,46 @@ BEGIN
   REVOKE ALL ON ALL PROCEDURES IN SCHEMA ckp FROM PUBLIC;
   REVOKE ALL ON ALL PROCEDURES IN SCHEMA ckp FROM ck_participant;
   GRANT  EXECUTE ON ALL PROCEDURES IN SCHEMA ckp TO ck_substrate;
+
+  -- 0.4.113 — FUNCTIONS TOO (s96). Every migration closes by calling this pass
+  -- and saying it "re-asserts owner + REVOKE-from-PUBLIC over everything in
+  -- ckp". For FUNCTIONS it did neither: only the fresh-install completeness
+  -- file's Ring-1 loop hardens them. So a function NEW in an upgrade arrived
+  -- owned by whoever ran ALTER EXTENSION, possibly SECURITY INVOKER, with
+  -- PostgreSQL's default PUBLIC EXECUTE — callable by ck_participant past the
+  -- one door. Measured on the 0.4.113 upgrade gate (three functions open) and
+  -- NOT on the fresh install of the same version. This mirrors the completeness
+  -- file's §3/§4 for functions, touching only what is OFF the floor, so on an
+  -- already-hardened install (and at runtime, from bootstrap_kernel) the loop
+  -- finds nothing and needs no privilege it does not already have.
+  DECLARE p record;
+  BEGIN
+    FOR p IN
+      SELECT pr.oid FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace
+       WHERE n.nspname = 'ckp' AND pr.prokind = 'f'
+         AND (pg_get_userbyid(pr.proowner) <> 'ck_substrate'
+              OR NOT pr.prosecdef
+              OR NOT COALESCE(pr.proconfig @> ARRAY['search_path=ckp, public, pg_temp'], false))
+    LOOP
+      EXECUTE format('ALTER FUNCTION %s OWNER TO ck_substrate', p.oid::regprocedure);
+      EXECUTE format('ALTER FUNCTION %s SECURITY DEFINER SET search_path = ckp, public, pg_temp', p.oid::regprocedure);
+    END LOOP;
+    IF EXISTS (SELECT 1 FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace
+                WHERE n.nspname = 'ckp' AND pr.prokind = 'f'
+                  AND (has_function_privilege('public', pr.oid, 'execute')
+                       OR (pr.proname <> 'dispatch' AND has_function_privilege('ck_participant', pr.oid, 'execute')))) THEN
+      REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ckp FROM PUBLIC;
+      REVOKE ALL ON ALL FUNCTIONS IN SCHEMA ckp FROM ck_participant;
+      GRANT  EXECUTE ON ALL FUNCTIONS IN SCHEMA ckp TO ck_substrate;
+      -- the door, re-pinned exactly: every ckp.dispatch overload, nothing else.
+      FOR p IN
+        SELECT pr.oid FROM pg_proc pr JOIN pg_namespace n ON n.oid = pr.pronamespace
+         WHERE n.nspname = 'ckp' AND pr.proname = 'dispatch' AND pr.prokind = 'f'
+      LOOP
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO ck_participant', p.oid::regprocedure);
+      END LOOP;
+    END IF;
+  END;
 END;
 $procedure$
 ;
