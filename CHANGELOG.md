@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.5.1 — in progress
+## 0.5.1 — 2026-12-29
 
 **Layout**
 
