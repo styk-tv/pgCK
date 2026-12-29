@@ -96,9 +96,13 @@ static PGCK_OIDC_AUDIENCE: pgrx::GucSetting<Option<std::ffi::CString>> =
 
 // Keys on the user's own machine (0.5.2). The same rule as the realm: a public key DOCUMENT,
 // never a URL. The audience is this door's host name, so a token for one door fails at another.
-// Both are needed; either one missing means local tokens are not accepted.
+// It is needed beside the keys; without it local tokens are not accepted. The keys come in the
+// setting, or in a file the user's machine writes (0.5.3), or both.
 #[cfg(feature = "nats-client")]
 static PGCK_LOCAL_JWKS: pgrx::GucSetting<Option<std::ffi::CString>> =
+    pgrx::GucSetting::<Option<std::ffi::CString>>::new(None);
+#[cfg(feature = "nats-client")]
+static PGCK_LOCAL_JWKS_FILE: pgrx::GucSetting<Option<std::ffi::CString>> =
     pgrx::GucSetting::<Option<std::ffi::CString>>::new(None);
 #[cfg(feature = "nats-client")]
 static PGCK_LOCAL_AUDIENCE: pgrx::GucSetting<Option<std::ffi::CString>> =
@@ -210,10 +214,16 @@ pub(crate) fn oidc_auth_config() -> Option<&'static crate::jwt_verify::AuthConfi
                     AuthConfig::local(&jwks, &audience)
                 })
             })();
-            match (realm, local) {
-                (Some(realm), Some(local)) => Some(realm.and(local)),
-                (one, other) => one.or(other),
-            }
+            let filed = (|| {
+                let path = setting(&PGCK_LOCAL_JWKS_FILE)?;
+                let audience = setting(&PGCK_LOCAL_AUDIENCE)?;
+                log!("pgck: local keys are also read from {path}, at each login that needs them");
+                AuthConfig::local_file(path.into(), &audience).ok()
+            })();
+            [realm, local, filed]
+                .into_iter()
+                .flatten()
+                .reduce(AuthConfig::and)
         })
         .as_ref()
 }
@@ -481,6 +491,15 @@ pub extern "C-unwind" fn _PG_init() {
             &PGCK_LOCAL_JWKS,
             pgrx::GucContext::Sighup,
             pgrx::GucFlags::default(),
+        );
+        pgrx::GucRegistry::define_string_guc(
+            c"pgck.local_jwks_file",
+            c"A file with more public keys of users' own machines (JWKS document)",
+            c"Read whenever a local token names a key that is not in pgck.local_jwks, so a key \
+              can be added or removed without a restart. It need not exist yet.",
+            &PGCK_LOCAL_JWKS_FILE,
+            pgrx::GucContext::Sighup,
+            pgrx::GucFlags::SUPERUSER_ONLY,
         );
         pgrx::GucRegistry::define_string_guc(
             c"pgck.local_audience",

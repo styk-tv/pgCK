@@ -64,7 +64,7 @@ ck-artifacts:
 
 # ---- release tests ---------------------------------------------------------------
 
-# The governed SQL suite (s4…s97), in its own throwaway stack.
+# The governed SQL suite (s4…s98), in its own throwaway stack.
 smoke-s4: pgrdf-fetch (builder ext)
     CK_EXT_DIR="{{ext}}" tools/smoke-s4.sh
 

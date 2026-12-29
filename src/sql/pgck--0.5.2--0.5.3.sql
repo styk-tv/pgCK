@@ -3,8 +3,10 @@
 -- A workspace remembers what was decided: decision.record and decision.recall, answered with
 -- kernel.vote under the kernel's own rule.
 --
--- The law gains ckp:Decision. A database keeps its loaded core until ckp.boot() runs again;
--- until then decision.record answers law_without_decisions.
+-- A workspace is who acts, and the chat it acted from is a label (ckp:session).
+--
+-- The law gains both. A database keeps its loaded core until ckp.boot() runs again; until
+-- then decision.record answers law_without_decisions.
 
 -- 0.5.3 — a workspace's decisions, found without reading every record.
 CREATE INDEX IF NOT EXISTS instances_decisions_idx ON ckp.instances
@@ -260,6 +262,121 @@ BEGIN
   -- is computed HERE, once, rather than depended on at validate time.
   PERFORM pgrdf.materialize(v_comp);
   RETURN v_comp;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._derived_stamps(p_subj text, p_type text, p_project text, p_participant text, p_shapes_graph integer)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  N     text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_ep  int;
+  v_shp text;
+  v_giri text;
+  v_out jsonb := '{}'::jsonb;
+BEGIN
+  IF p_subj IS NULL OR p_type IS NULL THEN RETURN '{}'::jsonb; END IF;
+
+  -- 0.4.79 -- M2 IS NOT OPTIONAL. producedBy names the kernel whose law governs
+  -- this fact. With no kernel named this built 'urn:ckp:'||NULL||'/kernel/ck',
+  -- and before clause 0 it built urn:ckp:demo/kernel/ck -- a jurisdiction that
+  -- was never germinated. A fact governed by nobody is worse than a refused one.
+  IF p_project IS NULL OR btrim(p_project) = '' THEN
+    RAISE EXCEPTION 'ckp.seal: no kernel named, so this fact cannot carry M2 (producedBy) -- and a fact must say whose law governs it. The law IS loaded and readable: surface.declared, surface.typecheck and instance.validate all answer core-only. To seal, name your kernel: SELECT set_config(''ckp.project'', ''<your-kernel>'', true), or germinate one. (Until 0.4.79 this silently landed in the project ''demo'', whose kernel graph is empty.)';
+  END IF;
+
+  -- producedBy — the kernel that processed this instance. Server-derived.
+  v_out := v_out || jsonb_build_object(N||'producedBy', 'urn:ckp:'||p_project||'/kernel/ck');
+
+  -- createdBy — the resolved participant. Never from the payload; the caller's
+  -- own claim was stripped before this ran.
+  IF p_participant IS NOT NULL THEN
+    v_out := v_out || jsonb_build_object(N||'createdBy', p_participant);
+  END IF;
+
+  -- 0.4.107 (C-7) — onBehalfOf, SERVER-DERIVED, ABSENCE IS THE SIGNAL. When an
+  -- agent's verified connection acts for a participant, the trusted ingress
+  -- sets ckp.on_behalf_of beside ckp.requester (exactly as it sets requester:
+  -- from the verified connection, never the payload — a body carrying its own
+  -- claim had it stripped before this ran). Present ⇒ an Agent sealed on that
+  -- participant's behalf; absent ⇒ the participant acted directly. The two
+  -- must stay distinguishable, so a value equal to the actor itself is NOT
+  -- stamped — "on behalf of myself" is acting directly, and stamping it would
+  -- erase the distinction the property exists to carry.
+  DECLARE v_obo text := NULLIF(trim(COALESCE(current_setting('ckp.on_behalf_of', true), '')), '');
+  BEGIN
+    IF v_obo IS NOT NULL THEN
+      -- urn_normalise, matching createdBy's own derivation two lines up — one
+      -- normaliser for both identity stamps, or the same person diverges into
+      -- two IRIs the moment their name carries an edge character.
+      v_obo := 'urn:ckp:participant:'||ckp.urn_normalise(v_obo);
+      IF v_obo IS DISTINCT FROM p_participant THEN
+        v_out := v_out || jsonb_build_object(N||'onBehalfOf', v_obo);
+      END IF;
+    END IF;
+  END;
+
+  -- 0.5.3 — session: which chat of the workspace it was. A label for people to find the
+  -- conversation again. Nothing is allowed or refused because of it.
+  IF ckp._session() IS NOT NULL THEN
+    v_out := v_out || jsonb_build_object(N||'session', ckp._session());
+  END IF;
+
+  -- sealedAtEpoch — the producing kernel's epoch at seal. Carried as a JSON
+  -- number so a re-projection of the stored body yields xsd:integer, which is
+  -- what InstanceShape declares.
+  SELECT epoch INTO v_ep FROM ckp.kernel_epoch WHERE kernel = p_project;
+  v_out := v_out || jsonb_build_object(N||'sealedAtEpoch', to_jsonb(COALESCE(v_ep,0)));
+
+  -- conformsToShape — the declared shape that targets this type, resolved from the
+  -- same graph the gate validates against. Absent => omitted rather than invented.
+  IF p_shapes_graph IS NOT NULL THEN
+    SELECT iri INTO v_giri FROM pgrdf._pgrdf_graphs WHERE graph_id = p_shapes_graph;
+    SELECT j->>'s' INTO v_shp FROM pgrdf.sparql(format($q$
+        PREFIX sh: <http://www.w3.org/ns/shacl#>
+        SELECT ?s WHERE { GRAPH <%s> { ?s sh:targetClass <%s> } } LIMIT 1
+      $q$, v_giri, p_type)) j;
+    IF v_shp IS NOT NULL THEN
+      v_out := v_out || jsonb_build_object(N||'conformsToShape', v_shp);
+    END IF;
+  END IF;
+  RETURN v_out;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._stamps_to_ttl(p_subj text, p_stamps jsonb)
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  N     text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_ttl text := '';
+BEGIN
+  IF p_subj IS NULL OR p_stamps IS NULL OR p_stamps = '{}'::jsonb THEN RETURN ''; END IF;
+
+  IF p_stamps ? (N||'producedBy') THEN
+    v_ttl := v_ttl || '<'||p_subj||'> <'||N||'producedBy> <'||(p_stamps->>(N||'producedBy'))||'> .'||chr(10);
+  END IF;
+  IF p_stamps ? (N||'createdBy') THEN
+    v_ttl := v_ttl || '<'||p_subj||'> <'||N||'createdBy> <'||(p_stamps->>(N||'createdBy'))||'> .'||chr(10);
+  END IF;
+  IF p_stamps ? (N||'session') THEN
+    v_ttl := v_ttl || '<'||p_subj||'> <'||N||'session> "'||(p_stamps->>(N||'session'))||'" .'||chr(10);
+  END IF;
+  IF p_stamps ? (N||'sealedAtEpoch') THEN
+    v_ttl := v_ttl || '<'||p_subj||'> <'||N||'sealedAtEpoch> '||(p_stamps->>(N||'sealedAtEpoch'))||' .'||chr(10);
+  END IF;
+  IF p_stamps ? (N||'conformsToShape') THEN
+    v_ttl := v_ttl || '<'||p_subj||'> <'||N||'conformsToShape> <'||(p_stamps->>(N||'conformsToShape'))||'> .'||chr(10);
+  END IF;
+  RETURN v_ttl;
 END;
 $function$
 ;
@@ -1120,6 +1237,100 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp.ledger_to_outbox()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_body JSONB;
+  v_proj TEXT;
+BEGIN
+  SELECT body INTO v_body FROM ckp.instances WHERE id = NEW.instance_id;
+  IF v_body IS NULL THEN
+    -- ledger row without a matching instance row should not happen
+    -- (ckp.seal() inserts instance before ledger); skip rather than fail
+    RETURN NEW;
+  END IF;
+
+  -- The producing kernel comes from the SEALED producedBy stamp
+  -- (urn:ckp:<project>/kernel/ck) -- substrate-derived and unforgeable -- not
+  -- from session state, which by trigger time may belong to another caller.
+  v_proj := NULLIF(regexp_replace(
+              COALESCE(v_body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy',''),
+              '^urn:ckp:(.*)/kernel/ck$', '\1'), '');
+  IF v_proj IS NULL OR v_proj = v_body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' THEN
+    v_proj := ckp._project();
+  END IF;
+
+  INSERT INTO ckp.outbox(ledger_seq, subject, payload, headers)
+  VALUES (
+    NEW.seq,
+    ckp.compute_publish_subject(v_body->>'type', v_proj),
+    convert_to(v_body::text, 'UTF8'),
+    jsonb_build_object(
+      'Ck-Seq',        NEW.seq::text,
+      'Content-Type',  'application/json'
+    )
+    -- F4 (msg.by): stamp the server-attributed sender `by` so peers (kernels, web bots, users) see
+    -- who-said-what WITHOUT the client asserting it. `created_by` derives from the VERIFIED
+    -- ckp.requester (F-A), never a client field — so `by` is un-forgeable.
+    -- `by` reads the DERIVED core stamp first. It keyed only on the v3.8-era
+    -- board property, which 5 instances carry against 73 with core createdBy --
+    -- so after the 0.4.44 identity work the header was absent on virtually
+    -- everything, and a subscriber could not tell who said what. Board form
+    -- kept as the legacy fallback.
+    || CASE WHEN v_body ? 'https://conceptkernel.org/ontology/v3.11/core#createdBy'
+            -- 0.5.3: with the session, so a chat can tell its own writes from those of the
+            -- next chat in the same workspace. It is then the connection's full name.
+            THEN jsonb_build_object('by', concat_ws('_', v_body->>'https://conceptkernel.org/ontology/v3.11/core#createdBy',
+                                                         v_body->>'https://conceptkernel.org/ontology/v3.11/core#session'))
+            WHEN v_body ? 'urn:ckp:board/created_by'
+            THEN jsonb_build_object('by', v_body->>'urn:ckp:board/created_by')
+            ELSE '{}'::jsonb END
+  );
+
+  RETURN NEW;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._identity(p_connection text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE(substring(p_connection from '^(local-[a-z0-9-]+)_[A-Za-z0-9-]+$'), p_connection);
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._session()
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT NULLIF(substring(c from length(r) + 2), '')
+    FROM (SELECT current_setting('ckp.connection', true) AS c, current_setting('ckp.requester', true) AS r) x
+   WHERE r <> '' AND left(c, length(r) + 1) = r||'_';
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._arrival()
+ RETURNS ckp.arrivals
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT a FROM ckp.arrivals a
+   WHERE a.participant = ckp._me()
+      OR (ckp._session() IS NOT NULL AND a.participant = 'urn:ckp:participant:'||current_setting('ckp.connection', true))
+   ORDER BY a.conflict IS NULL LIMIT 1;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._agreement(p_about text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1582,6 +1793,107 @@ AS $function$
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp.arrive(p_sub text, p_kind text, p_person text, p_kernel text, p_repository text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C          text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_known    text;
+  v_conflict jsonb;
+  v_created  boolean := false;
+  v_error    text;
+  v_res      jsonb;
+  v_me       text := ckp._identity(p_sub);
+  v_session  text := 'urn:ckp:participant:'||p_sub;
+BEGIN
+  IF p_kernel IS NOT NULL AND p_repository IS NOT NULL THEN
+    SELECT a.repository INTO v_known FROM ckp.arrivals a
+     WHERE a.kernel = p_kernel AND a.repository IS NOT NULL AND a.conflict IS NULL
+     ORDER BY a.first_seen LIMIT 1;
+    IF v_known <> p_repository THEN
+      v_conflict := jsonb_build_object('repository', v_known, 'use', ckp._slug(p_repository));
+    END IF;
+  END IF;
+
+  -- All sessions of a workspace share its row. One that uses a taken name gets its own, under
+  -- the full name with the "_", which no identity has.
+  INSERT INTO ckp.arrivals AS a (participant, kind, person, kernel, repository, conflict)
+  VALUES (CASE WHEN v_conflict IS NOT NULL AND v_me <> p_sub THEN v_session ELSE ckp._participant(v_me) END,
+          p_kind, ckp._participant(p_person), p_kernel, p_repository, v_conflict)
+  ON CONFLICT (participant) DO UPDATE SET
+    kind = EXCLUDED.kind, person = EXCLUDED.person, kernel = EXCLUDED.kernel,
+    repository = COALESCE(EXCLUDED.repository, a.repository), conflict = EXCLUDED.conflict,
+    created = false, error = NULL, last_seen = now();
+  IF v_conflict IS NULL AND v_me <> p_sub THEN
+    DELETE FROM ckp.arrivals WHERE participant = v_session;
+  END IF;
+
+  IF p_kind = 'bot' AND p_kernel IS NOT NULL AND v_conflict IS NULL
+     AND NOT EXISTS (SELECT 1 FROM ckp.instances
+                      WHERE body->>'@id' = 'urn:ckp:'||p_kernel||'/kernel' AND body->>'type' = C||'Kernel') THEN
+    BEGIN
+      PERFORM set_config('ckp.requester', v_me, true);
+      PERFORM set_config('ckp.connection', p_sub, true);
+      PERFORM set_config('ckp.project', p_kernel, true);
+      IF pgrdf.graph_id('urn:ckp:'||p_kernel||'/kernel/ck') IS NOT NULL
+         AND EXISTS (SELECT 1 FROM pgrdf.sparql(format(
+               'SELECT ?s WHERE { GRAPH <urn:ckp:%s/kernel/ck> { ?s ?p ?o } } LIMIT 1', p_kernel))) THEN
+        -- Germination clears this graph. Someone filled it from inside the database, so
+        -- replacing it is their decision, not a side effect of connecting.
+        v_error := format('kernel graph %s already holds data that was loaded directly into the database. Germinate it explicitly with kernel.germinate to replace that data.', p_kernel);
+      ELSE
+        v_res := ckp.germinate_kernel(p_kernel, p_kernel, NULL, 'bot');
+        v_created := COALESCE((v_res->>'ok')::boolean, false);
+        IF NOT v_created THEN v_error := v_res->>'error'; END IF;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_created := false;
+      v_error := SQLERRM;
+      IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+    END;
+    UPDATE ckp.arrivals SET created = v_created, error = v_error WHERE participant = ckp._participant(v_me);
+  END IF;
+
+  RETURN jsonb_strip_nulls(jsonb_build_object('kind', p_kind, 'kernel', p_kernel,
+    'created', v_created, 'conflict', v_conflict, 'error', v_error));
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._enter(p_verb text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_a   ckp.arrivals;
+  v_sub text := current_setting('ckp.requester', true);
+BEGIN
+  IF ckp._identity(v_sub) <> v_sub THEN
+    PERFORM set_config('ckp.connection', v_sub, true), set_config('ckp.requester', ckp._identity(v_sub), true);
+  END IF;
+  v_a := ckp._arrival();
+  IF v_a.participant IS NULL THEN RETURN NULL; END IF;
+  IF v_a.kind = 'bot' AND v_a.person IS NOT NULL
+     AND COALESCE(current_setting('ckp.on_behalf_of', true), '') = '' THEN
+    PERFORM set_config('ckp.on_behalf_of', substring(v_a.person from length('urn:ckp:participant:') + 1), true);
+  END IF;
+  IF v_a.conflict IS NOT NULL AND p_verb <> 'authority.mine' THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000',
+      'error', 'workspace_name_taken', 'kernel', v_a.kernel,
+      'repository', v_a.conflict->>'repository', 'use', v_a.conflict->>'use',
+      'hint', format('kernel %s belongs to %s. Connect again as workspace %s.',
+                     v_a.kernel, v_a.conflict->>'repository', v_a.conflict->>'use'));
+  END IF;
+  RETURN NULL;
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._arrival_report(p_project text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1596,8 +1908,8 @@ DECLARE
   v_new    boolean;
   v_mine   boolean;
 BEGIN
-  SELECT * INTO v_a FROM ckp.arrivals WHERE participant = ckp._me();
-  SELECT w.voice INTO v_voice FROM ckp._voice(ckp._me(), p_project) w;
+  v_a := ckp._arrival();
+  SELECT w.voice INTO v_voice FROM ckp._voice(COALESCE(v_a.participant, ckp._me()), p_project) w;
   -- 0.5.3: read from the kernel itself. A client opens several connections at once, and the
   -- flag on its arrival was gone before it could ask.
   SELECT true, body->>(C||'createdBy') = ckp._me() AND ts_created > now() - interval '10 minutes'
@@ -1607,7 +1919,8 @@ BEGIN
   v_exists := COALESCE(v_exists, false);
   v_mine := COALESCE(v_a.kernel = p_project, false);
   RETURN jsonb_build_object(
-    'you', jsonb_build_object('kind', v_a.kind, 'voice', v_voice, 'person', v_a.person),
+    'you', jsonb_build_object('kind', v_a.kind, 'voice', v_voice, 'person', v_a.person,
+      'identity', CASE WHEN v_a.conflict IS NULL THEN ckp._me() END, 'session', ckp._session()),
     'kernel', jsonb_build_object(
       'name', p_project, 'exists', v_exists,
       'created', CASE WHEN NOT v_exists THEN NULL WHEN v_new THEN 'now' ELSE 'earlier' END,
@@ -1853,7 +2166,8 @@ BEGIN
     -- stamp, and a client that could assert it would forge the agent/direct
     -- distinction the property exists to carry. Absence is the signal, so a
     -- stripped claim leaves exactly the honest state: acted directly.
-    N||'onBehalfOf'
+    N||'onBehalfOf',
+    N||'session'
   ];
 
   -- 0.4.107 (C-6) — MEMBERSHIPS ARE OWNER-SETTABLE. A Membership is the
@@ -1940,8 +2254,9 @@ BEGIN
       BEGIN
         SELECT body INTO v_old FROM ckp.instances WHERE id = p_instance_id AND body->>'type' = v_type;
         IF v_old ? (N||'createdBy') AND v_old->(N||'retiredAtEpoch') IS NOT DISTINCT FROM p_body->(N||'retiredAtEpoch') THEN
-          v_stamps := (v_stamps - (N||'onBehalfOf')) || jsonb_strip_nulls(jsonb_build_object(
-            N||'createdBy', v_old->(N||'createdBy'), N||'onBehalfOf', v_old->(N||'onBehalfOf')));
+          v_stamps := (v_stamps - ARRAY[N||'onBehalfOf', N||'session']) || jsonb_strip_nulls(jsonb_build_object(
+            N||'createdBy', v_old->(N||'createdBy'), N||'onBehalfOf', v_old->(N||'onBehalfOf'),
+            N||'session', v_old->(N||'session')));
           p_body := p_body || jsonb_strip_nulls(jsonb_build_object(N||'participant', v_old->(N||'participant')));
         END IF;
       END;

@@ -161,7 +161,7 @@ The local loop runs in Docker. On a Mac that is [Colima](https://github.com/abio
 just up          # start pgck-dev, building first if needed
 just build       # after a change: build, deliver, reload pgck-dev
 just psql        # psql into pgck-dev
-just smoke-s4    # governed suite (s4…s97), in its own throwaway stack
+just smoke-s4    # governed suite (s4…s98), in its own throwaway stack
 just smoke-s34   # fresh-install gate (CREATE EXTENSION from zero)
 just test-login  # Rust tests of the login and message path
 just test-door   # a complete throwaway door on 127.0.0.1:8787, checked over its websocket

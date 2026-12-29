@@ -44,6 +44,7 @@ services:
       - -cpgck.nats_account_seed=${DOOR_ACCOUNT_SEED:?set by tools/test-door.sh}
       - -cpgck.admit_anonymous=off
       - -cpgck.local_jwks=${DOOR_LOCAL_JWKS:?set by tools/test-door.sh}
+      - -cpgck.local_jwks_file=/keys/local-jwks.json
       - -cpgck.local_audience=127.0.0.1:8787
       - -cpgck.oidc_jwks=${DOOR_REALM_JWKS:?set by tools/test-door.sh}
       - -cpgck.oidc_issuer=https://realm.test
@@ -52,6 +53,7 @@ services:
       - data:/var/lib/postgresql
       - ${DOOR_EXT_DIR:?set by tools/test-door.sh}:/ext:ro
       - ../../ontology:/ontology:ro
+      - ${DOOR_KEYS_DIR:?set by tools/test-door.sh}:/keys:ro
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       test: [CMD, pg_isready, -h, 127.0.0.1, -U, pgck, -d, pgck]

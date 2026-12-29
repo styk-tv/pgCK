@@ -13,6 +13,7 @@ cd "$(dirname "$0")/.."
 export DOCKER_CONTEXT="${DOCKER_CONTEXT:-colima}"
 STATE="$PWD/src/target/door"
 export DOOR_EXT_DIR="$STATE/ext"
+export DOOR_KEYS_DIR="$STATE/public"
 export CKLIB_DIR="${CKLIB_DIR:-$(cd .. && pwd)/CK.Lib.Js}"
 mode="${1:-check}"; shift || true
 
@@ -24,7 +25,7 @@ down() { [ ! -f "$STATE/door.env" ] || stack down -v >/dev/null 2>&1 || true; }
 [ -f src/target/ext/lib/pgrdf.so ] || just pgrdf-fetch
 
 # Its own folder, so a later build does not change files under a running door.
-mkdir -p "$DOOR_EXT_DIR"
+mkdir -p "$DOOR_EXT_DIR" "$DOOR_KEYS_DIR"
 just builder "$DOOR_EXT_DIR" >"$STATE/build.log" 2>&1 || { tail -30 "$STATE/build.log"; echo "door FAIL: build" >&2; exit 1; }
 cp src/target/ext/lib/pgrdf.so "$DOOR_EXT_DIR/lib/"
 cp src/target/ext/share/extension/pgrdf* "$DOOR_EXT_DIR/share/extension/"

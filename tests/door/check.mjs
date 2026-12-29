@@ -4,10 +4,11 @@
 //
 // Kernel names carry a random part, so it can be run again on the same door.
 import crypto from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const DOOR = '127.0.0.1:8787';
+const CORE = 'https://conceptkernel.org/ontology/v3.11/core#';
 const dir = process.argv[2];
 const key = (f) => JSON.parse(readFileSync(join(dir, f), 'utf8'));
 const [ann, bob, realm] = ['local.json', 'local2.json', 'realm.json'].map(key);
@@ -23,7 +24,7 @@ function sign(k, claims, kid = k.kid) {
   return `${text}.${sig.toString('base64url')}`;
 }
 const bot = (k, workspace, tool, repository, more = {}) => sign(k, {
-  iss: 'urn:ckp:local', aud: DOOR, kind: 'bot', sub: `local-${k.kid}-${workspace}-${tool}`,
+  iss: 'urn:ckp:local', aud: DOOR, kind: 'bot', sub: `local-${k.kid}-${workspace}_${tool}`,
   person: `local-${k.kid}`, workspace, repository, ...more });
 const person = (k, more = {}) => sign(k, { iss: 'urn:ckp:local', aud: DOOR, kind: 'human', sub: `local-${k.kid}`, ...more });
 
@@ -50,7 +51,8 @@ async function connect(token) {
         const body = buf.subarray(end + 2, end + 2 + size);
         buf = buf.subarray(end + 4 + size);
         const trace = /Trace-Id: ?(\S+)/i.exec(body.subarray(0, head).toString())?.[1];
-        const msg = { subject: a[0], trace, data: JSON.parse(body.subarray(head).toString() || 'null') };
+        const by = /^by: ?(\S+)/im.exec(body.subarray(0, head).toString())?.[1];
+        const msg = { subject: a[0], trace, by, data: JSON.parse(body.subarray(head).toString() || 'null') };
         c.got.push(msg);
         c.waiting.get(trace)?.(msg.data);
         continue;
@@ -126,9 +128,25 @@ await Promise.all([
   refused('a person name that is not the key\'s', person(ann, { sub: `local-${bob.kid}` })),
   refused('a bot that names another person', bot(ann, K, 'x', undefined, { person: `local-${bob.kid}` })),
   refused('a bot without a workspace', bot(ann, undefined, 'x')),
+  refused('a bot that signs as another workspace', bot(ann, K, 'x', undefined, { sub: `local-${ann.kid}-pgck_x` })),
+  refused('a bot that does not say which chat it is', bot(ann, K, 'x', undefined, { sub: `local-${ann.kid}-${K}` })),
   refused('a token that does not say who holds it', person(ann, { kind: undefined })),
   refused('a realm token that claims a local name', sign(realm, { iss: 'https://realm.test', aud: 'pgck', sub: `local-${ann.kid}` })),
 ]);
+
+await check('a key written to the key file works without a restart, and stops when it is removed', async () => {
+  const k = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
+  k.kid = crypto.randomBytes(8).toString('hex');
+  const file = join(dir, 'public', 'local-jwks.json');
+  const give = (keys) => { writeFileSync(`${file}.new`, JSON.stringify({ keys })); renameSync(`${file}.new`, file); };
+  const letIn = async () => { try { (await connect(person(k))).close(); return true; } catch { return false; } };
+  const until = async (want) => { const t = Date.now(); while (await letIn() !== want) { must(Date.now() - t < 60_000, `still ${!want} after 60 s`); await sleep(250); } return Date.now() - t; };
+  must(!await letIn(), 'it was let in before the door had the key');
+  give([{ kty: k.kty, crv: k.crv, x: k.x, kid: k.kid }]);
+  const on = await until(true);
+  give([]);
+  console.log(`        accepted after ${on} ms, refused again after ${await until(false)} ms`);
+});
 
 let one, two;
 await check('a new workspace connects, and its kernel is there on its first call', async () => {
@@ -138,12 +156,20 @@ await check('a new workspace connects, and its kernel is there on its first call
   must(r.kernel?.exists && r.kernel.created === 'now' && r.kernel.agreement === 'bot', r);
   must(r.kernel.owner === `urn:ckp:participant:local-${ann.kid}`, r.kernel);
   must(r.you?.kind === 'bot' && r.you.voice === `kernel:${K}` && r.you.person === r.kernel.owner, r.you);
+  must(r.you.identity === `${r.kernel.owner}-${K}` && r.you.session === 'claude', r.you);
   console.log(`        connected, created and answered in ${Date.now() - t} ms`);
 });
-await check('its second tool is the same voice in the same kernel', async () => {
+await check('its second tool is the same identity, in a session of its own', async () => {
   two = await connect(bot(ann, K, 'codex', `check/${K}`));
   const r = await two.call(K, 'authority.mine');
-  must(r.kernel?.created === 'earlier' && r.you.voice === `kernel:${K}`, r);
+  must(r.kernel?.created === 'now' && r.you.identity === (await one.call(K, 'authority.mine')).you.identity && r.you.session === 'codex', r);
+  one.listen(`event.kernel.${K}.>`);
+  const made = await two.call(K, 'kernel.propose_change', klass(K, 'BySecond'));
+  const { instance } = await one.call(K, 'instance.get', { id: made.proposal });
+  must(instance.body[`${CORE}createdBy`] === r.you.identity && instance.body[`${CORE}session`] === 'codex', instance);
+  for (let i = 0; i < 20 && !one.got.some((m) => m.by); i++) await sleep(100);
+  const by = [...new Set(one.got.map((m) => m.by).filter(Boolean))];
+  must(by.length === 1 && by[0] === `urn:ckp:participant:${two.sub}`, `events by ${by}, wanted ${two.sub}`);
 });
 await check('connecting again creates nothing', async () => {
   const kernel = async () => JSON.stringify((await one.call(K, 'instance.get', { id: `urn:ckp:${K}/kernel` })).instance);
@@ -162,7 +188,7 @@ await check('two tools of one new workspace at once make one kernel', async () =
   const cs = await Promise.all(['a', 'b', 'c'].map((t) => connect(bot(ann, k, t, `check/${k}`))));
   const rs = await Promise.all(cs.map((c) => c.call(k, 'authority.mine')));
   must(rs.every((r) => r.kernel.exists && !r.kernel.error), rs);
-  must(rs.filter((r) => r.kernel.created === 'now').length === 1, rs.map((r) => r.kernel));
+  must(new Set(rs.map((r) => r.you.identity)).size === 1 && new Set(rs.map((r) => r.you.session)).size === 3, rs.map((r) => r.you));
 });
 await check('another repo with the same folder name is refused, then works under the free name', async () => {
   const c = await connect(bot(ann, K, 'claude-other', `else/${K}`));

@@ -18,6 +18,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use std::collections::HashMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 /// A verified participant identity, derived from a JWT that passed BOTH signature and claim checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +69,11 @@ pub fn is_kernel_name(s: &str) -> bool {
         })
 }
 
+/// A session label: 1 to 80 letters, digits and dashes.
+fn is_session(s: &str) -> bool {
+    (1..=80).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn text(claims: &serde_json::Value, key: &str) -> Option<String> {
     claims
         .get(key)
@@ -97,9 +104,14 @@ fn realm_holder(claims: &serde_json::Value) -> Holder {
 }
 
 /// The holder of a local token signed by key `kid`. The identity is tied to the key: a key
-/// signs for its own person and that person's bots, and for nobody else. Anything unclear is
-/// refused, never guessed.
+/// signs for its own person and that person's workspaces, and for nobody else. A bot's name is
+/// `local-<kid>-<workspace>_<session>`: the workspace acts, the session only says which chat it
+/// was. Anything unclear is refused, never guessed.
 fn local_holder(claims: &serde_json::Value, sub: &str, kid: &str) -> Result<Holder, VerifyError> {
+    // With a dash in it, one key's workspace could read as another key's person.
+    if !is_kernel_name(kid) || kid.contains('-') {
+        return Err(VerifyError::BadHolder);
+    }
     let me = format!("{LOCAL_SUB_PREFIX}{kid}");
     match text(claims, "kind").as_deref() {
         Some("human") if sub == me => Ok(Holder {
@@ -107,21 +119,21 @@ fn local_holder(claims: &serde_json::Value, sub: &str, kid: &str) -> Result<Hold
             ..Holder::default()
         }),
         Some("bot") => {
-            let own_bot = sub.strip_prefix(&format!("{me}-")).is_some_and(|rest| {
-                !rest.is_empty()
-                    && rest
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            });
             let person = text(claims, "person").filter(|p| *p == me);
             let kernel = text(claims, "workspace").filter(|k| is_kernel_name(k));
-            if !own_bot || person.is_none() || kernel.is_none() {
+            let (Some(person), Some(kernel)) = (person, kernel) else {
+                return Err(VerifyError::BadHolder);
+            };
+            if !sub
+                .strip_prefix(&format!("{me}-{kernel}_"))
+                .is_some_and(is_session)
+            {
                 return Err(VerifyError::BadHolder);
             }
             Ok(Holder {
                 human: false,
-                kernel,
-                person,
+                kernel: Some(kernel),
+                person: Some(person),
                 repository: text(claims, "repository").map(|r| r.to_ascii_lowercase()),
             })
         }
@@ -309,6 +321,34 @@ impl Jwks {
         Ok(Jwks { keys })
     }
 
+    /// The keys in a file on the user's machine, or why it is not used. A key takes about 150
+    /// bytes, so a file over 64 KB is not a key file. One that holds a private key is not used
+    /// at all: whoever wrote it should notice.
+    fn from_file(path: &Path) -> Result<Jwks, String> {
+        const MAX: u64 = 64 * 1024;
+        if !std::fs::metadata(path)
+            .map_err(|e| e.to_string())?
+            .is_file()
+        {
+            return Err("it is not a file".into());
+        }
+        let mut json = String::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(MAX + 1).read_to_string(&mut json))
+            .map_err(|e| e.to_string())?;
+        if json.len() as u64 > MAX {
+            return Err("it is larger than 64 KB".into());
+        }
+        let private = serde_json::from_str::<serde_json::Value>(&json)
+            .ok()
+            .and_then(|doc| doc["keys"].as_array().cloned())
+            .is_some_and(|keys| keys.iter().any(|k| k.get("d").is_some()));
+        if private {
+            return Err("it holds a private key, and only public keys belong here".into());
+        }
+        Jwks::parse(&json).map_err(|_| "it holds no Ed25519 public key".into())
+    }
+
     pub fn get(&self, kid: &str) -> Option<&VerifyingKey> {
         self.keys.get(kid)
     }
@@ -324,20 +364,14 @@ impl Jwks {
 
 /// Verify a JWT by selecting the signing key from the loaded JWKS via the token header's `kid`,
 /// then running the full [`verify_eddsa`] signature + claim checks. An unknown `kid` cannot be
-/// verified → rejected (a later increment refetches the JWKS once on a `kid` miss — SPEC.OAUTH2 §3.3).
+/// verified → rejected.
 pub fn verify_jwt(
     token: &str,
     jwks: &Jwks,
     expected: &Expected,
 ) -> Result<VerifiedIdentity, VerifyError> {
-    let h_b64 = token.split('.').next().ok_or(VerifyError::Malformed)?;
-    let header: serde_json::Value =
-        serde_json::from_slice(&b64(h_b64)?).map_err(|_| VerifyError::Malformed)?;
-    let kid = header
-        .get("kid")
-        .and_then(|v| v.as_str())
-        .ok_or(VerifyError::Malformed)?;
-    // Unknown kid: no key to verify against → reject (a later increment refetches the JWKS once).
+    let kid = &key_id(token)?;
+    // Unknown kid: no key to verify against → reject.
     let key = jwks.get(kid).ok_or(VerifyError::BadSignature)?;
     let expected = Expected {
         local_key: (expected.issuer == LOCAL_ISSUER).then_some(kid),
@@ -346,9 +380,21 @@ pub fn verify_jwt(
     verify_eddsa(token, key, &expected)
 }
 
+/// The id of the key a token says it is signed with. Nothing is verified yet.
+fn key_id(token: &str) -> Result<String, VerifyError> {
+    let head = token.split('.').next().ok_or(VerifyError::Malformed)?;
+    let head: serde_json::Value =
+        serde_json::from_slice(&b64(head)?).map_err(|_| VerifyError::Malformed)?;
+    text(&head, "kid").ok_or(VerifyError::Malformed)
+}
+
 /// One trusted signer: its public keys and what its tokens must say.
 struct Signer {
     jwks: Jwks,
+    /// More keys, in a file. It is read when a token names a key that is not in `jwks`, every
+    /// time: so a key added to the file works at the next login, a key taken out of it stops
+    /// working at the next login, and nothing is restarted.
+    file: Option<PathBuf>,
     issuer: String,
     audience: String,
     leeway_secs: i64,
@@ -378,6 +424,7 @@ impl AuthConfig {
         Ok(AuthConfig {
             realm: Some(Signer {
                 jwks: Jwks::parse(jwks_json)?,
+                file: None,
                 issuer: issuer.to_string(),
                 audience: audience.to_string(),
                 leeway_secs: 30,
@@ -388,13 +435,30 @@ impl AuthConfig {
 
     /// Trust keys held on the user's own machine. `audience` is this door's host name.
     pub fn local(jwks_json: &str, audience: &str) -> Result<AuthConfig, VerifyError> {
+        AuthConfig::local_signer(Jwks::parse(jwks_json)?, None, audience)
+    }
+
+    /// Trust the keys in a file, which need not exist yet.
+    pub fn local_file(path: PathBuf, audience: &str) -> Result<AuthConfig, VerifyError> {
+        let none = Jwks {
+            keys: HashMap::new(),
+        };
+        AuthConfig::local_signer(none, Some(path), audience)
+    }
+
+    fn local_signer(
+        jwks: Jwks,
+        file: Option<PathBuf>,
+        audience: &str,
+    ) -> Result<AuthConfig, VerifyError> {
         if audience.is_empty() {
             return Err(VerifyError::WrongAudience);
         }
         Ok(AuthConfig {
             realm: None,
             local: Some(Signer {
-                jwks: Jwks::parse(jwks_json)?,
+                jwks,
+                file,
                 issuer: LOCAL_ISSUER.to_string(),
                 audience: audience.to_string(),
                 leeway_secs: LOCAL_LEEWAY_SECS,
@@ -406,7 +470,13 @@ impl AuthConfig {
     pub fn and(self, other: AuthConfig) -> AuthConfig {
         AuthConfig {
             realm: self.realm.or(other.realm),
-            local: self.local.or(other.local),
+            local: match (self.local, other.local) {
+                (Some(a), Some(b)) => Some(Signer {
+                    file: a.file.or(b.file),
+                    ..a
+                }),
+                (a, b) => a.or(b),
+            },
         }
     }
 
@@ -428,9 +498,15 @@ impl AuthConfig {
             self.realm.as_ref()
         }
         .ok_or(VerifyError::WrongIssuer)?;
+        let more = match &signer.file {
+            Some(path) if signer.jwks.get(&key_id(token)?).is_none() => Jwks::from_file(path)
+                .map_err(|why| eprintln!("pgck: key file {} not used: {why}", path.display()))
+                .ok(),
+            _ => None,
+        };
         verify_jwt(
             token,
-            &signer.jwks,
+            more.as_ref().unwrap_or(&signer.jwks),
             &Expected {
                 issuer: &signer.issuer,
                 audience: &signer.audience,
@@ -779,7 +855,7 @@ mod tests {
     fn local_bot(kid: &str) -> serde_json::Value {
         serde_json::json!({
             "iss": LOCAL_ISSUER, "aud": DOOR, "iat": 9_000, "exp": 9_300,
-            "sub": format!("local-{kid}-pgrdf-claude"), "kind": "bot",
+            "sub": format!("local-{kid}-pgrdf_claude-code-40b30a12"), "kind": "bot",
             "person": format!("local-{kid}"), "workspace": "pgrdf",
             "repository": "Styk-TV/pgRDF"
         })
@@ -862,9 +938,26 @@ mod tests {
             VerifyError::BadHolder
         );
         assert_eq!(
-            refused(with(ok(), "sub", json!("local-bb22-pgrdf-claude"))),
+            refused(with(ok(), "sub", json!("local-bb22-pgrdf_claude"))),
             VerifyError::BadHolder
         );
+        // another workspace than the token names, no session, or not a session
+        for sub in [
+            "local-aa11-pgck_claude",
+            "local-aa11-pgrdf-more_claude",
+            "local-aa11-pgrdf",
+            "local-aa11-pgrdf-claude",
+            "local-aa11-pgrdf_",
+            "local-aa11-pgrdf_a_b",
+            "local-aa11-pgrdf_a.b",
+            &format!("local-aa11-pgrdf_{}", "x".repeat(81)),
+        ] {
+            assert_eq!(
+                refused(with(ok(), "sub", json!(sub))),
+                VerifyError::BadHolder,
+                "{sub}"
+            );
+        }
         assert_eq!(
             refused(with(ok(), "sub", json!("0b6c-uuid"))),
             VerifyError::BadHolder
@@ -922,6 +1015,55 @@ mod tests {
             cfg.verify(&mint_kid(&realm, "k1", &as_realm), 9_000),
             Err(VerifyError::BadHolder)
         );
+    }
+
+    #[test]
+    fn a_key_file_is_read_at_every_login_that_needs_it() {
+        let dir = std::env::temp_dir().join(format!("pgck-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("local-jwks.json");
+        let (fixed, filed) = (key(2), key(3));
+        let cfg = AuthConfig::local(&jwks_doc(vec![jwk(&fixed, "aa11")]), DOOR)
+            .unwrap()
+            .and(AuthConfig::local_file(path.clone(), DOOR).unwrap());
+        let login = |k, kid| {
+            cfg.verify(&mint_kid(k, kid, &local_bot(kid)), 9_000)
+                .is_ok()
+        };
+        assert!(login(&fixed, "aa11"), "no file yet, and none is needed");
+        assert!(!login(&filed, "cc33"), "a key nobody gave to the door");
+        std::fs::write(&path, jwks_doc(vec![jwk(&filed, "cc33")])).unwrap();
+        assert!(login(&filed, "cc33"), "it works at the next login");
+        assert!(login(&fixed, "aa11"), "the other key still works");
+        // the file cannot stand in for a key the door was given
+        std::fs::write(&path, jwks_doc(vec![jwk(&filed, "aa11")])).unwrap();
+        assert!(!login(&filed, "aa11"));
+        assert!(!login(&filed, "cc33"), "taken out, it stops working");
+        // a private key in it, not JSON, not a file
+        let mut private = jwk(&filed, "cc33");
+        private["d"] = serde_json::json!("secret");
+        std::fs::write(&path, jwks_doc(vec![private])).unwrap();
+        assert!(!login(&filed, "cc33"));
+        std::fs::write(&path, "{").unwrap();
+        assert!(!login(&filed, "cc33"));
+        assert_eq!(
+            Jwks::from_file(&dir).err().as_deref(),
+            Some("it is not a file")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_id_with_a_dash_cannot_pass_as_another_person() {
+        let local = key(2);
+        for kid in ["aa11-pgrdf", "AA11", "a_b"] {
+            let cfg = AuthConfig::local(&jwks_doc(vec![jwk(&local, kid)]), DOOR).unwrap();
+            assert_eq!(
+                cfg.verify(&mint_kid(&local, kid, &local_bot(kid)), 9_000),
+                Err(VerifyError::BadHolder),
+                "{kid}"
+            );
+        }
     }
 
     #[test]

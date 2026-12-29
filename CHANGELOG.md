@@ -15,8 +15,25 @@ All notable changes to `pgCK` are logged here.
   same words again are not a conflict: they answer `ok` with the same id.
 - A decision follows the kernel's agreement rule, and `kernel.vote` answers it. What you confirmed stays in
   force until you agree to replace it. An agent can ask for you with `ask`.
+- Known limit: on a door with realm logins a kernel has no named person yet, so any person who can sign in
+  there counts as its person. With local keys the key names the person.
 - `authority.mine` has a `memory` part: how many decisions there are, the latest three, and what waits for
   you.
+
+**The workspace is who acts**
+
+- With a local key, every tool and chat of a workspace is the same author. `createdBy` names the workspace, and
+  the new `ckp:session` says which chat it was. The session is a label: it comes from the verified connection,
+  a message cannot set it, and it grants nothing.
+- **Changed:** a local token's `sub` is now `local-<key id>-<workspace>_<session>`. The workspace must be the one
+  in the token, and the session is required. Tokens in the 0.5.2 form are refused. Realm logins are unchanged.
+- `authority.mine` also gives your `identity` and `session`. The `by` header of an event names the chat too, so
+  a client still recognizes its own writes.
+- `pgck.local_jwks_file` names a file with the public keys of the user's machine. A key written there works at
+  the next login and one taken out stops working at the next login, without a restart. A file that holds a
+  private key is not used.
+- A key id is lowercase letters and digits only. With a dash in it, one key's workspace could have read as
+  another key's person.
 
 **Faster**
 
@@ -34,10 +51,10 @@ All notable changes to `pgCK` are logged here.
   sends answers did not reply to the broker's pings, so the broker had dropped it.
 - The log no longer shows the password in `pgck.nats_url`. If your logs are kept, change that password.
 
-**Law:** `ckp:Decision`. After the upgrade run `CALL ckp.boot()` to load it. Until then recording a decision
-is refused with `law_without_decisions`.
+**Law:** `ckp:Decision` and `ckp:session`. After the upgrade run `CALL ckp.boot()` to load them. Until then
+recording a decision is refused with `law_without_decisions`.
 
-**Tests:** s98, and four more checks in `just test-door`.
+**Tests:** s98, more of s97, and seven more checks in `just test-door`.
 
 
 ## 0.5.2 — 2026-12-29

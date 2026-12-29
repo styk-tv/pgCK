@@ -299,6 +299,10 @@ ckp:onBehalfOf a owl:ObjectProperty ;
   rdfs:domain ckp:Instance ; rdfs:range ckp:Participant ;
   rdfs:comment "The participant an agent acted for. Present when an Agent sealed on a Participant's behalf, absent when the participant acted directly. This is how an executor writing to a kernel it does not own is attributed, rather than by a caller-supplied workspace field." .
 
+ckp:session a owl:DatatypeProperty ;
+  rdfs:domain ckp:Instance ; rdfs:range xsd:string ;
+  rdfs:comment "Which chat of the workspace sealed this instance: a label that leads a reader back to the conversation. Derived by the substrate from the verified connection, never taken from the caller. It is not an identity and grants nothing — createdBy names who acted, and that is the workspace." .
+
 ckp:preEnforcementEpoch a owl:DatatypeProperty ;
   rdfs:domain ckp:Instance ; rdfs:range xsd:integer ;
   rdfs:comment "A positive fence marker written at migration time on a row sealed before enforcement existed. Positive by design: the absence of a stamp cannot distinguish a legitimate legacy row from a stamp-path failure, so the fence asserts rather than omits, and a row carrying neither is detectable." .
@@ -879,6 +883,7 @@ ckp:InstanceShape a sh:NodeShape ;
   sh:property [ sh:path ckp:sealedAtEpoch   ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
   sh:property [ sh:path ckp:createdBy       ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:onBehalfOf      ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+  sh:property [ sh:path ckp:session         ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:producedByAffordance ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:wasGeneratedBy  ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:preEnforcementEpoch ; sh:maxCount 1 ; sh:datatype xsd:integer ] .
