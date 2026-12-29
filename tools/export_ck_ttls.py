@@ -41,13 +41,13 @@ def export_tree(source: Path, output_root: Path) -> tuple[Path, int]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Copy every Turtle file under a source tree into fixtures/WIP/ref-*/."
+        description="Copy every Turtle file under a source tree into tools/fixtures/WIP/ref-*/."
     )
     parser.add_argument("source", help="Source tree to scan for .ttl files")
     parser.add_argument(
         "--output-root",
-        default="fixtures/WIP",
-        help="Destination root (default: fixtures/WIP)",
+        default="tools/fixtures/WIP",
+        help="Destination root (default: tools/fixtures/WIP)",
     )
     args = parser.parse_args()
 

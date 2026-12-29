@@ -20,8 +20,7 @@ __pycache__/
 /compose/extensions/pgck/
 /compose/pg-data/
 /compose/dev-certs/
-/fixtures/WIP/
-/fixtures/
+/tools/fixtures/
 # local working docs/drafts; visible in the workspace, not tracked by git
 /_WIP/
 
@@ -32,17 +31,19 @@ __pycache__/
 SPEC*
 
 # Playwright local test harness (install with `npm i` when needed; never tracked)
-/node_modules/
-/package.json
-/package-lock.json
+/tests/e2e/node_modules/
+/tests/e2e/package.json
+/tests/e2e/package-lock.json
 /.playwright-mcp/
-/test-results/
-/playwright-report/
+/tests/e2e/test-results/
+/tests/e2e/playwright-report/
 # Screenshot artifacts (MCP + page.screenshot) — home is tests/e2e/screenshots/, never tracked
 /tests/e2e/screenshots/
 
 # Python virtualenvs — never track (.venv was committed by mistake; untracked 2026-06-10)
 /.venv/
+# pyenv local pin (the `pgck` virtualenv exists only on a machine that created it)
+/.python-version
 .venv-dispatcher/
 compose/extensions/pgck-natsclient/
 

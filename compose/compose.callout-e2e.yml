@@ -1,6 +1,6 @@
 # Auth-callout e2e overlay — USE WITH the base file and its own project name:
 #   docker compose -f compose.yml -f compose.callout-e2e.yml -p pgck-callout-e2e …
-# (driven by scripts/dev-callout-e2e.sh; all PGCK_E2E_* / PGCK_CALLOUT_* env
+# (driven by tools/dev-callout-e2e.sh; all PGCK_E2E_* / PGCK_CALLOUT_* env
 # values come from the per-run fixture emitter — nothing is committed).
 #
 # Adds a REAL nats-server 2.x with the auth_callout stanza (the embedded pgck
@@ -10,8 +10,8 @@ services:
   nats:
     image: docker.io/library/nats:2.12-alpine
     environment:
-      PGCK_CALLOUT_ISSUER: ${PGCK_CALLOUT_ISSUER:?run via scripts/dev-callout-e2e.sh}
-      PGCK_WORKER_PASSWORD: ${PGCK_WORKER_PASSWORD:?run via scripts/dev-callout-e2e.sh}
+      PGCK_CALLOUT_ISSUER: ${PGCK_CALLOUT_ISSUER:?run via tools/dev-callout-e2e.sh}
+      PGCK_WORKER_PASSWORD: ${PGCK_WORKER_PASSWORD:?run via tools/dev-callout-e2e.sh}
     command: ["--config", "/etc/nats/nats-server.conf"]
     ports:
       - "${PGCK_E2E_NATS_PORT:-4224}:4222"

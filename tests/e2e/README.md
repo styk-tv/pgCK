@@ -44,7 +44,8 @@ mkcert -install
 ## Installation
 
 ```bash
-# Install Node.js dependencies
+# Install Node.js dependencies (run in tests/e2e)
+cd tests/e2e
 npm install -D @playwright/test @types/node typescript
 
 # Or with yarn/pnpm
@@ -231,14 +232,15 @@ Solution: Ensure certificates are deployed to `$ENVOY_TLS_DIR/certs/`
 ### **Web server fails to start**
 
 ```
-Error: Command failed: sh -c "cd ../..; source .venv/bin/activate..."
+Error: Command failed: sh -c "cd ../..; ... pyenv exec python -m uvicorn ..."
 ```
 
-Solution: Check Python venv and pgck-web dependencies:
+Solution: Check the `pgck` pyenv virtualenv and its dependencies:
 
 ```bash
-source .venv/bin/activate
-pip install -r web/requirements.txt psycopg2-binary nats-py
+pyenv virtualenv 3.12.12 pgck   # once
+pyenv local pgck
+pyenv exec python -m pip install -r tools/requirements.txt
 ```
 
 ### **502 Bad Gateway**

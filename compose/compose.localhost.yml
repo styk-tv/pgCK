@@ -32,7 +32,7 @@
 # installed extension. Migrate real concepts forward via snapshot.bodies →
 # replay before wiping, never an in-place ext upgrade.
 #
-# After up: run scripts/pgck-root-redirect.sh so GET / → /assets/web2/, then a
+# After up: run tools/pgck-root-redirect.sh so GET / → /assets/web2/, then a
 # one-time ckp.bootstrap_kernel + ontology load (README.md §First boot).
 
 name: pgck-localhost

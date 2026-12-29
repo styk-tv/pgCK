@@ -10,9 +10,9 @@
 # A release is "in" only when update-latest-md.yml has rewritten LATEST.md.
 # SHA-keyed so parallel pushes of different tags never cross.
 #
-#   scripts/gh-watch.sh v0.2.2
-#   scripts/gh-watch.sh pgck-web/v0.2.6
-#   scripts/gh-watch.sh            # most recent local tag (git describe)
+#   tools/gh-watch.sh v0.2.2
+#   tools/gh-watch.sh pgck-web/v0.2.6
+#   tools/gh-watch.sh            # most recent local tag (git describe)
 
 set -euo pipefail
 

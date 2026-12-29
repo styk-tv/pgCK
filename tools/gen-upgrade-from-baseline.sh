@@ -12,7 +12,7 @@
 # author names which objects changed; the tool guarantees the copy is faithful.
 #
 # Usage:
-#   scripts/gen-upgrade-from-baseline.sh <out.sql> <header.txt> <start-regex>...
+#   tools/gen-upgrade-from-baseline.sh <out.sql> <header.txt> <start-regex>...
 #
 # Each <start-regex> matches the FIRST line of a definition block — either the
 # CREATE line, or a leading comment line when the comment is part of the change.

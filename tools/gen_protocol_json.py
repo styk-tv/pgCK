@@ -8,7 +8,7 @@ this script renders it to disk with default (hostname-independent) config.
 The browser's live config still arrives via window.PGCK_DISPLAY_CONFIG, so
 the static doc's subject/url fields are illustrative defaults only.
 
-Usage:  python scripts/gen_protocol_json.py
+Usage:  python tools/gen_protocol_json.py
 """
 from __future__ import annotations
 

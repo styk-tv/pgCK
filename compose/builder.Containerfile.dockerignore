@@ -8,6 +8,6 @@ compose/extensions
 compose/pg-data
 compose/pg-data-*
 compose/dev-certs
-fixtures
+tools/fixtures
 tests
 web

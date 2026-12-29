@@ -42,7 +42,7 @@ build-ext: colima-up
 
 # The -nats variant of the dev .so (features pg18,nats-client) — same content as
 # the released pgck:<ver>-pg18-nats artifact. Needed by the auth-callout e2e
-# (scripts/dev-callout-e2e.sh): the default build-ext ships embedded-nats, which
+# (tools/dev-callout-e2e.sh): the default build-ext ships embedded-nats, which
 # has no relay/callout/publish threads at all.
 build-ext-nats: colima-up
     DOCKER_CONTEXT={{docker_context}} DOCKER_BUILDKIT=1 docker build --target export \
@@ -233,7 +233,7 @@ smoke-s5: pgrdf-fetch build-ext compose-recreate
       -tc "SELECT pgck_version();"
 
 nats-wss-certs:
-    ./scripts/generate-dev-certs.sh
+    ./tools/generate-dev-certs.sh
 
 nats-wss-up: nats-wss-certs colima-up
     cd compose && DOCKER_CONTEXT={{docker_context}} docker compose -p {{compose_wss_project}} -f compose.nats-wss.yml up -d
@@ -261,7 +261,7 @@ smoke-nats-wss: nats-wss-up
 # (answers oci-germination's install-cascade NOTIFY). Separate from smoke-s4 by design:
 # s4..s33 run against the warm compose volume; s34 proves the from-zero consumer journey.
 smoke-s34:
-    DOCKER_CONTEXT={{docker_context}} bash scripts/smoke-s34-fresh-install.sh
+    DOCKER_CONTEXT={{docker_context}} bash tools/smoke-s34-fresh-install.sh
 
 browser-demo-test:
     pytest -q tests/test_web.py

@@ -95,9 +95,9 @@ A release is "in" only when `LATEST.md` advertises the new digest (Rule 2). The 
 Wait for the `chore(latest): refresh …` commit to appear on `main`, or use the helper:
 
 ```sh
-scripts/gh-watch.sh v0.2.1         # specific extension tag
-scripts/gh-watch.sh pgck-web/v0.2.4
-scripts/gh-watch.sh                # most recent local tag (git describe)
+tools/gh-watch.sh v0.2.1         # specific extension tag
+tools/gh-watch.sh pgck-web/v0.2.4
+tools/gh-watch.sh                # most recent local tag (git describe)
 ```
 
 The helper is **SHA-keyed**: it resolves `git rev-list -n1 <tag>` and filters `gh run list` by `headSha`, so two simultaneous pushes from different shells never race onto the same `--limit 1` lookup. It exits zero only after both workflow runs (initial + `update-latest-md.yml`) report success — non-zero surfaces any chain failure so a CI script, shell watcher, or agent can act on it, with a macOS notification on completion either way.
