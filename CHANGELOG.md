@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.5.2 — in progress
+## 0.5.2 — 2026-12-29
 
 **A new workspace needs no setup**
 
