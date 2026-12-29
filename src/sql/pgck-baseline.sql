@@ -3464,7 +3464,13 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'invalid_patch', 'sqlstate', '22023',
       'hint', 'set_kernel_policy needs {field, value}');
   END IF;
-  IF v_field = 'owner' THEN RETURN ckp._set_owner(p_project, v_val #>> '{}'); END IF;
+  IF v_field = 'owner' THEN
+    IF ckp._kernel_owner(p_project) IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_owner', 'kernel', p_project,
+        'hint', ckp._name_a_person(p_project, v_val #>> '{}'));
+    END IF;
+    RETURN ckp._set_owner(p_project, v_val #>> '{}');
+  END IF;
   PERFORM set_config('ckp.governed_act', 'on', true);
   v_upd := ckp.update_typed(jsonb_build_object(
              'id', 'urn:ckp:'||p_project||'/kernel',
@@ -3504,9 +3510,8 @@ BEGIN
   SELECT id, body INTO v_id, v_body FROM ckp.instances
    WHERE body->>'@id' = 'urn:ckp:project:'||p_project AND body->>'type' = C||'Project'
    ORDER BY ts_created DESC LIMIT 1;
-  IF v_body->>(C||'ownedBy') IS NULL THEN
-    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_owner', 'kernel', p_project,
-      'hint', 'this kernel has no owner on record, so nobody can hand it on');
+  IF v_body IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'unknown_kernel', 'about', p_project);
   END IF;
   PERFORM set_config('ckp.governed_act', 'on', true);
   PERFORM ckp.seal(v_id, v_body || jsonb_build_object(C||'ownedBy', p_owner));
@@ -7175,6 +7180,42 @@ AS $function$
 $function$
 ;
 
+-- 0.5.6 — how a kernel that names nobody gets its person. Everyone who has to act on it reads
+-- this one text, and p_who fills in the one who asks.
+CREATE OR REPLACE FUNCTION ckp._name_a_person(p_project text, p_who text DEFAULT NULL)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT format('kernel %s names no person yet. ', p_project)
+      || CASE WHEN ckp._kernel_owner(p_project) IS NULL
+              THEN format('Nobody owns it either, so nobody at the door can name one. It is done inside the database, with '
+                          'ckp.requester set to whoever does it: SELECT ckp._set_owner(%L, %L)',
+                          p_project, COALESCE(p_who, 'urn:ckp:participant:<id>'))
+              ELSE format('Its owner names one with kernel.propose_change {"op":"set_kernel_policy","detail":{"field":"owner","value":"%s"}}, '
+                          'and from then on only that person can hand the kernel on', COALESCE(p_who, 'urn:ckp:participant:<id>')) END;
+$function$
+;
+
+-- Told to a person whose vote does not count as the kernel's person: who they are here, in full,
+-- so that they can say it to the kernel's owner. NULL for everyone else.
+CREATE OR REPLACE FUNCTION ckp._not_its_person(p_project text, p_circle text[] DEFAULT ARRAY[]::text[])
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_build_object('you', jsonb_build_object('participant', ckp._me(), 'voice', w.voice, 'role', w.role,
+           'hint', 'this login is not the person of this kernel, so its answer does not settle anything here. '
+                || CASE WHEN ckp._kernel_person(p_project) IS NULL THEN ckp._name_a_person(p_project, ckp._me())
+                        ELSE format('Only the person kernel %s names can do that', p_project) END))
+    FROM ckp._voice(ckp._me(), p_project) w
+   WHERE w.role = 'other-person'
+     AND NOT EXISTS (SELECT 1 FROM unnest(p_circle) n CROSS JOIN LATERAL ckp._voice(ckp._me(), n) v WHERE v.role = 'person');
+$function$
+;
+
 -- Is this participant the kernel's owner, or the bot of that person's own workspace?
 CREATE OR REPLACE FUNCTION ckp._acts_for_owner(p_participant text, p_project text)
  RETURNS boolean
@@ -7191,8 +7232,8 @@ $function$
 ;
 
 -- Whose voice a participant is on a kernel, and in which role. All tools and threads of
--- one workspace are one voice. Until a kernel has a person on record, any verified person
--- may fill that role.
+-- one workspace are one voice. Only the person a kernel names is its person (0.5.6); while it
+-- names nobody, everyone who signs in is another person there.
 --
 -- A realm signs which kernel its bot speaks for. A local token is signed by a person's own
 -- key, so there the workspace is that person's claim: it is believed for kernels they own,
@@ -7214,7 +7255,7 @@ BEGIN
   IF v_a.kind = 'human' THEN
     v_person := ckp._kernel_person(p_project);
     voice := 'person:'||substring(p_participant from length(P) + 1);
-    role  := CASE WHEN v_person IS NULL OR v_person = p_participant THEN 'person' ELSE 'other-person' END;
+    role  := CASE WHEN v_person = p_participant THEN 'person' ELSE 'other-person' END;
     RETURN NEXT;
     RETURN;
   END IF;
@@ -7260,6 +7301,8 @@ DECLARE
   v_wait    text[] := ARRAY[]::text[];
   v_open    text[] := ARRAY[]::text[];   -- named workspaces that have not agreed
   v_owner   text;      -- who owns the kernel now, when the change is about that
+  v_word    boolean;   -- and what they said to it
+  v_who     text;      -- what the kernel's person is called while it has none
 BEGIN
   SELECT body INTO v_prop FROM ckp.instances
    WHERE body->>'@id' = p_about AND body->>'type' IN (C||'Proposal', C||'Decision');
@@ -7283,6 +7326,7 @@ BEGIN
     END IF;
   END IF;
   IF v_rule IS NULL THEN RETURN NULL; END IF;
+  v_who := CASE WHEN ckp._kernel_person(v_project) IS NULL THEN 'named-person' ELSE 'person' END;
 
   WITH latest AS (
     SELECT DISTINCT ON (w.voice) w.voice, w.role, i.yes, i.by, i.reason,
@@ -7302,7 +7346,7 @@ BEGIN
     FROM latest;
   v_more := GREATEST(COALESCE((v_prop->>(C||'requiresQuorum'))::int, 1) - v_voices, 0);
 
-  IF v_person IS NOT TRUE AND (v_ask OR v_rule IN ('human', 'bot+human')) THEN v_wait := v_wait || 'person'::text; END IF;
+  IF v_person IS NOT TRUE AND (v_ask OR v_rule IN ('human', 'bot+human')) THEN v_wait := v_wait || v_who; END IF;
   IF NOT v_own AND v_rule = 'bot+human' THEN v_wait := v_wait || 'own-bot'::text; END IF;
   -- The person's word replaces the bots' under the two bot rules.
   IF v_person IS NOT TRUE AND v_rule IN ('bot', 'bot+bot') THEN
@@ -7311,14 +7355,19 @@ BEGIN
   END IF;
   v_wait := v_wait || v_open;   -- 0.5.4: whatever the kernel's own rule is
   -- 0.5.5: a kernel leaves its owner only with that owner's own yes
-  IF v_owner IS NOT NULL
-     AND (SELECT s.yes FROM ckp._said(p_about) s WHERE s.by = v_owner ORDER BY s.nth DESC LIMIT 1) IS NOT TRUE THEN
-    IF NOT ckp._is_person(v_owner) THEN v_wait := v_wait || 'owner'::text;
-    ELSIF NOT ('person' = ANY(v_wait)) THEN v_wait := v_wait || 'person'::text; END IF;
+  IF v_owner IS NOT NULL THEN
+    SELECT s.yes INTO v_word FROM ckp._said(p_about) s WHERE s.by = v_owner ORDER BY s.nth DESC LIMIT 1;
+    IF v_who = 'named-person' THEN
+      -- 0.5.6: the first person is named by the owner alone, whatever the rule is. A rule that
+      -- asks for a person could otherwise never be met.
+      v_wait := CASE WHEN v_word THEN ARRAY[]::text[] ELSE ARRAY['owner'] END;
+    ELSIF v_word IS NOT TRUE AND NOT ('person' = ANY(v_wait)) THEN v_wait := v_wait || 'person'::text; END IF;
   END IF;
 
   v_state := CASE
     WHEN v_closed IS NOT NULL THEN v_closed
+    WHEN v_owner IS NOT NULL AND v_who = 'named-person' THEN
+      CASE WHEN v_word THEN 'settled' WHEN NOT v_word THEN 'rejected' ELSE 'waiting' END
     WHEN v_person IS FALSE THEN 'rejected'
     WHEN v_person IS TRUE  THEN CASE WHEN cardinality(v_wait) = 0 THEN 'settled'
                                      WHEN v_no <> '[]'::jsonb THEN 'contested' ELSE 'waiting' END
@@ -7326,14 +7375,15 @@ BEGIN
     WHEN cardinality(v_wait) = 0 AND v_more = 0 THEN 'settled'
     ELSE 'waiting' END;
 
+  IF v_state IN ('settled', 'rejected') THEN v_wait := ARRAY[]::text[];
+  -- a rejection waits for that voice, or for the person
+  ELSIF v_state = 'contested' AND NOT (v_who = ANY(v_wait)) THEN v_wait := v_wait || v_who; END IF;
   RETURN jsonb_build_object(
-      'rule', v_rule, 'state', v_state, 'approvedBy', v_yes, 'rejectedBy', v_no,
-      'waitingFor', CASE WHEN v_state IN ('settled', 'rejected') THEN '[]'::jsonb
-                         -- a rejection waits for that voice, or for the person
-                         WHEN v_state = 'contested' AND NOT ('person' = ANY(v_wait)) THEN to_jsonb(v_wait || 'person'::text)
-                         ELSE to_jsonb(v_wait) END)
-    || CASE WHEN v_state = 'waiting' AND v_more > 0 AND v_person IS NOT TRUE
-            THEN jsonb_build_object('moreVoices', v_more) ELSE '{}'::jsonb END;
+      'rule', v_rule, 'state', v_state, 'approvedBy', v_yes, 'rejectedBy', v_no, 'waitingFor', to_jsonb(v_wait))
+    || CASE WHEN v_state = 'waiting' AND v_more > 0 AND v_person IS NOT TRUE AND NOT ('owner' = ANY(v_wait) AND v_who = 'named-person')
+            THEN jsonb_build_object('moreVoices', v_more) ELSE '{}'::jsonb END
+    || CASE WHEN 'named-person' = ANY(v_wait)
+            THEN jsonb_build_object('hint', ckp._name_a_person(v_project)) ELSE '{}'::jsonb END;
 END;
 $function$
 ;
@@ -8340,7 +8390,7 @@ AS $function$
   -- An agent's no between workspaces is for the agents to settle. The person is asked when the
   -- rule or an agent says so.
   person AS (
-    SELECT * FROM open WHERE a->'waitingFor' ? 'person'
+    SELECT * FROM open WHERE a->'waitingFor' ?| ARRAY['person', 'named-person']
        AND (cardinality(circle) = 0 OR a->>'state' <> 'contested' OR a->>'rule' IN ('human', 'bot+human')
             OR COALESCE((body->>'https://conceptkernel.org/ontology/v3.11/core#needsPerson')::boolean, false))),
   topics AS (SELECT topic, max(nth) AS nth FROM d WHERE state = 'settled' GROUP BY topic),
@@ -9763,7 +9813,8 @@ BEGIN
             WHEN C||'Decision' THEN CASE WHEN v_was IN ('waiting', 'settled')
               THEN 'a decision is withdrawn by the workspace that made it or by its person, and one the person confirmed only by them. A workspace it is shared with records another one that replaces it'
               ELSE format('this decision is already %s', v_was) END
-            ELSE format('kernel %s has the rule %s, so its person retires it', v_kernel, v_rule) END);
+            ELSE format('kernel %s has the rule %s, so its person retires it', v_kernel, v_rule)
+              || CASE WHEN ckp._kernel_person(v_kernel) IS NULL THEN '. '||ckp._name_a_person(v_kernel) ELSE '' END END);
       END IF;
     END IF;
     IF v_kernel IS NOT NULL THEN PERFORM set_config('ckp.governed_act', 'on', true);
@@ -11134,6 +11185,7 @@ DECLARE
   v_ttl       text;
   v_report    jsonb;
   v_res       jsonb;
+  v_you       jsonb;     -- told to a person who is not the one the kernel names
 BEGIN
   -- 1. injection-safe field gate (mirrors VoteShape).
   IF v_value IS NULL OR v_value NOT IN ('approve','reject') THEN
@@ -11150,7 +11202,8 @@ BEGIN
     IF NOT ckp._role_permits(substring(v_prop->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/'), ckp._me(), 'vote') THEN
       RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'role_required', 'action', 'vote');
     END IF;
-    RETURN ckp._answer_decision(v_about, v_value, v_reason, v_client);
+    v_you := ckp._not_its_person(substring(v_prop->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/'), ckp._circle(v_prop));
+    RETURN ckp._answer_decision(v_about, v_value, v_reason, v_client) || COALESCE(v_you, '{}'::jsonb);
   END IF;
 
   -- 2. the Proposal must exist and still be pending.
@@ -11191,6 +11244,8 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'shape_violation', 'sqlstate', '23514', 'violations', v_report->'violations');
   END IF;
 
+  -- who they are is read before it counts: this vote may hand the kernel on
+  v_you := ckp._not_its_person(substring(v_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/'));
   -- 4. seal the Vote (sealed by the session identity — a human approval is indistinguishable).
   v_vid := ckp._cast_vote(v_about, v_value, v_reason, v_client);
 
@@ -11198,7 +11253,8 @@ BEGIN
   v_res := ckp._settle(v_about);
   RETURN v_res || jsonb_build_object('vote', v_vid, 'value', v_value,
                                      'quorum_met', v_res->'agreement'->>'state' = 'settled',
-                                     'verified', ckp.verify(v_vid));
+                                     'verified', ckp.verify(v_vid))
+      || COALESCE(v_you, '{}'::jsonb);
 END;
 $function$
 ;

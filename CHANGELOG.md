@@ -20,6 +20,21 @@ All notable changes to `pgCK` are logged here.
   chat took changes by others for its own and left them out.
 - Fixed: a record of a closed type could not be retired.
 
+**Only the person a kernel names is its person**
+
+- On a door with realm logins, every person who signed in counted as the person of any kernel that named none. They
+  could settle and end its decisions, change its rule and read what was quoted there. Nobody can now, until the
+  kernel names one. With local keys nothing changes, because there the key names the person.
+- `waitingFor` says `named-person` instead of `person` for such a kernel, and `hint` says how to name one:
+  `kernel.propose_change` with `op: set_kernel_policy` and `detail: {field: owner, value: urn:ckp:participant:<id>}`.
+- The first person is named by the kernel's present owner alone, whatever the rule is, because a rule that asks for a
+  person could not be met otherwise. From then on only that person can hand the kernel on. What they answered before
+  they were named counts from then on.
+- Somebody whose vote does not count as the person's is told so: the reply has `you`, with their full participant id
+  and what is missing.
+- **After an update:** a kernel with the rule `human` or `bot+human` that names nobody waits for a named person from
+  now on. `authority.mine` shows `person` as empty for it.
+
 **What came first is counted, not timed**
 
 - Which vote is the latest, and which decision the newest, goes by the number in the ledger. The computer's clock

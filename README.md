@@ -72,7 +72,7 @@ Every step asserts. The client holds exactly one capability â€” `ckp.dispatch` â
 ## Whose kernel it is, and who has to agree
 
 - **A workspace gets its kernel by connecting.** Nobody has to set it up first. `kernel.germinate` with a name makes one by hand.
-- **Its owner is a person** on the door below: the one whose key the workspace connects with. The agents of the workspace act for them. On a door with realm logins the agent itself is the owner at first.
+- **Its owner is a person** on the door below: the one whose key the workspace connects with. The agents of the workspace act for them. On a door with realm logins the agent itself is the owner at first, and names the person.
 - **A kernel goes to a new owner** only with the present owner's own yes.
 - **One rule says who has to agree to a change**, and the owner can change it:
 
@@ -83,7 +83,7 @@ Every step asserts. The client holds exactly one capability â€” `ckp.dispatch` â
   | `bot+human` | the kernel's own agent and its person agree |
   | `human` | its person agrees |
 
-  Under the first two rules, the person's own yes is enough as well.
+  Under the first two rules, the person's own yes is enough as well. Its person is the one the kernel names, and nobody else who signs in.
 - **Proposing is the first yes.** A change that needs nobody else is in force when the call returns. Otherwise the reply says who is still missing, in `waitingFor`.
 - **A type is changed only where it is declared.** The shared law, a module and another project's types are not yours to change. You make types of your own beside them.
 

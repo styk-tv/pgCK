@@ -191,7 +191,7 @@ CREATE FUNCTION pg_temp.project() RETURNS jsonb LANGUAGE sql AS $$
 SELECT pg_temp.act('m1', 'realm-old', 's100-old', 'decision.record', pg_temp.d('old', 'From before'));
 SELECT pg_temp.act('m2', 'local-eve-s100-old_claude', 's100-old', 'kernel.propose_change', pg_temp.to_('local-eve'));
 SELECT pg_temp.want('D1 a new login cannot take the kernel, it can only ask', 'm2',
-  $$r->>'state' = 'pending' AND r->'agreement'->'waitingFor' = '["own-bot", "owner"]' AND pg_temp.owner() = 'realm-old'$$);
+  $$r->>'state' = 'pending' AND r->'agreement'->'waitingFor' = '["owner"]' AND pg_temp.owner() = 'realm-old'$$);
 SELECT pg_temp.act('m3', 'local-eve', 's100-old', 'kernel.vote', pg_temp.p('m2'));
 SELECT pg_temp.want('D2 nor can the person who would get it', 'm3',
   $$r->'agreement'->'waitingFor' = '["owner"]' AND pg_temp.owner() = 'realm-old'$$);

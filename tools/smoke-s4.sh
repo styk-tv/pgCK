@@ -107,6 +107,7 @@ SUITE=(
   s99_shared_decisions.sql
   s100_the_owner_decides.sql
   s101_whose_record_it_is.sql
+  s102_only_the_named_person.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }

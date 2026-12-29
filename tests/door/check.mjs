@@ -330,6 +330,19 @@ await check('a realm bot\'s kernel is created the same way', async () => {
   const r = await c.call(k, 'authority.mine');
   must(r.kernel.exists && r.kernel.created === 'now' && r.you.voice === `kernel:${k}`, r);
 });
+await check('only the person a realm bot\'s kernel names is its person', async () => {
+  const k = `named-${run}`, login = (sub, more) => connect(sign(realm, { iss: 'https://realm.test', aud: 'pgck', sub, ...more }));
+  const b = await login(crypto.randomUUID(), { azp: `bot-${k}.door`, preferred_username: `service-account-bot-${k}.door` });
+  const q = await b.call(k, 'decision.record', { topic: 'serious', decision: 'Yes', reason: 'r', ask: true });
+  must(q.agreement.waitingFor.join() === 'named-person' && q.agreement.hint.includes('set_kernel_policy'), q);
+  const id = crypto.randomUUID(), h = await login(id, { azp: 'web', preferred_username: 'ida' });
+  const v = await h.call(k, 'kernel.vote', { about: q.id, value: 'approve' });
+  must(v.decision.state === 'waiting' && v.you.participant === `urn:ckp:participant:${id}` && v.you.hint.includes(v.you.participant), v);
+  const n = await b.call(k, 'kernel.propose_change', { op: 'set_kernel_policy', detail: { field: 'owner', value: v.you.participant } });
+  must(n.ok && n.state === 'applied', n);
+  const w = await h.call(k, 'kernel.vote', { about: q.id, value: 'approve' });
+  must(w.decision.state === 'settled' && w.decision.basis === 'user-confirmed' && !w.you, w);
+});
 await check('the first answers after a silence arrive', async () => {
   for (let i = 0; i < 2; i++) {
     await sleep(5000);                                // well past two unanswered pings
