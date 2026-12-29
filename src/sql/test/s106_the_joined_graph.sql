@@ -133,8 +133,10 @@ SELECT pg_temp.ok('the marks name both extensions and both libraries',
   split_part(made_of, E'\n', 1) = concat_ws(' ', ckp.version(), pgrdf.version(), (SELECT string_agg(extversion, ' ' ORDER BY extname) FROM pg_extension WHERE extname IN ('pgck','pgrdf'))), split_part(made_of, E'\n', 1))
   FROM ckp.composed WHERE project = 's106-two';
 
--- E. Whoever creates a graph has pgRDF's lock for the whole store. A call that read graphs first
--- and wanted that lock afterwards could wait for somebody who waits for it.
+-- E. Whoever creates or copies a graph has pgRDF's lock for the whole store. A call that read graphs
+-- first and wanted that lock afterwards could wait for somebody who waits for it. The other session
+-- only copies here: creating one locks more, and a call would wait there, whatever it did before.
+SELECT pgrdf.add_graph('urn:s106:from'), pgrdf.add_graph('urn:s106:to') \g /dev/null
 CREATE EXTENSION IF NOT EXISTS dblink;
 SELECT public.dblink_connect('other', 'dbname='||current_database()||' user='||current_user),
        public.dblink_connect('door',  'dbname='||current_database()||' user='||current_user) \g /dev/null
@@ -143,12 +145,15 @@ SELECT * FROM public.dblink('other', $$SELECT pgrdf.add_graph('urn:s106:held')$$
 SELECT pg_temp.ok('creating a graph takes the lock that a call through the door takes', count(*) = 1, count(*)::text)
   FROM pg_locks WHERE locktype = 'advisory' AND granted AND classid = 0 AND objid = 1885827684
    AND pid = (SELECT pid FROM public.dblink('other', 'SELECT pg_backend_pid()') t(pid int));
+SELECT public.dblink_exec('other', 'ROLLBACK') \g /dev/null
 CREATE TEMP TABLE door AS SELECT pid FROM public.dblink('door', 'SELECT pg_backend_pid()') t(pid int);
 DO $$
-DECLARE v_verb text; v_n int; v_r text;
+DECLARE v_verb text; v_n int; v_at_lock boolean;
 BEGIN
   FOREACH v_verb IN ARRAY ARRAY['affordances', 'surface.explain', 'surface.typecheck', 'surface.unshaped', 'surface.check', 'instance.validate',
-                                  'decision.record', 'instance.create', 'instance.update', 'kernel.propose_change', 'wave.open', 'kernel.germinate'] LOOP
+                                'decision.record', 'instance.create', 'instance.update', 'kernel.propose_change', 'wave.open', 'kernel.germinate'] LOOP
+    PERFORM public.dblink_exec('other', 'BEGIN');
+    PERFORM * FROM public.dblink('other', $q$SELECT pgrdf.copy_graph(pgrdf.graph_id('urn:s106:from'), pgrdf.graph_id('urn:s106:to'))$q$) t(n bigint);
     PERFORM public.dblink_exec('door', 'BEGIN');
     PERFORM * FROM public.dblink('door', $q$SELECT set_config('ckp.requester', 'local-kay-s106-two_a', true)||set_config('ckp.project', 's106-two', true)$q$) t(x text);
     PERFORM public.dblink_send_query('door', format('SELECT ckp._dispatch_safe(%L, %L)', v_verb, CASE v_verb
@@ -157,25 +162,20 @@ BEGIN
       WHEN 'wave.open' THEN '{"name":"s106-wave","goal":"g"}'
       WHEN 'instance.update' THEN '{"id":"no-such-record","patch":{"urn:x":"y"}}'
       ELSE '{"type":"https://conceptkernel.org/ontology/v3.11/core#Task"}' END));
-    FOR i IN 1..100 LOOP
-      EXIT WHEN public.dblink_is_busy('door') = 0 OR EXISTS (SELECT 1 FROM pg_locks l JOIN door d USING (pid) WHERE l.locktype = 'advisory' AND NOT l.granted);
+    FOR i IN 1..150 LOOP
+      v_at_lock := EXISTS (SELECT 1 FROM pg_locks l JOIN door d USING (pid) WHERE l.locktype = 'advisory' AND l.objid = 1885827684 AND NOT l.granted);
+      EXIT WHEN v_at_lock OR public.dblink_is_busy('door') = 0;
       PERFORM pg_sleep(0.02);
     END LOOP;
-    IF public.dblink_is_busy('door') = 1 THEN
-      SELECT count(DISTINCT c.oid) INTO v_n FROM pg_locks l JOIN door d USING (pid) JOIN pg_class c ON c.oid = l.relation
-       WHERE c.relkind = 'r' AND c.relname ~ '^_pgrdf_quads_g[0-9]+$' AND l.granted;
-      PERFORM public.dblink_exec('other', 'COMMIT');
-      IF v_n > 0 THEN RAISE EXCEPTION 's106 FAIL: % waits for the store while it holds % graphs', v_verb, v_n; END IF;
-      RAISE NOTICE 's106 PASS (% waits before it has read a graph)', v_verb;
-      PERFORM public.dblink_exec('other', 'BEGIN');
-    ELSE
-      RAISE NOTICE 's106 PASS (% does not need the store''s lock)', v_verb;
-      PERFORM public.dblink_exec('other', 'COMMIT'); PERFORM public.dblink_exec('other', 'BEGIN');
-    END IF;
+    SELECT count(DISTINCT c.oid) INTO v_n FROM pg_locks l JOIN door d USING (pid) JOIN pg_class c ON c.oid = l.relation
+     WHERE c.relkind = 'r' AND c.relname ~ '^_pgrdf_quads_g[0-9]+$' AND l.granted;
+    PERFORM public.dblink_exec('other', 'COMMIT');
+    IF NOT v_at_lock THEN RAISE EXCEPTION 's106 FAIL: % goes on without the store''s lock and has % graphs', v_verb, v_n; END IF;
+    IF v_n > 0 THEN RAISE EXCEPTION 's106 FAIL: % waits for the store while it holds % graphs', v_verb, v_n; END IF;
+    RAISE NOTICE 's106 PASS (% waits before it has read a graph)', v_verb;
     PERFORM * FROM public.dblink_get_result('door') t(x text); PERFORM * FROM public.dblink_get_result('door') t(x text);
     PERFORM public.dblink_exec('door', 'ROLLBACK');
-    PERFORM * FROM public.dblink('other', format('SELECT pgrdf.add_graph(%L)', 'urn:s106:held:'||v_verb)) t(g bigint);
   END LOOP;
-  PERFORM public.dblink_exec('other', 'ROLLBACK'); PERFORM public.dblink_disconnect('door'); PERFORM public.dblink_disconnect('other');
+  PERFORM public.dblink_disconnect('door'); PERFORM public.dblink_disconnect('other');
 END $$;
 DROP EXTENSION dblink;

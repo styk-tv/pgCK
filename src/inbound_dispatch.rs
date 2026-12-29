@@ -477,7 +477,9 @@ mod tests {
     #[test]
     fn the_database_knows_the_same_reads() {
         let sql = include_str!("sql/pgck-baseline.sql");
-        let from = sql.find("FUNCTION ckp._only_looks(").expect("the function is there");
+        let from = sql
+            .find("FUNCTION ckp._only_looks(")
+            .expect("the function is there");
         let list = &sql[from..];
         let list = &list[list.find("ARRAY[").expect("its list") + 6..];
         let list = &list[..list.find("])").expect("its end")];
