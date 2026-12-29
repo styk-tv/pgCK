@@ -254,6 +254,12 @@ await check('a realm bot\'s kernel is created the same way', async () => {
   const r = await c.call(k, 'authority.mine');
   must(r.kernel.exists && r.kernel.created === 'now' && r.you.voice === `kernel:${k}`, r);
 });
+await check('the first answers after a silence arrive', async () => {
+  for (let i = 0; i < 2; i++) {
+    await sleep(5000);                                // well past two unanswered pings
+    await Promise.all([one.call(K, 'authority.mine'), one.call(K, 'instance.get', { id: `urn:ckp:${K}/kernel` })]);
+  }
+});
 await check('the broker ends a connection when its token expires', async () => {
   const c = await connect(bot(ann, K, 'short', `check/${K}`, { exp: now() + 3 }));
   const end = await Promise.race([c.gone.then(() => 'closed'), sleep(8000).then(() => 'still open after 8 s')]);

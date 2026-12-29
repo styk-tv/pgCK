@@ -12,9 +12,9 @@
 //!     │
 //!     │ nats_client::publish(subject, payload, headers)
 //!     ▼
-//!   mpsc::SyncSender<Cmd>  ──►  tokio thread (single-thread runtime)
+//!   mpsc::Sender<Cmd>  ──►  tokio thread (single-thread runtime)
 //!                                  │
-//!                                  │ rx.recv() → match cmd
+//!                                  │ rx.recv().await → match cmd
 //!                                  ▼
 //!                          async_nats::Client::publish_with_headers
 //!                                  │
@@ -26,8 +26,8 @@
 //! see rc-09-nats §4.2). JetStream publish requires `pgck.nats_js_stream`
 //! GUC to be non-empty; failures there log but do not panic.
 
-use std::sync::mpsc;
 use std::sync::OnceLock;
+use tokio::sync::mpsc;
 
 #[derive(Debug)]
 enum Cmd {
@@ -44,7 +44,7 @@ enum Cmd {
 }
 
 struct ClientHandle {
-    tx: mpsc::SyncSender<Cmd>,
+    tx: mpsc::Sender<Cmd>,
 }
 
 static CLIENT: OnceLock<ClientHandle> = OnceLock::new();
@@ -99,7 +99,7 @@ pub fn init(url: String, js_stream: Option<String>) {
     if CLIENT.get().is_some() {
         return;
     }
-    let (tx, rx) = mpsc::sync_channel::<Cmd>(1024);
+    let (tx, rx) = mpsc::channel::<Cmd>(1024);
     if CLIENT.set(ClientHandle { tx }).is_err() {
         return;
     }
@@ -117,7 +117,7 @@ pub fn publish(subject: &str, payload: &[u8], headers: &[(String, String)]) -> R
     let handle = CLIENT.get().ok_or("nats client not initialised")?;
     handle
         .tx
-        .send(Cmd::Publish {
+        .blocking_send(Cmd::Publish {
             subject: subject.to_string(),
             payload: payload.to_vec(),
             headers: headers.to_vec(),
@@ -139,7 +139,7 @@ pub fn publish_js(
     let handle = CLIENT.get().ok_or("nats client not initialised")?;
     handle
         .tx
-        .send(Cmd::PublishJs {
+        .blocking_send(Cmd::PublishJs {
             subject: subject.to_string(),
             payload: payload.to_vec(),
             headers: headers.to_vec(),
@@ -190,6 +190,15 @@ fn url_credentials(url: &str) -> Option<(String, String)> {
     }
 }
 
+/// The address as it may appear in a log.
+fn without_password(url: &str) -> String {
+    match (url.split_once("://"), url.rsplit_once('@')) {
+        (Some((scheme, _)), Some((_, host))) => format!("{scheme}://{host}"),
+        (None, Some((_, host))) => host.to_string(),
+        _ => url.to_string(),
+    }
+}
+
 /// Connect to NATS honoring URL userinfo, retrying until the broker answers.
 /// Container starts race pg against nats-server — a one-shot connect failure
 /// would kill the calling thread (and with it the relay or the drain) for the
@@ -205,7 +214,8 @@ async fn connect_with_retry(who: &str, url: &str) -> async_nats::Client {
             Ok(c) => return c,
             Err(e) => {
                 eprintln!(
-                    "pgck {who}: connect to {url} failed: {e} — retrying in {}s",
+                    "pgck {who}: connect to {} failed: {e} — retrying in {}s",
+                    without_password(url),
                     delay.as_secs()
                 );
                 tokio::time::sleep(delay).await;
@@ -405,7 +415,10 @@ async fn run_callout(client: async_nats::Client, ctx: CalloutContext) {
     eprintln!("pgck auth-callout: subscription ended");
 }
 
-fn run_client_thread(url: String, js_stream: Option<String>, rx: mpsc::Receiver<Cmd>) {
+/// The connection is served by this thread's runtime, so nothing here may block it. Waiting on
+/// a blocking channel left the broker's pings unanswered, the broker dropped the connection
+/// after a few quiet minutes, and the next answer went into a dead socket.
+fn run_client_thread(url: String, js_stream: Option<String>, mut rx: mpsc::Receiver<Cmd>) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -419,13 +432,13 @@ fn run_client_thread(url: String, js_stream: Option<String>, rx: mpsc::Receiver<
 
     runtime.block_on(async move {
         let client = connect_with_retry("nats-client", &url).await;
-        eprintln!("pgck nats-client: connected to {url}");
+        eprintln!("pgck nats-client: connected to {}", without_password(&url));
 
         let jetstream = js_stream
             .as_ref()
             .map(|_| async_nats::jetstream::new(client.clone()));
 
-        while let Ok(cmd) = rx.recv() {
+        while let Some(cmd) = rx.recv().await {
             match cmd {
                 Cmd::Publish {
                     subject,
@@ -441,10 +454,7 @@ fn run_client_thread(url: String, js_stream: Option<String>, rx: mpsc::Receiver<
                             "pgck nats-client: core publish failed: subject={subject} err={e}"
                         );
                     }
-                    // The command loop blocks on a sync mpsc recv() inside the
-                    // single-thread runtime, which starves async-nats's
-                    // background flusher — so an un-flushed publish would sit
-                    // buffered and never reach the server. Flush explicitly.
+                    // Someone is waiting for this answer: send it now, not with the next batch.
                     if let Err(e) = client.flush().await {
                         eprintln!("pgck nats-client: flush failed: subject={subject} err={e}");
                     }
@@ -496,7 +506,18 @@ fn build_headers(pairs: &[(String, String)]) -> async_nats::HeaderMap {
 
 #[cfg(test)]
 mod tests {
-    use super::{relay_subject, route_inbound, url_credentials};
+    use super::{relay_subject, route_inbound, url_credentials, without_password};
+
+    #[test]
+    fn a_logged_address_carries_no_password() {
+        for (url, shown) in [
+            ("nats://worker:p@ss@127.0.0.1:4222", "nats://127.0.0.1:4222"),
+            ("worker:secret@broker:4222", "broker:4222"),
+            ("nats://broker:4222", "nats://broker:4222"),
+        ] {
+            assert_eq!(without_password(url), shown);
+        }
+    }
 
     #[test]
     fn url_credentials_extracts_userinfo() {

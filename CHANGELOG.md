@@ -30,11 +30,14 @@ All notable changes to `pgCK` are logged here.
 - `created: now` was lost when a tool opened several connections at once.
 - An adopted module's short field names work in the next call, not only after another write.
 - The message envelope (`action`, `timestamp`) is no longer stored in every record.
+- The first answer after a few quiet minutes was lost, and the caller waited for nothing. The connection that
+  sends answers did not reply to the broker's pings, so the broker had dropped it.
+- The log no longer shows the password in `pgck.nats_url`. If your logs are kept, change that password.
 
 **Law:** `ckp:Decision`. After the upgrade run `CALL ckp.boot()` to load it. Until then recording a decision
 is refused with `law_without_decisions`.
 
-**Tests:** s98, and three more checks in `just test-door`.
+**Tests:** s98, and four more checks in `just test-door`.
 
 
 ## 0.5.2 — 2026-12-29
