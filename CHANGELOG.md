@@ -24,6 +24,8 @@ All notable changes to `pgCK` are logged here.
 - A kernel from before the rules has the one its project's kind stood for: a shared one needs a second workspace
   until its owner says otherwise. The kind is not changed by `instance.update` any more (`kind_not_patchable`),
   because that loosened the rule without anyone agreeing.
+- The older way of counting logins is gone. A proposal, a vote or an apply about a kernel that was never created is
+  refused with `unknown_kernel`.
 
 **A question gets its answer**
 

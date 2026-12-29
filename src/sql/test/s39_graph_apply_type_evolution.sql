@@ -14,6 +14,8 @@
 
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s39-test')->>'ok' AS kernel;
 
 -- Ship starts UNSHAPED but DECLARED (#27): a type must be admitted to seal, and
 -- "declared class, no property shape" is exactly the legitimate unconstrained
@@ -67,9 +69,9 @@ BEGIN
   ap := ckp.dispatch('kernel.apply', jsonb_build_object('about', piri));
   IF (ap->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's39 FAIL (2): apply rejected: %', ap; END IF;
   IF (ap->>'state') <> 'applied' THEN RAISE EXCEPTION 's39 FAIL (2): proposal not applied: %', ap; END IF;
-  -- the EFFECT: apply reports the kernel graph actually changed.
-  IF (ap#>>'{applied,graph_changed}') IS DISTINCT FROM 'true' THEN
-    RAISE EXCEPTION 's39 FAIL (2): apply did NOT mutate the kernel graph (graph_changed != true): %', ap; END IF;
+  -- the EFFECT: the call that settled it reports the kernel graph actually changed.
+  IF (pr#>>'{applied,graph_changed}') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 's39 FAIL (2): apply did NOT mutate the kernel graph (graph_changed != true): %', pr; END IF;
 END $$;
 
 -- (2b) the constraint is now a fact in the kernel graph: crew_size is a required prop of Ship.

@@ -8,6 +8,8 @@
 
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s33-test')->>'ok' AS kernel;
 
 -- (1) the hot loop, entirely as ck_participant.
 DO $$
@@ -17,7 +19,7 @@ BEGIN
 
   -- GOVERNANCE plane: propose → vote → apply (a quorum-1 type change).
   -- add_class (a projectored op) — #28 refuses projectorless ops at propose.
-  r := ckp.dispatch('kernel.propose_change', '{"op":"add_class","about":"urn:ckp:demo/kernel/board","requires_quorum":1,"detail":{"class":"urn:ckp:demo/type/S33Hot"}}'::jsonb);
+  r := ckp.dispatch('kernel.propose_change', '{"op":"add_class","about":"urn:ckp:s33-test/kernel/ck","requires_quorum":1,"detail":{"class":"urn:ckp:s33-test/type/S33Hot"}}'::jsonb);
   IF (r->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's33 FAIL: propose: %', r; END IF;
   piri := r->>'proposal_iri';
   PERFORM ckp.dispatch('kernel.vote', jsonb_build_object('about', piri, 'value', 'approve'));

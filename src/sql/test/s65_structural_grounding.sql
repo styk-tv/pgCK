@@ -20,6 +20,8 @@
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
 SET ckp.project = 's65-test';
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s65-test')->>'ok' AS kernel;
 
 -- (1) the founding pin, reproduced from THIS store's independent copy — PER ROOT.
 --     0.4.82: the boot default moved to v3.12 FINAL, so the loaded core may be
@@ -80,9 +82,9 @@ BEGIN
       '742027ef6617a66b9d0cac427fb0aa60fc656879c7453f0481e5b8f028be8daf',
       -- v3.12 as of release 0.5.5 — + ckp:workingRule on ckp:DecisionShape; ckp:projectKind
       -- is no longer required on ckp:ProjectShape
-      'd4148aefa4f46f1da4c64a042bd32d406bc858d7b528d61876f7a1931e67e1a1'
+      'fe87e6feb039cc2f316f488c1805c07587eb76b3acda6fac7dffe56eb7024448'
     ) THEN
-      RAISE EXCEPTION E's65 FAIL (1): v3.12 core (30/31/32 shapes) digest %… is not a KNOWN v3.12 pin.\n  known: 6e38f7bb… (FINAL, published) · 47d24485… (wave-3.12-pass-1, +transportSegment) · 5761473d… (wave-3.12-pass-2, epoch→germinatedAtEpoch) · 2a7b14d8… (wave-3.12-pass-3, +Scope, +orbit) · 5d31e5b9… (release 0.5.2, +agreement) · d38dc90b… (release 0.5.3, +Decision, +session) · 742027ef… (release 0.5.4, +sharedWith, +quoted) · d4148aef… (release 0.5.5, +workingRule)\nEither the algorithm drifted, or the root''s bytes moved without adding its pin here. A new root revision adds its digest in the SAME commit as the bytes and the sidecar — never by widening this list to make a run pass.', left(d,16);
+      RAISE EXCEPTION E's65 FAIL (1): v3.12 core (30/31/32 shapes) digest %… is not a KNOWN v3.12 pin.\n  known: 6e38f7bb… (FINAL, published) · 47d24485… (wave-3.12-pass-1, +transportSegment) · 5761473d… (wave-3.12-pass-2, epoch→germinatedAtEpoch) · 2a7b14d8… (wave-3.12-pass-3, +Scope, +orbit) · 5d31e5b9… (release 0.5.2, +agreement) · d38dc90b… (release 0.5.3, +Decision, +session) · 742027ef… (release 0.5.4, +sharedWith, +quoted) · fe87e6fe… (release 0.5.5, +workingRule)\nEither the algorithm drifted, or the root''s bytes moved without adding its pin here. A new root revision adds its digest in the SAME commit as the bytes and the sidecar — never by widening this list to make a run pass.', left(d,16);
     END IF;
   ELSE
     RAISE EXCEPTION 's65 FAIL (1): loaded core carries % NodeShapes — no founding arithmetic (27 v3.11 / 30 v3.12 / 31 v3.12 pass-3 / 32 release 0.5.3); the root is not one this gate knows', n;
@@ -189,7 +191,7 @@ BEGIN
         OR (ns = 31 AND dp = 103)     -- v3.12 at release 0.5.2   (structural 5d31e5b9…, +agreement)
         OR (ns = 32 AND dp = 114)     -- v3.12 at release 0.5.3   (structural d38dc90b…, +DecisionShape and its ten properties, +session)
         OR (ns = 32 AND dp = 116)     -- v3.12 at release 0.5.4   (structural 742027ef…, +sharedWith, +quoted)
-        OR (ns = 32 AND dp = 118) )   -- v3.12 at release 0.5.5   (structural d4148aef…, +workingRule)
+        OR (ns = 32 AND dp = 118) )   -- v3.12 at release 0.5.5   (structural fe87e6fe…, +workingRule)
   THEN
     RAISE EXCEPTION 's65 FAIL (5): core arithmetic %/% matches no known founding pair (27/80 v3.11 · 30/94 v3.12 FINAL · 30/95 pass-1 · 30/96 pass-2 · 31/102 pass-3 · 31/103 release 0.5.2 · 32/114 release 0.5.3 · 32/116 release 0.5.4 · 32/118 release 0.5.5) — methods: asserted sh:NodeShape typing · asserted owl/rdf property declarations', ns, dp; END IF;
   IF NOT (g ? 'propertyShapes') THEN

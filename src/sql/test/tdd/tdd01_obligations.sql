@@ -37,162 +37,67 @@ EXCEPTION WHEN OTHERS THEN
     'behaviour','BROKEN', 'probe errored: '||SQLERRM);
 END $$;
 
--- ═══ C-1 · L-8 quorum derived from projectKind ════════════════════════════
+-- ═══ C-1 · who has to agree, for a project from before the rules ═══════════
 DO $$
-DECLARE C text := 'https://conceptkernel.org/ontology/v3.11/core#';
-        f_shared int; f_personal int; f_absent int;
-        r1 jsonb; r2 jsonb; e2e text := 'untested';   -- OUTER scope: the first
-        -- draft declared these in a nested block and referenced them in the IF
-        -- chain below, which is out of scope. The harness reported BROKEN, not
-        -- RED, which is exactly the distinction it exists to make.
+DECLARE
+  CLAIM text := 'a kernel whose older project is declared `shared` needs a second workspace; one declared `personal`, or not at all, needs only its own agent';
+  C text := 'https://conceptkernel.org/ontology/v3.11/core#'; k text; r jsonb; got jsonb := '{}'; told text;
 BEGIN
-  IF to_regprocedure('ckp._quorum_floor(text)') IS NULL THEN
-    PERFORM tdd('C-1','a project declaring `shared` REFUSES requires_quorum 1; `personal` accepts it; an undeclared kind imposes NO floor',
-      'existence','RED','nothing reads projectKind when computing quorum — it resolves to COALESCE(...,1) at both call sites, so a project can declare it needs a partner and then approve its own change alone'); RETURN;
-  END IF;
-
-  -- FIXTURES, so the verdict does not depend on which projects happen to exist.
-  INSERT INTO ckp.instances(id, body) VALUES
-    ('tdd-c1-shared',   jsonb_build_object('@id','urn:ckp:project:tddc1shared','type',C||'Project', C||'projectKind','shared')),
-    ('tdd-c1-personal', jsonb_build_object('@id','urn:ckp:project:tddc1personal','type',C||'Project', C||'projectKind','personal')),
-    ('tdd-c1-absent',   jsonb_build_object('@id','urn:ckp:project:tddc1absent','type',C||'Project'))
-  ON CONFLICT (id) DO NOTHING;
-
-  f_shared   := ckp._quorum_floor('tddc1shared');
-  f_personal := ckp._quorum_floor('tddc1personal');
-  f_absent   := ckp._quorum_floor('tddc1absent');
-
-  -- END-TO-END, because the claim's verb is REFUSES and a floor function is only
-  -- the mechanism. Testing the mechanism and reporting the claim is the gap this
-  -- suite keeps catching in its own probes.
+  -- Everything the probe makes is undone, so it says nothing about the projects that exist.
   BEGIN
     PERFORM set_config('ckp.requester','svc:tdd-c1',true);
-    INSERT INTO ckp.instances(id, body) VALUES
-      ('tdd-c1-live', jsonb_build_object('@id','urn:ckp:project:'||ckp._project(),
-                                         'type',C||'Project', C||'projectKind','shared'))
-      ON CONFLICT (id) DO NOTHING;
-    r1 := ckp.propose_change(ckp._project(), jsonb_build_object('op','add_class','requires_quorum',1,
-            'detail', jsonb_build_object('class','urn:ckp:'||ckp._project()||'/type/TddC1','label','TddC1')));
-    r2 := ckp.propose_change(ckp._project(), jsonb_build_object('op','add_class','requires_quorum',2,
-            'detail', jsonb_build_object('class','urn:ckp:'||ckp._project()||'/type/TddC1b','label','TddC1b')));
-    DELETE FROM ckp.instances WHERE id = 'tdd-c1-live';
-    IF (r1->>'ok')::boolean IS TRUE THEN e2e := 'quorum-1-accepted';
-    ELSIF (r2->>'ok')::boolean IS NOT TRUE THEN e2e := 'quorum-2-also-refused';
-    ELSE e2e := 'ok'; END IF;
-  EXCEPTION WHEN OTHERS THEN
-    BEGIN DELETE FROM ckp.instances WHERE id='tdd-c1-live'; EXCEPTION WHEN OTHERS THEN NULL; END;
-    e2e := 'probe-error';
+    FOREACH k IN ARRAY ARRAY['shared','personal','absent'] LOOP
+      INSERT INTO ckp.instances(id, body) VALUES
+        ('tdd-c1-kernel-'||k, jsonb_build_object('@id','urn:ckp:tddc1'||k||'/kernel','type',C||'Kernel')),
+        ('tdd-c1-'||k, jsonb_strip_nulls(jsonb_build_object('@id','urn:ckp:project:tddc1'||k,'type',C||'Project',
+           C||'ownedBy','urn:ckp:participant:svc-tdd-c1', C||'projectKind',NULLIF(k,'absent'))));
+      r := ckp.propose_change('tddc1'||k, jsonb_build_object('op','add_class',
+             'detail', jsonb_build_object('class','urn:ckp:tddc1'||k||'/type/TddC1')));
+      got := got || jsonb_build_object(k, concat_ws(' ', COALESCE(r->>'state', r->>'error'), r->'agreement'->'waitingFor'));
+    END LOOP;
+    RAISE EXCEPTION 'undo' USING ERRCODE = 'CK002', DETAIL = got::text;
+  EXCEPTION WHEN SQLSTATE 'CK002' THEN GET STACKED DIAGNOSTICS told = PG_EXCEPTION_DETAIL;
   END;
-
-  DELETE FROM ckp.instances WHERE id LIKE 'tdd-c1-%';
-
-  IF e2e = 'quorum-1-accepted' THEN
-    PERFORM tdd('C-1','a project declaring `shared` REFUSES requires_quorum 1; `personal` accepts it; an undeclared kind imposes NO floor',
-      'behaviour','RED','the floor computes correctly but propose_change still ACCEPTED quorum 1 on a shared project — the mechanism exists and the claim does not hold');
-  ELSIF e2e = 'quorum-2-also-refused' THEN
-    PERFORM tdd('C-1','a project declaring `shared` REFUSES requires_quorum 1; `personal` accepts it; an undeclared kind imposes NO floor',
-      'behaviour','RED','quorum 2 was refused too — a wall, not a gate');
-  ELSIF f_shared < 2 THEN
-    PERFORM tdd('C-1','a project declaring `shared` REFUSES requires_quorum 1; `personal` accepts it; an undeclared kind imposes NO floor',
-      'behaviour','RED', format('a `shared` project has floor %s — it can still approve its own change alone, which is exactly what shared is declared to prevent', f_shared));
-  ELSIF f_personal <> 1 THEN
-    -- CONTROL: personal is quorum-of-one BY DECLARATION. A floor that refuses it
-    -- too is a wall, not a gate, and would break every legitimate solo project.
-    PERFORM tdd('C-1','a project declaring `shared` REFUSES requires_quorum 1; `personal` accepts it; an undeclared kind imposes NO floor',
-      'behaviour','RED', format('a `personal` project has floor %s — quorum-of-one is its declared meaning; refusing it makes this a wall', f_personal));
-  ELSIF f_absent <> 1 THEN
-    -- CONTROL: an undeclared kind must impose NOTHING. Inventing a floor for a
-    -- project that never declared a mating type is the substrate choosing a
-    -- reproductive strategy nobody asked for — the defect 0.4.81 fixed by making
-    -- the default NULL rather than 'personal'.
-    PERFORM tdd('C-1','a project declaring `shared` REFUSES requires_quorum 1; `personal` accepts it; an undeclared kind imposes NO floor',
-      'behaviour','RED', format('a project with NO declared kind got floor %s — a rule invented for a declaration nobody made', f_absent));
+  IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+  got := told::jsonb;
+  IF got = '{"shared": "pending [\"other-bot\"]", "personal": "applied []", "absent": "applied []"}'::jsonb THEN
+    PERFORM tdd('C-1',CLAIM,'behaviour','GREEN','the owner''s agent proposed on each: '||got::text);
   ELSE
-    PERFORM tdd('C-1','a project declaring `shared` REFUSES requires_quorum 1; `personal` accepts it; an undeclared kind imposes NO floor',
-      'behaviour','GREEN','shared floor=2, personal floor=1, undeclared floor=1; and end-to-end propose REFUSED quorum 1 on a shared project while accepting quorum 2 — the locus is read, it binds only what declared itself, and it is a gate not a wall');
+    PERFORM tdd('C-1',CLAIM,'behaviour','RED','the owner''s agent proposed on each and got '||got::text);
   END IF;
 EXCEPTION WHEN OTHERS THEN
-  BEGIN DELETE FROM ckp.instances WHERE id LIKE 'tdd-c1-%'; EXCEPTION WHEN OTHERS THEN NULL; END;
-  PERFORM tdd('C-1','a project declaring `shared` REFUSES requires_quorum 1','behaviour','BROKEN',SQLERRM);
+  PERFORM tdd('C-1',CLAIM,'behaviour','BROKEN',SQLERRM);
 END $$;
 
--- ═══ C-2 · ownership enforced on apply, in the substrate ══════════════════
+-- ═══ C-2 · applying decides nothing ═══════════════════════════════════════
+-- The change that lands here is also the ledger's first epoch, which E-1 below measures.
 DO $$
-DECLARE C text := 'https://conceptkernel.org/ontology/v3.11/core#'; d text;
-        proj text; r_stranger jsonb; r_owner jsonb; r_undeclared jsonb; pid text;
-        r_p jsonb; r_v jsonb; r_es jsonb; r_eo jsonb;
+DECLARE
+  CLAIM text := 'a stranger who proposes, votes for and applies a change of an owned kernel puts nothing in force; the yes of its owner does';
+  r_p jsonb; r_v jsonb; r_s jsonb; r_o jsonb; k jsonb;
 BEGIN
-  SELECT pg_get_functiondef(p.oid) INTO d FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-   WHERE n.nspname='ckp' AND p.proname='apply' LIMIT 1;
-  IF d IS NULL OR d NOT LIKE '%not_owner%' THEN
-    PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED; the owner is not; an unowned project imposes NOTHING',
-      'behaviour','RED','ckp.apply checks proposal exists + pending + distinct approvals only. NO ownership check — the owner-applies rule lives in a client, and a screen is not a gate'); RETURN;
-  END IF;
+  PERFORM set_config('ckp.requester','svc:tdd-c2-owner',true);
+  k := ckp.germinate_kernel('tddc2');
+  PERFORM set_config('ckp.requester','svc:tdd-c2-stranger',true);
+  r_p := ckp.propose_change('tddc2', jsonb_build_object('op','add_class',
+           'detail', jsonb_build_object('class','urn:ckp:tddc2/type/TddC2Exercise')));
+  r_v := ckp.vote(jsonb_build_object('about', r_p->>'proposal_iri', 'value','approve'));
+  r_s := ckp.apply(jsonb_build_object('about', r_p->>'proposal_iri'));
+  PERFORM set_config('ckp.requester','svc:tdd-c2-owner',true);
+  r_o := ckp.vote(jsonb_build_object('about', r_p->>'proposal_iri', 'value','approve'));
 
-  proj := ckp._project();
-  -- FIXTURE: a Project owned by somebody who is definitely not us.
-  INSERT INTO ckp.instances(id, body) VALUES
-    ('tdd-c2-proj', jsonb_build_object('@id','urn:ckp:project:'||proj,'type',C||'Project',
-                                       C||'ownedBy','urn:ckp:participant:tdd-c2-someone-else'))
-    ON CONFLICT (id) DO NOTHING;
-  PERFORM set_config('ckp.requester','tdd-c2-not-the-owner',true);
-  r_stranger := ckp.apply(jsonb_build_object('about','urn:ckp:'||proj||'/kernel/ck'));
-  -- CONTROL 1: the OWNER must NOT be refused for ownership. (It will fail for
-  -- another reason — unknown_proposal — and that is the point: the ownership gate
-  -- must not be what stops them.)
-  PERFORM set_config('ckp.requester','tdd-c2-someone-else',true);
-  r_owner := ckp.apply(jsonb_build_object('about','urn:ckp:'||proj||'/kernel/ck'));
-  -- END-TO-END (0.4.102, the second half). The gate above hears
-  -- about=urn:ckp:<proj>/… — but a LIVE apply addresses the Proposal @id
-  -- (ckp://Proposal#…), a spelling the 0.4.99 regex never matches, so the path
-  -- real applies take was ungated and this probe was GREEN against an input
-  -- class the live verb never carries. Run the whole cycle while the fixture
-  -- owner stands: propose (floor 1 — the fixture declares no kind), approve,
-  -- apply as the STRANGER by the proposal's @id — must refuse not_owner — then
-  -- as the OWNER — must land. The landed apply is also the ledger's first REAL
-  -- epoch advance, which is exactly the moment E-1 below needs to measure.
-  PERFORM set_config('ckp.requester','tdd-c2-not-the-owner',true);
-  r_p := ckp.propose_change(proj, jsonb_build_object('op','add_class',
-           'detail', jsonb_build_object('class','urn:ckp:'||proj||'/type/TddC2Exercise')));
-  IF (r_p->>'ok')::boolean IS TRUE THEN
-    r_v  := ckp.vote(jsonb_build_object('about', r_p->>'proposal_iri', 'value','approve'));
-    r_es := ckp.apply(jsonb_build_object('about', r_p->>'proposal_iri'));
-    PERFORM set_config('ckp.requester','tdd-c2-someone-else',true);
-    r_eo := ckp.apply(jsonb_build_object('about', r_p->>'proposal_iri'));
-  END IF;
-  -- CONTROL 2: an UNDECLARED owner imposes nothing.
-  DELETE FROM ckp.instances WHERE id='tdd-c2-proj';
-  PERFORM set_config('ckp.requester','tdd-c2-anyone',true);
-  r_undeclared := ckp.apply(jsonb_build_object('about','urn:ckp:'||proj||'/kernel/ck'));
-
-  IF r_stranger->>'error' IS DISTINCT FROM 'not_owner' THEN
-    PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED; the owner is not; an unowned project imposes NOTHING',
-      'behaviour','RED', 'a STRANGER was not refused for ownership — got '||COALESCE(r_stranger->>'error','ok'));
-  ELSIF r_owner->>'error' = 'not_owner' THEN
-    PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED; the owner is not; an unowned project imposes NOTHING',
-      'behaviour','RED','the OWNER was refused for ownership — a wall, not a gate');
-  ELSIF r_undeclared->>'error' = 'not_owner' THEN
-    PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED; the owner is not; an unowned project imposes NOTHING',
-      'behaviour','RED','a project with NO declared owner still refused — an owner invented for a declaration nobody made');
-  ELSIF (r_p->>'ok')::boolean IS NOT TRUE THEN
-    PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED; the owner is not; an unowned project imposes NOTHING',
-      'behaviour','BROKEN','e2e propose failed: '||COALESCE(r_p->>'error','?'));
-  ELSIF (r_v->>'ok')::boolean IS NOT TRUE THEN
-    PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED; the owner is not; an unowned project imposes NOTHING',
-      'behaviour','BROKEN','e2e vote failed: '||COALESCE(r_v->>'error','?'));
-  ELSIF r_es->>'error' IS DISTINCT FROM 'not_owner' THEN
-    PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED; the owner is not; an unowned project imposes NOTHING',
-      'behaviour','RED','the LIVE path is ungated: a stranger applying the proposal BY ITS @id got '||COALESCE(r_es->>'error','ok')||' — the 0.4.99 gate hears a spelling real applies never carry');
-  ELSIF (r_eo->>'ok')::boolean IS NOT TRUE THEN
-    PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED; the owner is not; an unowned project imposes NOTHING',
-      'behaviour','RED','the OWNER''s live apply did not land — got '||COALESCE(r_eo->>'error','?')||' — a wall, not a gate');
+  IF (k->>'ok')::boolean IS NOT TRUE OR (r_p->>'ok')::boolean IS NOT TRUE OR (r_v->>'ok')::boolean IS NOT TRUE THEN
+    PERFORM tdd('C-2',CLAIM,'behaviour','BROKEN', format('the fixture failed: kernel %s, proposal %s, vote %s', k, r_p, r_v));
+  ELSIF r_p->>'state' <> 'pending' OR r_v->>'state' <> 'pending' OR r_s->>'error' IS DISTINCT FROM 'quorum_not_met' THEN
+    PERFORM tdd('C-2',CLAIM,'behaviour','RED', format('a stranger moved it: proposal %s, vote %s, apply %s',
+      r_p->>'state', r_v->>'state', COALESCE(r_s->>'error', r_s->>'state')));
+  ELSIF r_o->>'state' IS DISTINCT FROM 'applied' THEN
+    PERFORM tdd('C-2',CLAIM,'behaviour','RED','the owner agreed and it did not take effect: '||r_o::text);
   ELSE
-    PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED; the owner is not; an unowned project imposes NOTHING',
-      'behaviour','GREEN','stranger refused not_owner on BOTH spellings (direct urn and the live proposal path); the owner''s live apply landed; undeclared owner imposes nothing');
+    PERFORM tdd('C-2',CLAIM,'behaviour','GREEN','proposal, vote and apply of a stranger left it pending; the owner''s yes put it in force');
   END IF;
 EXCEPTION WHEN OTHERS THEN
-  BEGIN DELETE FROM ckp.instances WHERE id='tdd-c2-proj'; EXCEPTION WHEN OTHERS THEN NULL; END;
-  PERFORM tdd('C-2','a non-owner applying a quorum-met proposal is REFUSED','behaviour','BROKEN',SQLERRM);
+  PERFORM tdd('C-2',CLAIM,'behaviour','BROKEN',SQLERRM);
 END $$;
 
 -- ═══ C-3 · a registered obligation actually REFUSES ═══════════════════════
@@ -428,6 +333,8 @@ BEGIN
     ('tdd-c6-proj', jsonb_build_object('@id','urn:ckp:project:tddc6','type',C||'Project',
        'http://www.w3.org/2000/01/rdf-schema#label','c6',
        C||'ownedBy','urn:ckp:participant:tdd-c6-owner')),
+    ('tdd-c6-kernel', jsonb_build_object('@id','urn:ckp:tddc6/kernel','type',C||'Kernel')),
+    ('tdd-c6-open', jsonb_build_object('@id','urn:ckp:tddc6open/kernel','type',C||'Kernel')),
     ('tdd-c6-grant', jsonb_build_object('@id','ckp://Grant#tdd-c6-propose','type',C||'Grant',
        C||'permDomain','governance', C||'permAction','propose', C||'permTarget','urn:ckp:tddc6/organ/ck')),
     ('tdd-c6-role', jsonb_build_object('@id','ckp://Role#tdd-c6-proposer','type',C||'Role',
@@ -470,6 +377,7 @@ BEGIN
 
   DELETE FROM ckp.instances WHERE id LIKE 'tdd-c6-%'
      OR body->>(C||'about') LIKE '%tddc6%' OR body->>'@id' LIKE '%tddc6%';
+  DELETE FROM ckp.kernel_epoch WHERE kernel LIKE 'tddc6%';
 
   IF r_stranger->>'error' IS DISTINCT FROM 'role_required' THEN
     PERFORM tdd('C-6','an in-kernel role NARROWS what a participant may do inside one kernel and can never widen the Tier-1 floor',

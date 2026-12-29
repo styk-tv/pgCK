@@ -115,50 +115,33 @@ BEGIN
   DELETE FROM ckp.instances WHERE id IN ('s82-proj','s82-plain');
 END $$;
 
--- (h) THE LIVE APPLY PATH. The 0.4.99 gate parsed the CALLER'S about for a
--- urn:ckp:<proj>/ prefix; a real apply addresses the Proposal @id
--- (ckp://Proposal#…), which that regex never matches — so the path every real
--- apply takes was ungated, and any party could enact a quorum-met proposal
--- against an owned project. The control runs the whole cycle: stranger
--- proposes and approves, stranger's apply BY THE PROPOSAL @id is refused
--- not_owner, the owner's identical apply lands. Re-applying the same add_class
--- re-emits the same named shape, so repeated smoke runs advance the epoch and
--- change no doctrine.
+-- (h) APPLYING DECIDES NOTHING. A stranger proposes a change of an owned kernel, votes for it
+-- and applies it: one voice, never the owner's. Nothing takes effect until the owner agrees, and
+-- then it does so in that call.
 DO $$
 DECLARE
   C text := 'https://conceptkernel.org/ontology/v3.11/core#';
-  proj text := ckp._project(); r_p jsonb; r_v jsonb; r jsonb; r2 jsonb; pid text;
+  r_p jsonb; r_v jsonb; r jsonb; r2 jsonb;
 BEGIN
-  DELETE FROM ckp.instances WHERE id='s82-sess-proj';
-  INSERT INTO ckp.instances(id, body) VALUES
-    ('s82-sess-proj', jsonb_build_object('@id','urn:ckp:project:'||proj,'type',C||'Project',
-       'http://www.w3.org/2000/01/rdf-schema#label','s82-session',
-       C||'ownedBy','urn:ckp:participant:s82-owner'));
+  PERFORM set_config('ckp.requester','s82-owner',true);
+  r := ckp.germinate_kernel('s82-owned');
+  IF (r->>'ok')::boolean IS NOT TRUE THEN RAISE EXCEPTION 's82 (h) FIXTURE FAIL — no kernel: %', r; END IF;
 
   PERFORM set_config('ckp.requester','s82-stranger',true);
-  r_p := ckp.propose_change(proj, jsonb_build_object('op','add_class',
-           'detail', jsonb_build_object('class','urn:ckp:'||proj||'/type/S82Exercise')));
-  IF (r_p->>'ok')::boolean IS NOT TRUE THEN
-    RAISE EXCEPTION 's82 (h) FIXTURE FAIL — propose refused: %', r_p; END IF;
-  pid := r_p->>'proposal';
+  r_p := ckp.propose_change('s82-owned', jsonb_build_object('op','add_class',
+           'detail', jsonb_build_object('class','urn:ckp:s82-owned/type/S82Exercise')));
+  IF r_p->>'state' IS DISTINCT FROM 'pending' THEN
+    RAISE EXCEPTION 's82 (h) FAIL — a stranger''s proposal: %', r_p; END IF;
   r_v := ckp.vote(jsonb_build_object('about', r_p->>'proposal_iri', 'value','approve'));
-  IF (r_v->>'ok')::boolean IS NOT TRUE THEN
-    RAISE EXCEPTION 's82 (h) FIXTURE FAIL — vote refused: %', r_v; END IF;
-
   r := ckp.apply(jsonb_build_object('about', r_p->>'proposal_iri'));
-  IF r->>'error' IS DISTINCT FROM 'not_owner' THEN
-    RAISE EXCEPTION 's82 (h) FAIL — a STRANGER applying by the proposal @id got % — the live path is ungated', COALESCE(r->>'error','ok');
-  END IF;
+  IF r_v->>'state' IS DISTINCT FROM 'pending' OR r->>'error' IS DISTINCT FROM 'quorum_not_met' THEN
+    RAISE EXCEPTION 's82 (h) FAIL — a STRANGER put a change of an owned kernel in force: vote %, apply %', r_v, r; END IF;
 
   PERFORM set_config('ckp.requester','s82-owner',true);
-  r2 := ckp.apply(jsonb_build_object('about', r_p->>'proposal_iri'));
-  IF (r2->>'ok')::boolean IS NOT TRUE THEN
-    RAISE EXCEPTION 's82 (h) FAIL — the OWNER''s identical apply did not land (%): a wall, not a gate', r2->>'error';
-  END IF;
-  RAISE NOTICE 's82 (h) PASS — live path: stranger refused not_owner by the proposal @id; the owner''s identical apply landed (epoch %)', r2->>'epoch';
-
-  DELETE FROM ckp.instances WHERE id = 's82-sess-proj' OR id = pid
-     OR (body->>'type' = C||'Vote' AND body->>(C||'about') = r_p->>'proposal_iri');
+  r2 := ckp.vote(jsonb_build_object('about', r_p->>'proposal_iri', 'value','approve'));
+  IF r2->>'state' IS DISTINCT FROM 'applied' THEN
+    RAISE EXCEPTION 's82 (h) FAIL — the OWNER''s own yes did not settle it: %', r2; END IF;
+  RAISE NOTICE 's82 (h) PASS — a stranger''s vote and apply move nothing; the owner''s yes puts it in force (epoch %)', r2->>'epoch';
 END $$;
 
-\echo 's82 PASS — ownedBy unpatchable by anyone, projectKind unpatchable by anyone, one id vocabulary, the live apply path gated'
+\echo 's82 PASS — ownedBy unpatchable by anyone, projectKind unpatchable by anyone, one id vocabulary, and applying decides nothing'

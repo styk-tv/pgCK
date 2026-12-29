@@ -33,6 +33,7 @@ BEGIN
   INSERT INTO ckp.instances(id, body) VALUES
     ('s87-r-proj', jsonb_build_object('@id','urn:ckp:project:s87r','type',C||'Project',
        'http://www.w3.org/2000/01/rdf-schema#label','s87r', C||'ownedBy','urn:ckp:participant:s87-owner')),
+    ('s87-r-kernel', jsonb_build_object('@id','urn:ckp:s87r/kernel','type',C||'Kernel')),
     ('s87-r-grant', jsonb_build_object('@id','ckp://Grant#s87-propose','type',C||'Grant',
        C||'permDomain','governance', C||'permAction','propose', C||'permTarget','urn:ckp:s87r/organ/ck')),
     ('s87-r-role', jsonb_build_object('@id','ckp://Role#s87-proposer','type',C||'Role',
@@ -70,6 +71,7 @@ BEGIN
   RAISE NOTICE 's87 (c) PASS — Memberships are the owner''s to seal (%…)', left(msg,40);
 
   DELETE FROM ckp.instances WHERE id LIKE 's87-%' OR body->>'@id' LIKE '%s87r%';
+  DELETE FROM ckp.kernel_epoch WHERE kernel = 's87r';
 END $$;
 
 \echo 's87 PASS — onBehalfOf server-derived with absence as the signal; roles narrow per-action and only the owner binds them'

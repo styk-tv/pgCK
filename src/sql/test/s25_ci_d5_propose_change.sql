@@ -9,6 +9,8 @@
 
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s25-test')->>'ok' AS kernel;
 
 -- (a) a well-formed proposal seals a Proposal{pending} through the governance plane.
 DO $$
@@ -17,7 +19,7 @@ BEGIN
   SET LOCAL ROLE ck_participant;
   BEGIN
     res := ckp.dispatch('kernel.propose_change',
-      '{"op":"add_property","about":"urn:ckp:demo/kernel/board","requires_quorum":2,"detail":{"targetClass":"urn:ckp:demo/type/S25","path":"urn:ckp:demo/type/s25p"}}'::jsonb);
+      '{"op":"add_property","about":"urn:ckp:s25-test/kernel/ck","requires_quorum":2,"detail":{"targetClass":"urn:ckp:s25-test/type/S25","path":"urn:ckp:s25-test/type/s25p"}}'::jsonb);
   EXCEPTION WHEN OTHERS THEN failed := SQLERRM; END;
   RESET ROLE;
   IF failed IS NOT NULL THEN RAISE EXCEPTION 's25 FAIL: propose_change errored: %', failed; END IF;
@@ -37,7 +39,7 @@ DECLARE res jsonb; v_before bigint;
 BEGIN
   v_before := (SELECT count(*) FROM ckp.instances);
   SET LOCAL ROLE ck_participant;
-  res := ckp.dispatch('kernel.propose_change', '{"op":"drop_table_haha","about":"urn:ckp:demo/kernel/board"}'::jsonb);
+  res := ckp.dispatch('kernel.propose_change', '{"op":"drop_table_haha","about":"urn:ckp:s25-test/kernel/ck"}'::jsonb);
   RESET ROLE;
   -- #28: an op with no projector (incl. a garbage op) is refused at propose.
   IF res->>'error' <> 'op_has_no_projector' THEN RAISE EXCEPTION 's25 FAIL: unknown op not rejected: %', res; END IF;
@@ -52,6 +54,19 @@ BEGIN
   res := ckp.dispatch('kernel.propose_change', jsonb_build_object('op','add_class','about','urn:x> . <evil> a <bad'));
   RESET ROLE;
   IF res->>'error' <> 'invalid_about' THEN RAISE EXCEPTION 's25 FAIL: injection-shaped about not rejected: %', res; END IF;
+END $$;
+
+-- (d) a kernel nobody created has no one to agree for it: refused by name, nothing sealed.
+DO $$
+DECLARE res jsonb; v_before bigint := (SELECT count(*) FROM ckp.instances);
+BEGIN
+  SET LOCAL ROLE ck_participant;
+  res := ckp.dispatch('kernel.propose_change',
+    '{"op":"add_class","about":"urn:ckp:s25-nobody/kernel/ck","detail":{"class":"urn:ckp:s25-nobody/type/X"}}'::jsonb);
+  RESET ROLE;
+  IF res->>'error' IS DISTINCT FROM 'unknown_kernel' OR res->>'hint' IS NULL THEN
+    RAISE EXCEPTION 's25 FAIL: a change of a kernel that does not exist was not refused by name: %', res; END IF;
+  IF (SELECT count(*) FROM ckp.instances) <> v_before THEN RAISE EXCEPTION 's25 FAIL: the refused proposal sealed something'; END IF;
 END $$;
 
 \echo s25_ci_d5_propose_change: PASS

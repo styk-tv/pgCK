@@ -28,6 +28,7 @@ SELECT set_config('ckp.requester','svc:smoke-suite',false);
 
 -- (a) alpha registers a query affordance through the governance plane and calls it.
 SET ckp.project = 's63-alpha';
+SELECT ckp.germinate_kernel('s63-alpha')->>'ok' AS kernel;
 DO $$
 DECLARE pr jsonb; vt jsonb; ap jsonb; piri text; res jsonb;
   Q text := 'PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> '
@@ -41,8 +42,8 @@ BEGIN
   vt := ckp.dispatch('kernel.vote', jsonb_build_object('about', piri, 'value','approve'));
   IF (vt->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's63 FAIL (a): vote: %', vt; END IF;
   ap := ckp.dispatch('kernel.apply', jsonb_build_object('about', piri));
-  IF (ap#>>'{applied,query_affordance}') <> 's63.alpha.probe' THEN
-    RAISE EXCEPTION 's63 FAIL (a): not registered at apply: %', ap; END IF;
+  IF (pr#>>'{applied,query_affordance}') IS DISTINCT FROM 's63.alpha.probe' THEN
+    RAISE EXCEPTION 's63 FAIL (a): not registered when the change settled: %', pr; END IF;
 
   res := ckp.dispatch('s63.alpha.probe', '{}'::jsonb);
   IF (res->>'ok') IS DISTINCT FROM 'true' THEN

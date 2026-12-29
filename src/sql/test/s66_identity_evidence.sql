@@ -18,6 +18,8 @@
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
 SET ckp.project = 's66-test';
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s66-test')->>'ok' AS kernel;
 
 -- fixture type through governance (declared, judged — never invented).
 DO $$

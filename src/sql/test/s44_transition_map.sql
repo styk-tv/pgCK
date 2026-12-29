@@ -11,6 +11,8 @@
 
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s44-test')->>'ok' AS kernel;
 
 -- ensure this project's kernel graph exists + empty (the governance apply populates it).
 DO $setup$ DECLARE g bigint; BEGIN g := pgrdf.add_graph('urn:ckp:s44-test/kernel/ck'); PERFORM pgrdf.clear_graph(g);
@@ -63,8 +65,8 @@ BEGIN
   PERFORM ckp.dispatch('kernel.vote', jsonb_build_object('about', piri, 'value','approve'));
   ap := ckp.dispatch('kernel.apply', jsonb_build_object('about', piri));
   IF (ap->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's44 FAIL (1): apply rejected: %', ap; END IF;
-  IF (ap#>>'{applied,graph_changed}') IS DISTINCT FROM 'true' THEN
-    RAISE EXCEPTION 's44 FAIL (1): transition map not applied to the kernel graph: %', ap; END IF;
+  IF (pr#>>'{applied,graph_changed}') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION 's44 FAIL (1): transition map not applied to the kernel graph: %', pr; END IF;
 END $$;
 
 -- two ships (lifecycle defaults to 'planned'; generic create sets no lifecycle_state).

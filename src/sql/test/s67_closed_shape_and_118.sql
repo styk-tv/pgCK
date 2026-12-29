@@ -23,6 +23,8 @@
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
 SET ckp.project = 's67-test';
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s67-test')->>'ok' AS kernel;
 
 -- (1)+(2) the locked shape, through governance.
 DO $$

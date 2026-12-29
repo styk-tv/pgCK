@@ -15,6 +15,8 @@
 
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s41-test')->>'ok' AS kernel;
 SET ckp.project = 's41-test';
 
 -- seed labeled RDF data the governed query will search.
@@ -48,8 +50,8 @@ BEGIN
   IF (vt->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's41 FAIL (1): vote rejected: %', vt; END IF;
   ap := ckp.dispatch('kernel.apply', jsonb_build_object('about', piri));
   IF (ap->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's41 FAIL (1): apply rejected: %', ap; END IF;
-  IF (ap#>>'{applied,query_affordance}') <> 'demo.search' THEN
-    RAISE EXCEPTION 's41 FAIL (1): query affordance not registered at apply: %', ap; END IF;
+  IF (pr#>>'{applied,query_affordance}') IS DISTINCT FROM 'demo.search' THEN
+    RAISE EXCEPTION 's41 FAIL (1): query affordance not registered when the change settled: %', pr; END IF;
 END $$;
 
 -- (2) a participant dispatches the governed verb with a bound term — matching rows, no query text.

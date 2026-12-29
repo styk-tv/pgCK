@@ -21,6 +21,8 @@
 
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s64-test')->>'ok' AS kernel;
 SET ckp.project = 's64-test';
 
 -- (0) declare the citing type through governance: s64:Report cites a surface.
@@ -40,8 +42,8 @@ BEGIN
   IF (ap->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's64 FAIL (0): apply rejected: %', ap; END IF;
 END $$;
 
--- (1) the AGREEMENT: quorum 2, two distinct named parties — an obligation is
---     never one party's reflex. Then apply registers it.
+-- (1) the AGREEMENT: quorum 2, two distinct parties — an obligation is never one
+--     party's reflex. The proposer is one, a named second one settles it.
 DO $$
 DECLARE pr jsonb; vt jsonb; ap jsonb; piri text;
 BEGIN
@@ -50,17 +52,15 @@ BEGIN
     'detail', jsonb_build_object('obligation','cite-real-surface',
       'targetType','urn:ckp:s64-test/type/Report', 'check','digest-match')));
   IF (pr->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's64 FAIL (1): propose rejected: %', pr; END IF;
+  IF pr->>'state' IS DISTINCT FROM 'pending' THEN RAISE EXCEPTION 's64 FAIL (1): one party bound it alone: %', pr; END IF;
   piri := pr->>'proposal_iri';
-  PERFORM set_config('ckp.requester', 'svc:s64-party-one', true);
-  vt := ckp.dispatch('kernel.vote', jsonb_build_object('about', piri, 'value','approve'));
-  IF (vt->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's64 FAIL (1): vote one rejected: %', vt; END IF;
   PERFORM set_config('ckp.requester', 'svc:s64-party-two', true);
   vt := ckp.dispatch('kernel.vote', jsonb_build_object('about', piri, 'value','approve'));
-  IF (vt->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's64 FAIL (1): vote two rejected: %', vt; END IF;
+  IF (vt->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's64 FAIL (1): the second party''s vote rejected: %', vt; END IF;
   ap := ckp.dispatch('kernel.apply', jsonb_build_object('about', piri));
   IF (ap->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's64 FAIL (1): apply rejected: %', ap; END IF;
-  IF (ap#>>'{applied,proof_obligation}') <> 'cite-real-surface' THEN
-    RAISE EXCEPTION 's64 FAIL (1): obligation not registered at apply: %', ap; END IF;
+  IF (vt#>>'{applied,proof_obligation}') IS DISTINCT FROM 'cite-real-surface' THEN
+    RAISE EXCEPTION 's64 FAIL (1): obligation not registered when the second party agreed: %', vt; END IF;
 END $$;
 
 -- (2) THE HOLE, CLOSED: a fabricated sixty-four-hex digest is form-valid (the

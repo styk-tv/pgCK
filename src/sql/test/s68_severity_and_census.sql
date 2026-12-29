@@ -19,6 +19,8 @@
 \set ON_ERROR_STOP 1
 CALL ckp.bootstrap_kernel();
 SET ckp.project = 's68-test';
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s68-test')->>'ok' AS kernel;
 
 -- (0) fixture: a governed type whose shape carries BOTH severities — name
 -- required (default = Violation), note recommended (explicit sh:Warning).

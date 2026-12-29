@@ -9,8 +9,10 @@
 --
 -- Run (booted + kernel loaded by the smoke): psql … < s62_epoch_materialization.sql
 \set ON_ERROR_STOP 1
-SELECT set_config('ckp.project','demo',false);
+SELECT set_config('ckp.project','s62-test',false);
 CALL ckp.bootstrap_kernel();
+-- a kernel of its own, whose owner is the identity these tests act as
+SELECT ckp.germinate_kernel('s62-test')->>'ok' AS kernel;
 INSERT INTO ckp.config(k,v) VALUES ('identity_key','demo-secret')
   ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v;
 
@@ -19,7 +21,7 @@ DO $noproj$
 DECLARE res jsonb;
 BEGIN
   res := ckp.dispatch('kernel.propose_change',
-    '{"op":"set_quorum","about":"urn:ckp:demo/kernel/board","requires_quorum":1}'::jsonb);
+    '{"op":"set_quorum","about":"urn:ckp:s62-test/kernel/board","requires_quorum":1}'::jsonb);
   IF (res->>'ok') IS DISTINCT FROM 'false' OR (res->>'error') <> 'op_has_no_projector' THEN
     RAISE EXCEPTION 's62 FAIL: projectorless op must be refused at propose, got %', res;
   END IF;
@@ -32,7 +34,7 @@ DO $apply$
 DECLARE r jsonb; piri text;
 BEGIN
   r := ckp.dispatch('kernel.propose_change',
-    '{"op":"add_class","about":"urn:ckp:demo/kernel/board","requires_quorum":1,"detail":{"class":"urn:ckp:demo/type/S62Thing"}}'::jsonb);
+    '{"op":"add_class","about":"urn:ckp:s62-test/kernel/board","requires_quorum":1,"detail":{"class":"urn:ckp:s62-test/type/S62Thing"}}'::jsonb);
   IF (r->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's62 FAIL: propose: %', r; END IF;
   piri := r->>'proposal_iri';
   PERFORM ckp.dispatch('kernel.vote', jsonb_build_object('about', piri, 'value','approve'));
@@ -52,13 +54,14 @@ DECLARE
 BEGIN
   -- the Materialization sealed for this epoch
   SELECT body INTO v_mat FROM ckp.instances
-    WHERE body->>'type' = C||'Materialization' AND body->>(C||'toEpoch') = e::text;
+    WHERE body->>'type' = C||'Materialization' AND body->>'@id' = format('urn:ckp:s62-test/materialization/%s', e)
+      AND body->>(C||'toEpoch') = e::text;
   IF v_mat IS NULL THEN RAISE EXCEPTION 's62 FAIL: no sealed Materialization for epoch %', e; END IF;
-  IF v_mat->>(C||'materializes') <> 'urn:ckp:demo/kernel/ck' THEN
+  IF v_mat->>(C||'materializes') <> 'urn:ckp:s62-test/kernel/ck' THEN
     RAISE EXCEPTION 's62 FAIL: Materialization.materializes wrong: %', v_mat->>(C||'materializes'); END IF;
   v_mat_surf := v_mat->>(C||'surfaceDigest');
   v_ep_iri   := v_mat->>(C||'producesEpoch');
-  IF v_ep_iri <> format('urn:ckp:demo/epoch/%s', e) THEN
+  IF v_ep_iri <> format('urn:ckp:s62-test/epoch/%s', e) THEN
     RAISE EXCEPTION 's62 FAIL: producesEpoch wrong: %', v_ep_iri; END IF;
 
   -- follow producesEpoch to the Epoch resource; it names the same surface
@@ -70,7 +73,7 @@ BEGIN
 
   -- RE-DERIVE the surface digest from the shapes at this epoch — the sealed
   -- claim must equal a fresh computation, or the digest is a trusted number.
-  v_rederived := ckp._surface_digest(ckp._composed_shapes('demo'));
+  v_rederived := ckp._surface_digest(ckp._composed_shapes('s62-test'));
   IF v_rederived <> v_mat_surf THEN
     RAISE EXCEPTION 's62 FAIL: surfaceDigest not re-derivable — sealed % vs recomputed %', v_mat_surf, v_rederived;
   END IF;

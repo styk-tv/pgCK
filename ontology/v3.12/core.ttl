@@ -572,7 +572,7 @@ ckp:proposalOp a owl:DatatypeProperty ;
 
 ckp:requiresQuorum a owl:DatatypeProperty ;
   rdfs:range xsd:integer ;
-  rdfs:comment "The count of distinct approving participants a change clears. A quorum of one is operator-declared, never fleet agreement." .
+  rdfs:comment "How many voices have to agree at least before a change takes effect, whatever the rule of its kernel asks for (ckp:agreement)." .
 
 ckp:voteValue a owl:DatatypeProperty ;
   rdfs:domain ckp:Vote ;
@@ -817,7 +817,7 @@ ckp:KernelShape a sh:NodeShape ;
   # and §2's contradiction detector lives in that band, so it would vanish
   # silently rather than fail.
   # 0.5.2 — who must agree before a governed change takes effect. No minCount: a kernel
-  # sealed before the property existed has no rule, and keeps the older counted quorum.
+  # sealed before the property existed has the rule its project's kind stood for.
   sh:property [ sh:path ckp:agreement ; sh:maxCount 1 ; sh:datatype xsd:string ;
                 sh:in ( "bot" "bot+bot" "bot+human" "human" ) ] ;
   sh:property [ sh:path ckp:thresholdDefer ; sh:maxCount 1 ; sh:datatype xsd:decimal ;
