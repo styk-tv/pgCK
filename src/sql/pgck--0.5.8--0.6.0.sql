@@ -13,20 +13,27 @@ CREATE TABLE IF NOT EXISTS ckp.composed (
 
 CREATE OR REPLACE FUNCTION ckp._graph_marks(p_iris text[])
  RETURNS text
- LANGUAGE sql
+ LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
-  SELECT ckp.version()||' '||(SELECT extversion FROM pg_extension WHERE extname = 'pgrdf')||E'\n'||
-         string_agg(i.iri||' '||COALESCE(m.mark, '-'), E'\n' ORDER BY i.iri)
-    FROM (SELECT DISTINCT unnest(p_iris) AS iri) i
-    LEFT JOIN pgrdf._pgrdf_graphs g ON g.iri = i.iri
-    LEFT JOIN (
-      SELECT q.graph_id, count(*)||' '||
-             sum(hash_record_extended((q.subject_id, q.predicate_id, q.object_id, q.is_inferred), 0)) AS mark
-        FROM pgrdf._pgrdf_quads q
-       WHERE q.graph_id = ANY (ARRAY(SELECT graph_id FROM pgrdf._pgrdf_graphs WHERE iri = ANY (p_iris)))
-       GROUP BY q.graph_id) m ON m.graph_id = g.graph_id;
+DECLARE
+  v_iri  text;
+  v_id   bigint;
+  v_mark text;
+  v_all  text := ckp.version()||' '||(SELECT extversion FROM pg_extension WHERE extname = 'pgrdf');
+BEGIN
+  -- One graph at a time, by its number. Asked for several at once, PostgreSQL opens every graph
+  -- of the door: 530 ms with 2,000 of them, instead of 1. So does a plan that is kept for any graph.
+  FOR v_iri IN SELECT DISTINCT unnest(p_iris) ORDER BY 1 LOOP
+    SELECT graph_id INTO v_id FROM pgrdf._pgrdf_graphs WHERE iri = v_iri;
+    SELECT count(*)||' '||COALESCE(sum(hash_record_extended((q.subject_id, q.predicate_id, q.object_id, q.is_inferred), 0)), 0)
+      INTO v_mark FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_id;
+    v_all := v_all||E'\n'||v_iri||' '||v_mark;
+  END LOOP;
+  RETURN v_all;
+END;
 $function$
 ;
 

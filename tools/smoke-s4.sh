@@ -112,6 +112,7 @@ SUITE=(
   s104_waves.sql
   s105_reads_go_first.sql
   s106_the_joined_graph.sql
+  s107_a_full_door.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }
