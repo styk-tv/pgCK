@@ -5677,15 +5677,11 @@ COMMENT ON FUNCTION ckp._ttl_string(text) IS
   'which is SQL quoting — wherever caller text is written into a Turtle template.';
 
 CREATE OR REPLACE FUNCTION ckp.germinate_kernel(p_project text, p_label text DEFAULT NULL,
-                                                -- 0.4.81: DEFAULT NULL, not
-                                                -- 'personal'. NULL is the ABSENCE
-                                                -- itself; ProjectShape then refuses
-                                                -- on minCount/sh:in and names the
-                                                -- clause, instead of the substrate
-                                                -- choosing a kind nobody asked for.
+                                                -- the older way to say the rule:
+                                                -- personal is bot, shared is bot+bot
                                                 p_kind text DEFAULT NULL,
-                                                -- 0.5.2: who must agree to a change.
-                                                -- Left out, it follows the kind.
+                                                -- who must agree to a change; left
+                                                -- out, the kernel's own agent is enough
                                                 p_agreement text DEFAULT NULL)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -5706,13 +5702,12 @@ DECLARE
   v_pid   text := format('urn:ckp:project:%s', p_project);
   v_prior text;
   v_seeded boolean;
-  v_rule   text := COALESCE(p_agreement, CASE p_kind WHEN 'personal' THEN 'bot' WHEN 'shared' THEN 'bot+bot' END);
-  v_kind   text := CASE p_agreement WHEN 'bot' THEN 'personal' WHEN 'human' THEN 'personal'
-                                    WHEN 'bot+bot' THEN 'shared' WHEN 'bot+human' THEN 'shared' ELSE p_kind END;
+  v_rule   text := COALESCE(p_agreement, CASE p_kind WHEN 'personal' THEN 'bot' WHEN 'shared' THEN 'bot+bot'
+                                                     ELSE COALESCE(p_kind, 'bot') END);
 BEGIN
-  IF p_agreement IS NOT NULL AND p_agreement NOT IN ('bot', 'bot+bot', 'bot+human', 'human') THEN
+  IF v_rule NOT IN ('bot', 'bot+bot', 'bot+human', 'human') THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023',
-      'error', 'invalid_agreement', 'value', p_agreement,
+      'error', 'invalid_agreement', 'value', v_rule,
       'allowed', jsonb_build_array('bot', 'bot+bot', 'bot+human', 'human'));
   END IF;
   IF p_project IS NULL OR btrim(p_project) = '' THEN
@@ -5826,8 +5821,11 @@ $ttl$, v_base, ckp._ttl_string(v_label), v_pid,
     'type', 'https://conceptkernel.org/ontology/v3.11/core#Project',
     '@id',  v_pid,
     'http://www.w3.org/2000/01/rdf-schema#label', v_label,
-    'https://conceptkernel.org/ontology/v3.11/core#projectKind', v_kind,
-    'https://conceptkernel.org/ontology/v3.11/core#ownedBy', v_owner));
+    'https://conceptkernel.org/ontology/v3.11/core#ownedBy', v_owner)
+    -- an upgraded door asks for the kind until ckp.boot() has loaded this version's law
+    || CASE WHEN ckp._law_declares_decisions() THEN '{}'::jsonb
+            ELSE jsonb_build_object('https://conceptkernel.org/ontology/v3.11/core#projectKind',
+                   CASE WHEN v_rule IN ('bot', 'human') THEN 'personal' ELSE 'shared' END) END);
 
   -- 3. the Kernel as a SEALED, ATTRIBUTED fact — so the kernel exists in the ledger
   --    and not only as quads a stranger could have written.
@@ -6519,6 +6517,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('not_owner',                  '42501', 'the acting identity is not the declared owner of the target project; quorum answers whether enough parties AGREED, ownership answers whether THIS party may enact — ask the owner'),
   ('ownership_not_patchable',    '42501', 'who owns a kernel decides who may change it, so no plain update writes ckp:ownedBy; its owner hands it on with set_kernel_policy, field owner'),
   ('type_declared_elsewhere',    '42501', 'a type is changed only where it is declared: the shared law, a module or another project. Make your own type under urn:ckp:<project>/type/ instead'),
+  ('kind_not_patchable',         '42501', 'the kind of an older project still says who has to agree; that is changed as the rule of the kernel, with set_kernel_policy, field agreement'),
   ('unknown_person',             '42704', 'the new owner of a kernel is a person who has signed in at this door; a kernel owned by a misspelled name could never move again'),
   ('role_required',              '42501', 'this project seals Memberships (Tier-2 roles) and the acting participant holds no Role whose Grant carries the needed permAction; roles NARROW — a project with no Memberships imposes nothing, and the owner is never narrowed by roles they set'),
   ('no_orbit_declared',          '42704', 'the kernel declares no orbitPeriodSeconds/orbitAnchor — no orbit is a real answer, not a zero; declare the law through propose→vote→apply'),
@@ -7242,14 +7241,21 @@ AS $function$
 $function$
 ;
 
--- The kernel's rule, or NULL for a kernel that has none.
+-- The kernel's rule. One from before the rules has the one its project's kind stood for: a
+-- shared project needs a second workspace, any other only its own agent. NULL: no such kernel.
 CREATE OR REPLACE FUNCTION ckp._agreement_rule(p_project text)
  RETURNS text
  LANGUAGE sql
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-  SELECT i.body->>'https://conceptkernel.org/ontology/v3.11/core#agreement' FROM ckp.instances i
+  SELECT COALESCE(i.body->>'https://conceptkernel.org/ontology/v3.11/core#agreement',
+                  CASE (SELECT p.body->>'https://conceptkernel.org/ontology/v3.11/core#projectKind' FROM ckp.instances p
+                         WHERE p.body->>'@id' = 'urn:ckp:project:'||p_project
+                           AND p.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Project'
+                         ORDER BY p.ts_created DESC LIMIT 1)
+                    WHEN 'shared' THEN 'bot+bot' ELSE 'bot' END)
+    FROM ckp.instances i
    WHERE i.body->>'@id' = 'urn:ckp:'||p_project||'/kernel'
      AND i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Kernel'
    ORDER BY i.ts_created DESC LIMIT 1;
@@ -7572,6 +7578,8 @@ BEGIN
       IF p_body->>(C||'ownedBy') IS DISTINCT FROM v_old->>(C||'ownedBy') THEN
         v_what := format('%s is owned by %s. The owner of a kernel changes only through kernel.propose_change {op: set_kernel_policy, detail: {field: owner, value: …}}',
                          v_old->>'@id', v_old->>(C||'ownedBy'));
+      ELSIF p_body->>(C||'projectKind') IS DISTINCT FROM v_old->>(C||'projectKind') THEN
+        v_what := 'who has to agree is said by the rule of the kernel, which changes only through kernel.propose_change {op: set_kernel_policy, detail: {field: agreement, value: …}}';
       END IF;
     ELSIF v_type = C||'Vote' THEN
       v_what := 'a vote is never rewritten. Vote again: the latest vote counts';
@@ -10644,27 +10652,13 @@ BEGIN
         'hint', 'who owns a kernel decides who may change it, so no plain update writes it. Its owner hands it on with '
                 'kernel.propose_change {op: set_kernel_policy, detail: {field: owner, value: urn:ckp:participant:<id>}}');
     END IF;
-    -- projectKind is the quorum floor (C-1/L-8): a stranger flipping a shared
-    -- project to personal drops the floor to 1 and self-approves — the same
-    -- takeover as rewriting the owner, one link over. Bind only what declared
-    -- itself, exactly as apply's gate does: a declared owner gates the field,
-    -- an unowned instance imposes nothing.
+    -- The kind of a project from before the rules still says who has to agree, so writing it
+    -- would loosen the rule without anyone agreeing.
     IF v_keyiri = 'https://conceptkernel.org/ontology/v3.11/core#projectKind' THEN
-      DECLARE
-        v_owner text := v_cur->>'https://conceptkernel.org/ontology/v3.11/core#ownedBy';
-        v_me    text := NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), '');
-      BEGIN
-        IF v_owner IS NOT NULL THEN
-          v_me := CASE WHEN v_me IS NULL THEN NULL
-                       ELSE 'urn:ckp:participant:'||ckp._slug(v_me) END;
-          IF v_me IS DISTINCT FROM v_owner THEN
-            RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
-              'error', 'not_owner', 'key', v_keyiri, 'owner', v_owner,
-              'hint', 'ckp:projectKind is the quorum floor: only the declared owner may move '
-                      'it. An unowned instance imposes nothing — the 0.4.81 rule.');
-          END IF;
-        END IF;
-      END;
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
+        'error', 'kind_not_patchable', 'key', v_keyiri, 'id', v_id,
+        'hint', 'who has to agree to a change is said by the kernel''s rule. Change it with '
+                'kernel.propose_change {op: set_kernel_policy, detail: {field: agreement, value: bot | bot+bot | bot+human | human}}');
     END IF;
     v_cur := v_cur || jsonb_build_object(v_keyiri, v_val);  -- `->` value: preserves number/bool/object
   END LOOP;

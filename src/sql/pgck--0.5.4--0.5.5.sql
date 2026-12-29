@@ -10,6 +10,7 @@ DROP FUNCTION IF EXISTS ckp._answer_decision(text, text, text);
 INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('ownership_not_patchable',    '42501', 'who owns a kernel decides who may change it, so no plain update writes ckp:ownedBy; its owner hands it on with set_kernel_policy, field owner'),
   ('type_declared_elsewhere',    '42501', 'a type is changed only where it is declared: the shared law, a module or another project. Make your own type under urn:ckp:<project>/type/ instead'),
+  ('kind_not_patchable',         '42501', 'the kind of an older project still says who has to agree; that is changed as the rule of the kernel, with set_kernel_policy, field agreement'),
   ('unknown_person',             '42704', 'the new owner of a kernel is a person who has signed in at this door; a kernel owned by a misspelled name could never move again'),
   ('rules_too_long',             '22023', 'the working rules that bind one workspace may have 1000 characters together, because every new chat reads all of them')
 ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDED.teaches;
@@ -368,6 +369,236 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp.germinate_kernel(p_project text, p_label text DEFAULT NULL,
+                                                -- the older way to say the rule:
+                                                -- personal is bot, shared is bot+bot
+                                                p_kind text DEFAULT NULL,
+                                                -- who must agree to a change; left
+                                                -- out, the kernel's own agent is enough
+                                                p_agreement text DEFAULT NULL)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET pgrdf.auto_analyze TO 'off'
+AS $function$
+DECLARE
+  v_law_epoch boolean;
+  v_sub   text := NULLIF(current_setting('ckp.requester', true), '');
+  v_owner text;
+  v_label text := COALESCE(p_label, p_project);
+  v_iri   text := format('urn:ckp:%s/kernel/ck', p_project);
+  v_g     int;
+  v_ttl   text;
+  v_base  text := format('urn:ckp:%s', p_project);
+  v_kid   text := format('urn:ckp:%s/kernel', p_project);
+  v_pid   text := format('urn:ckp:project:%s', p_project);
+  v_prior text;
+  v_seeded boolean;
+  v_rule   text := COALESCE(p_agreement, CASE p_kind WHEN 'personal' THEN 'bot' WHEN 'shared' THEN 'bot+bot'
+                                                     ELSE COALESCE(p_kind, 'bot') END);
+BEGIN
+  IF v_rule NOT IN ('bot', 'bot+bot', 'bot+human', 'human') THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023',
+      'error', 'invalid_agreement', 'value', v_rule,
+      'allowed', jsonb_build_array('bot', 'bot+bot', 'bot+human', 'human'));
+  END IF;
+  IF p_project IS NULL OR btrim(p_project) = '' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'project required', 'sqlstate', '22004');
+  END IF;
+  -- The transport segment is one NATS token. A dotted name can never be granted
+  -- (configured_kernels drops it), so germinating one would build a kernel nobody
+  -- can ever reach. Refuse at the door with the slug it should use.
+  -- p_project is ONE transport segment, not an IRI. The metacharacter test alone
+  -- let ':' and '/' through, so a caller passing the project URN
+  -- ('urn:ckp:project:ck-lib-js') germinated a graph named
+  -- <urn:ckp:urn:ckp:project:ck-lib-js/kernel/ck> -- structurally valid, and
+  -- reachable by nobody. Measured on the bench: 22 asserted triples in exactly
+  -- that graph. Require a bare segment; the metacharacter case keeps its own
+  -- message because the slug is actionable there.
+  IF p_project ~ '[.*> \t\r\n]' THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true,
+      'sqlstate', '22023', 'error', format('kernel id %L carries a NATS subject metacharacter, so it can never be granted. Use %L.',
+                      p_project, ckp._slug(p_project)));
+  END IF;
+  IF p_project !~ '^[a-z0-9]+(-[a-z0-9]+)*$' THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true,
+      'sqlstate', '22023', 'error', format('kernel id %L is not canonical. A project name is lowercase, dashes optional, one transport segment -- use %L.',
+                      p_project, ckp._slug(regexp_replace(p_project, '^.*[:/]', ''))));
+  END IF;
+  -- IDENTITY IS SERVER-DERIVED. No verified connection, no owner, no germination —
+  -- fail closed rather than mint an unowned project or invent an owner.
+  IF v_sub IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true,
+      'sqlstate', '42501', 'error', 'germination requires a verified identity: ckp.ownedBy is stamped from the connection, never supplied. Anonymous callers cannot own a project.');
+  END IF;
+  -- 0.5.2: a bot that acts for a known person creates the kernel for that person.
+  v_owner := COALESCE((SELECT a.person FROM ckp.arrivals a WHERE a.participant = ckp._participant(v_sub) AND a.kind = 'bot'),
+                      'urn:ckp:participant:' || ckp._slug(v_sub));
+
+  -- 0.4.89 (F-TAKEOVER, finding-1788052032938005000): germination CLEARS the kernel
+  -- graph and re-stamps ownedBy, and until now nothing refused a SECOND germination
+  -- of a project someone else owns. Every verified identity holds publish on every
+  -- ROSTERED segment (auth_callout::permissions_for mints input.kernel.<k>.id.<own
+  -- sub>.action.> per roster entry, measured), so any bot on a shared door could
+  -- wipe a live kernel's graph and stamp itself as its owner. The act was always
+  -- ATTRIBUTED — the four stamps never lie — but attribution is a record, not a
+  -- refusal, and a destructive act must be refused. It also blocked the bootstrap
+  -- cure for finding-1788051883233705000: a self-grant on your own segment is only
+  -- safe once re-germination is gated, or the hazard goes from bounded to open.
+  --
+  -- Ownership lives on the sealed ckp:Project (ckp:ownedBy); existence is the sealed
+  -- ckp:Kernel. FAIL CLOSED on the destructive path: an existing kernel whose owner
+  -- this ledger cannot name refuses too, rather than being clearable by anyone.
+  SELECT i.body->>'https://conceptkernel.org/ontology/v3.11/core#ownedBy' INTO v_prior
+    FROM ckp.instances i
+   WHERE i.body->>'@id' = v_pid
+     AND i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Project'
+   ORDER BY i.ts_created DESC LIMIT 1;
+  SELECT EXISTS(SELECT 1 FROM ckp.instances i
+                 WHERE i.body->>'@id' = v_kid
+                   AND i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Kernel')
+    INTO v_seeded;
+  -- 0.5.2: a kernel with a rule is created once. Doing it again would clear its graph and
+  -- its rule in one step, past everyone the rule says must agree.
+  IF v_seeded AND ckp._agreement_rule(p_project) IS NOT NULL
+     AND EXISTS (SELECT 1 FROM ckp._voice(ckp._participant(v_sub), p_project) w
+                  WHERE w.role = 'own-bot' OR ckp._participant(v_sub) = v_prior) THEN
+    RETURN jsonb_build_object('ok', true, 'already', true, 'kernel', v_kid, 'graph', v_iri,
+                              'project', v_pid, 'ownedBy', v_prior, 'organs', 3,
+                              'agreement', ckp._agreement_rule(p_project));
+  END IF;
+  IF v_seeded AND COALESCE(v_prior, '') IS DISTINCT FROM v_owner THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true,
+      'sqlstate', '42501',
+      'error', format('kernel %L is already germinated and owned by %s. Germination CLEARS the kernel graph, so re-germinating a kernel you do not own is refused -- ask its owner, or germinate a name you own.',
+                      p_project, COALESCE(v_prior, 'an owner this ledger cannot name')));
+  END IF;
+
+  -- 1. the structure — Kernel + three organs, counted dependencies, gated authorities.
+  -- 0.4.104 (C-13): the epoch stamp follows the LOADED law — ckp:epoch where the
+  -- loaded KernelShape still forces it (an upgraded door whose core predates the
+  -- rename), germinatedAtEpoch where the revised law is loaded. Emitting against
+  -- the other door's law is a MinCount refusal — the 0.4.88 G-1 defect class.
+  v_law_epoch := ckp._law_forces_kernel_epoch();
+  v_g := pgrdf.add_graph(v_iri);
+  PERFORM pgrdf.clear_graph(v_g);
+  v_ttl := format($ttl$
+@prefix ckp:  <https://conceptkernel.org/ontology/v3.11/core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<%1$s/kernel> a ckp:Kernel ; rdfs:label %2$s ; %4$s 0 ;
+  ckp:inProject <%3$s> ;
+  ckp:hasOrgan <%1$s/organ/ck> , <%1$s/organ/tool> , <%1$s/organ/data> .
+<%1$s/organ/ck>   a ckp:Organ , ckp:CK   ; ckp:organKind "ck"   ; ckp:writeAuthority "governed-only" .
+<%1$s/organ/tool> a ckp:Organ , ckp:TOOL ; ckp:organKind "tool" ; ckp:writeAuthority "readonly-on-ontology" ;
+  ckp:dependsOn <%1$s/organ/ck> .
+<%1$s/organ/data> a ckp:Organ , ckp:DATA ; ckp:organKind "data" ; ckp:writeAuthority "readwrite" ;
+  ckp:dependsOn <%1$s/organ/ck> , <%1$s/organ/tool> .
+$ttl$, v_base, ckp._ttl_string(v_label), v_pid,
+    CASE WHEN v_law_epoch THEN 'ckp:epoch' ELSE 'ckp:germinatedAtEpoch' END);
+  PERFORM pgrdf.parse_turtle(v_ttl, v_g, v_iri || '#');
+  PERFORM pgrdf.materialize(v_g);
+  GRANT ALL ON ALL TABLES    IN SCHEMA pgrdf TO ck_substrate;
+  GRANT ALL ON ALL SEQUENCES IN SCHEMA pgrdf TO ck_substrate;
+
+  -- 0.4.90 (§2): seed the epoch ledger at germination so the row EXISTS from the
+  -- kernel's first moment. Both planes then read a real 0 rather than each
+  -- rendering an absent row by its own convention.
+  INSERT INTO ckp.kernel_epoch(kernel, epoch) VALUES (p_project, 0)
+    ON CONFLICT (kernel) DO NOTHING;
+
+  -- 2. the Project — ownedBy STAMPED, never supplied. This is the triple a client
+  --    cannot write and the reason germination is a governed verb at all.
+  PERFORM set_config('ckp.governed_act', 'on', true);
+  PERFORM ckp.seal(v_pid, jsonb_build_object(
+    'type', 'https://conceptkernel.org/ontology/v3.11/core#Project',
+    '@id',  v_pid,
+    'http://www.w3.org/2000/01/rdf-schema#label', v_label,
+    'https://conceptkernel.org/ontology/v3.11/core#ownedBy', v_owner)
+    -- an upgraded door asks for the kind until ckp.boot() has loaded this version's law
+    || CASE WHEN ckp._law_declares_decisions() THEN '{}'::jsonb
+            ELSE jsonb_build_object('https://conceptkernel.org/ontology/v3.11/core#projectKind',
+                   CASE WHEN v_rule IN ('bot', 'human') THEN 'personal' ELSE 'shared' END) END);
+
+  -- 3. the Kernel as a SEALED, ATTRIBUTED fact — so the kernel exists in the ledger
+  --    and not only as quads a stranger could have written.
+  IF NOT ckp._law_declares_agreement() THEN v_rule := NULL; END IF;
+  PERFORM ckp.seal(v_kid, jsonb_build_object(
+    'type', 'https://conceptkernel.org/ontology/v3.11/core#Kernel',
+    '@id',  v_kid,
+    'http://www.w3.org/2000/01/rdf-schema#label', v_label,
+    CASE WHEN v_law_epoch THEN 'https://conceptkernel.org/ontology/v3.11/core#epoch'
+         ELSE 'https://conceptkernel.org/ontology/v3.11/core#germinatedAtEpoch' END, 0,
+    'https://conceptkernel.org/ontology/v3.11/core#inProject', v_pid,
+    -- 0.4.88 (G-1): the wire form is the SUBSTRATE's, derived from the id the caller
+    -- already named and this function already validated at the canonical guard above.
+    -- KernelShape gained transportSegment with minCount 1 in root 97f97cb2…; this
+    -- emitter did not move with it, so germination refused itself on every door
+    -- carrying that root — MinCountConstraintComponent, value null, fleet-wide.
+    -- Not caller-supplied ON PURPOSE: a payload-supplied segment is one more place
+    -- two names could disagree, and the caller has already said which project it means.
+    'https://conceptkernel.org/ontology/v3.11/core#transportSegment', p_project,
+    'https://conceptkernel.org/ontology/v3.11/core#hasOrgan',
+      -- The organs live at <base>/organ/*, NOT <base>/kernel/organ/*. Both the
+      -- graph above and pgCK's own kernel use the former; deriving these from
+      -- v_kid (which already ends in /kernel) sealed a Kernel whose hasOrgan
+      -- pointed at three resources that do not exist. KernelShape only counts
+      -- them and checks nodeKind, so the gate passed and the drift was silent.
+      jsonb_build_array(v_base||'/organ/ck', v_base||'/organ/tool', v_base||'/organ/data'))
+    || CASE WHEN v_rule IS NULL THEN '{}'::jsonb
+            ELSE jsonb_build_object('https://conceptkernel.org/ontology/v3.11/core#agreement', v_rule) END);
+  PERFORM set_config('ckp.governed_act', '', true);
+
+  -- 0.5.3 — boot declares routed verbs for every kernel that has a graph, and reading a name
+  -- is enough to make one. It then pins the digests of an empty kernel, so the kernel created
+  -- here reported drift nobody caused. Its position starts now: pin what it starts with.
+  DECLARE
+    C      text := 'https://conceptkernel.org/ontology/v3.11/core#';
+    v_src  text;
+    v_surf text;
+    v_comp int;
+    v_row  record;
+  BEGIN
+    IF EXISTS (SELECT 1 FROM ckp.instances WHERE body->>'type' = C||'Epoch' AND body->>'@id' = v_base||'/epoch/0') THEN
+      v_comp := ckp._composed_shapes(p_project);
+      v_src  := ckp._surface_digest(v_g);
+      v_surf := ckp._surface_digest(v_comp);
+      FOR v_row IN SELECT id, body FROM ckp.instances
+                    WHERE (body->>'type' = C||'Epoch' AND body->>'@id' = v_base||'/epoch/0')
+                       OR (body->>'type' = C||'Materialization' AND body->>(C||'producesEpoch') = v_base||'/epoch/0')
+                    ORDER BY ts_created LOOP
+        PERFORM ckp.seal(v_row.id, v_row.body || CASE WHEN v_row.body->>'type' = C||'Epoch'
+          THEN jsonb_build_object(C||'surfaceDigest', v_surf, C||'structuralDigest', ckp._structural_digest(v_comp))
+          ELSE jsonb_build_object(C||'surfaceDigest', v_surf, C||'sourceDigest', v_src) END);
+      END LOOP;
+      UPDATE ckp.kernel_epoch SET surface_digest = v_surf WHERE kernel = p_project AND epoch = 0;
+    END IF;
+  END;
+
+  RETURN jsonb_build_object('ok', true, 'kernel', v_kid, 'graph', v_iri,
+                            'project', v_pid, 'ownedBy', v_owner, 'organs', 3, 'agreement', v_rule);
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION ckp._agreement_rule(p_project text)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE(i.body->>'https://conceptkernel.org/ontology/v3.11/core#agreement',
+                  CASE (SELECT p.body->>'https://conceptkernel.org/ontology/v3.11/core#projectKind' FROM ckp.instances p
+                         WHERE p.body->>'@id' = 'urn:ckp:project:'||p_project
+                           AND p.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Project'
+                         ORDER BY p.ts_created DESC LIMIT 1)
+                    WHEN 'shared' THEN 'bot+bot' ELSE 'bot' END)
+    FROM ckp.instances i
+   WHERE i.body->>'@id' = 'urn:ckp:'||p_project||'/kernel'
+     AND i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Kernel'
+   ORDER BY i.ts_created DESC LIMIT 1;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._is_person(p_participant text)
  RETURNS boolean
  LANGUAGE sql
@@ -553,6 +784,8 @@ BEGIN
       IF p_body->>(C||'ownedBy') IS DISTINCT FROM v_old->>(C||'ownedBy') THEN
         v_what := format('%s is owned by %s. The owner of a kernel changes only through kernel.propose_change {op: set_kernel_policy, detail: {field: owner, value: …}}',
                          v_old->>'@id', v_old->>(C||'ownedBy'));
+      ELSIF p_body->>(C||'projectKind') IS DISTINCT FROM v_old->>(C||'projectKind') THEN
+        v_what := 'who has to agree is said by the rule of the kernel, which changes only through kernel.propose_change {op: set_kernel_policy, detail: {field: agreement, value: …}}';
       END IF;
     ELSIF v_type = C||'Vote' THEN
       v_what := 'a vote is never rewritten. Vote again: the latest vote counts';
@@ -1397,27 +1630,13 @@ BEGIN
         'hint', 'who owns a kernel decides who may change it, so no plain update writes it. Its owner hands it on with '
                 'kernel.propose_change {op: set_kernel_policy, detail: {field: owner, value: urn:ckp:participant:<id>}}');
     END IF;
-    -- projectKind is the quorum floor (C-1/L-8): a stranger flipping a shared
-    -- project to personal drops the floor to 1 and self-approves — the same
-    -- takeover as rewriting the owner, one link over. Bind only what declared
-    -- itself, exactly as apply's gate does: a declared owner gates the field,
-    -- an unowned instance imposes nothing.
+    -- The kind of a project from before the rules still says who has to agree, so writing it
+    -- would loosen the rule without anyone agreeing.
     IF v_keyiri = 'https://conceptkernel.org/ontology/v3.11/core#projectKind' THEN
-      DECLARE
-        v_owner text := v_cur->>'https://conceptkernel.org/ontology/v3.11/core#ownedBy';
-        v_me    text := NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), '');
-      BEGIN
-        IF v_owner IS NOT NULL THEN
-          v_me := CASE WHEN v_me IS NULL THEN NULL
-                       ELSE 'urn:ckp:participant:'||ckp._slug(v_me) END;
-          IF v_me IS DISTINCT FROM v_owner THEN
-            RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
-              'error', 'not_owner', 'key', v_keyiri, 'owner', v_owner,
-              'hint', 'ckp:projectKind is the quorum floor: only the declared owner may move '
-                      'it. An unowned instance imposes nothing — the 0.4.81 rule.');
-          END IF;
-        END IF;
-      END;
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
+        'error', 'kind_not_patchable', 'key', v_keyiri, 'id', v_id,
+        'hint', 'who has to agree to a change is said by the kernel''s rule. Change it with '
+                'kernel.propose_change {op: set_kernel_policy, detail: {field: agreement, value: bot | bot+bot | bot+human | human}}');
     END IF;
     v_cur := v_cur || jsonb_build_object(v_keyiri, v_val);  -- `->` value: preserves number/bool/object
   END LOOP;

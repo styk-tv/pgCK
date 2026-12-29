@@ -14,6 +14,17 @@ All notable changes to `pgCK` are logged here.
   their authors and who created the kernel stay as they are.
 - `authority.mine` names the kernel's `person` beside its `owner`.
 
+**One rule for every kernel**
+
+- There are no personal and shared projects any more. Who has to agree to a change is said by the kernel's rule
+  alone. A new kernel starts with `bot`, its own agent, and its owner changes that with `op: set_kernel_policy` and
+  `detail: {field: agreement, value: bot | bot+bot | bot+human | human}`.
+- `kernel.germinate` needs only a name. The older `projectKind` is still understood: `personal` is `bot`, `shared`
+  is `bot+bot`. It is no longer stored.
+- A kernel from before the rules has the one its project's kind stood for: a shared one needs a second workspace
+  until its owner says otherwise. The kind is not changed by `instance.update` any more (`kind_not_patchable`),
+  because that loosened the rule without anyone agreeing.
+
 **A question gets its answer**
 
 - A decision that still waits can be worded again: `decision.record` with `replaces` naming it. The old text is

@@ -260,25 +260,43 @@ INSERT INTO s97 SELECT 'c7', ckp.arrive('local-ann-s97-own_claude', 'bot', 'loca
 SELECT pg_temp.want('C7 arriving never clears a loaded graph', 'c7',
   $$r->>'created' = 'false' AND r->>'error' LIKE '%loaded directly%' AND pg_temp.has_class('s97-own', 'Kept')$$);
 
--- a kernel from before 0.5.2 has no rule and keeps the flow it had
+-- a kernel from before the rules has the one that the kind of its project stood for
 INSERT INTO s97 SELECT 'a-old', ckp.arrive('local-bob-s97-old_claude', 'bot', 'local-bob', 's97-old', NULL);
-UPDATE ckp.instances SET body = body - 'https://conceptkernel.org/ontology/v3.11/core#agreement'
- WHERE body->>'@id' = 'urn:ckp:s97-old/kernel';
+CREATE FUNCTION pg_temp.as_before(p_kernel text, p_kind text) RETURNS void LANGUAGE sql AS $$
+  UPDATE ckp.instances SET body = CASE WHEN body->>'@id' LIKE '%/kernel' THEN body - 'https://conceptkernel.org/ontology/v3.11/core#agreement'
+                                       ELSE body || jsonb_build_object('https://conceptkernel.org/ontology/v3.11/core#projectKind', p_kind) END
+   WHERE body->>'@id' IN ('urn:ckp:'||p_kernel||'/kernel', 'urn:ckp:project:'||p_kernel) $$;
+SELECT pg_temp.as_before('s97-old', 'personal');
 SELECT pg_temp.act('old', 'local-bob-s97-old_claude', 's97-old', 'kernel.propose_change', pg_temp.klass('s97-old', 'Old'));
-SELECT pg_temp.want('C8 no rule: proposing only proposes', 'old', $$r->>'state' = 'pending' AND NOT r ? 'agreement'$$);
-SELECT pg_temp.act('c9', 'local-bob-s97-old_claude', 's97-old', 'kernel.vote', pg_temp.on_('old', 'approve'));
-SELECT pg_temp.want('C9 no rule: a vote only counts', 'c9',
-  $$r->>'quorum_met' = 'true' AND NOT r ? 'agreement' AND NOT pg_temp.has_class('s97-old', 'Old')$$);
+SELECT pg_temp.want('C8 personal: its own agent is enough', 'old',
+  $$r->>'state' = 'applied' AND r->'agreement'->>'rule' = 'bot' AND pg_temp.has_class('s97-old', 'Old')$$);
+SELECT pg_temp.act('c9', 'local-ann-s97-two_claude', 's97-old', 'kernel.propose_change', pg_temp.klass('s97-old', 'Old2'));
+SELECT pg_temp.want('C9 personal: a stranger is not', 'c9', $$r->>'state' = 'pending' AND r->'agreement'->'waitingFor' = '["own-bot"]'$$);
 
-SELECT pg_temp.act('c10', 'local-bob-s97-old_claude', 's97-old', 'kernel.apply', pg_temp.on_('old'));
-SELECT pg_temp.want('C10 no rule: the owner''s own bot applies', 'c10', $$r->>'state' = 'applied' AND pg_temp.has_class('s97-old', 'Old')$$);
-SELECT pg_temp.act('old2', 'local-bob-s97-old_claude', 's97-old', 'kernel.propose_change', pg_temp.klass('s97-old', 'Old2'));
-SELECT pg_temp.act('c11v', 'local-ann-s97-two_claude', 's97-old', 'kernel.vote', pg_temp.on_('old2', 'approve'));
-SELECT pg_temp.act('c11', 'local-ann-s97-two_claude', 's97-old', 'kernel.apply', pg_temp.on_('old2'));
-SELECT pg_temp.want('C11 no rule: a stranger still does not', 'c11', $$r->>'error' = 'not_owner'$$);
-SELECT pg_temp.act('c12', 'local-ann-s97-two_claude', 's97-old', 'instance.retire',
-                   (SELECT jsonb_build_object('id', r->>'proposal', 'reason', 'as before') FROM s97 WHERE k = 'old2'));
-SELECT pg_temp.want('C12 no rule: retiring a proposal works as before', 'c12', $$r->>'ok' = 'true'$$);
+SELECT pg_temp.as_before('s97-old', 'shared');
+SELECT pg_temp.act('old3', 'local-bob-s97-old_claude', 's97-old', 'kernel.propose_change', pg_temp.klass('s97-old', 'Old3'));
+SELECT pg_temp.want('C10 shared: it needs a second workspace', 'old3',
+  $$r->>'state' = 'pending' AND r->'agreement' @> '{"rule":"bot+bot","waitingFor":["other-bot"]}'$$);
+SELECT pg_temp.act('c11a', 'local-bob-s97-old_claude', 's97-old', 'kernel.apply', pg_temp.on_('old3'));
+SELECT pg_temp.want('C11 and kernel.apply says so', 'c11a', $$r->>'error' = 'quorum_not_met' AND r->'agreement'->'waitingFor' = '["other-bot"]'$$);
+SELECT pg_temp.act('c11', 'local-ann-s97-two_claude', 's97-old', 'kernel.vote', pg_temp.on_('old3', 'approve'));
+SELECT pg_temp.want('C12 with its yes it is in effect', 'c11', $$r->>'state' = 'applied' AND pg_temp.has_class('s97-old', 'Old3')$$);
+SELECT pg_temp.act('c12p', 'local-bob-s97-old_claude', 's97-old', 'instance.update',
+  '{"id":"urn:ckp:project:s97-old","patch":{"projectKind":"personal"}}');
+SELECT pg_temp.want('C12a the kind cannot be rewritten to loosen the rule', 'c12p',
+  $$r->>'error' = 'kind_not_patchable' AND ckp._agreement_rule('s97-old') = 'bot+bot'$$);
+SELECT pg_temp.act('c12r', 'local-bob-s97-old_claude', 's97-old', 'kernel.propose_change',
+  '{"op":"set_kernel_policy","detail":{"field":"agreement","value":"bot"}}');
+SELECT pg_temp.act('c12s', 'local-ann-s97-two_claude', 's97-old', 'kernel.vote', pg_temp.on_('c12r', 'approve'));
+SELECT pg_temp.want('C12b its owner changes it like any rule', 'c12s', $$r->>'state' = 'applied' AND ckp._agreement_rule('s97-old') = 'bot'$$);
+
+-- what a new kernel gets
+SELECT pg_temp.act('g'||n, 'local-bob', 's97-new'||n, 'kernel.germinate', jsonb_build_object('project', 's97-new'||n) || p)
+  FROM (VALUES (1, '{}'::jsonb), (2, '{"projectKind":"personal"}'), (3, '{"projectKind":"shared"}'), (4, '{"agreement":"human"}'), (5, '{"projectKind":"private"}')) v(n, p);
+SELECT pg_temp.want('C12c a new kernel starts with its own agent, and the older field still says the rule', 'g1',
+  $$(SELECT string_agg(x.r->>'agreement', ' ' ORDER BY k) FROM s97 x WHERE k ~ '^g[1-4]$') = 'bot bot bot+bot human'
+    AND NOT EXISTS (SELECT 1 FROM ckp.instances WHERE body->>'@id' LIKE 'urn:ckp:project:s97-new%' AND body::text LIKE '%projectKind%')$$);
+SELECT pg_temp.want('C12d a rule nobody knows is refused', 'g5', $$r->>'error' = 'invalid_agreement' AND r->'allowed' ? 'bot+human'$$);
 
 -- a change that can never take effect is refused before anybody is asked to agree to it
 CREATE TEMP TABLE s97_impossible (n serial, op text, detail jsonb, says text);

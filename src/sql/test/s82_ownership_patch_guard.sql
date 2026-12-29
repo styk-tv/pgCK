@@ -20,10 +20,8 @@
 --                 finding.
 --   (c) POSITIVE  an unrelated patch by the same non-owner still lands — the
 --                 guard is a gate, not a wall.
---   (d) CONTROL   a NON-OWNER's projectKind patch is refused not_owner — the
---                 quorum floor (C-1/L-8) must not be movable by strangers.
---   (e) POSITIVE  the OWNER's projectKind patch lands — declaring the kind of
---                 one's own project is the owner's act.
+--   (d)(e)        a projectKind patch is refused for a stranger and for the owner: it
+--                 would loosen who has to agree without anyone agreeing.
 --   (f) POSITIVE  (E-5) a patch addressed by the stamped @id form lands
 --                 identically to the bare form — one id vocabulary, read and
 --                 write alike.
@@ -34,7 +32,7 @@
 DO $$
 DECLARE
   C text := 'https://conceptkernel.org/ontology/v3.11/core#';
-  r jsonb; v_before text; v_after text;
+  r jsonb; v_before text; v_after text; v_who text;
 BEGIN
   -- FIXTURE: a Project owned by s82-owner, kind shared. Direct INSERT is the
   -- artifact ritual: the fixture must exist BEFORE the door's rules are
@@ -76,27 +74,18 @@ BEGIN
   END IF;
   RAISE NOTICE 's82 (c) PASS — an unrelated patch by the same party lands: a gate, not a wall';
 
-  -- (d) non-owner projectKind patch: refused not_owner.
-  r := ckp.update_typed(jsonb_build_object('id','s82-proj',
-        'patch', jsonb_build_object(C||'projectKind','personal')));
-  SELECT body->>(C||'projectKind') INTO v_after FROM ckp.instances WHERE id='s82-proj';
-  IF (r->>'ok')::boolean IS TRUE OR v_after <> 'shared' THEN
-    RAISE EXCEPTION 's82 (d) FAIL — a stranger moved the quorum floor: %', r;
-  END IF;
-  IF r->>'error' IS DISTINCT FROM 'not_owner' THEN
-    RAISE EXCEPTION 's82 (d) FAIL — refused, but NOT as not_owner (got %)', r->>'error';
-  END IF;
-  RAISE NOTICE 's82 (d) PASS — non-owner projectKind patch refused not_owner: the quorum floor is not a stranger''s to move';
-
-  -- (e) the OWNER's projectKind patch lands.
-  PERFORM set_config('ckp.requester','s82-owner',true);
-  r := ckp.update_typed(jsonb_build_object('id','s82-proj',
-        'patch', jsonb_build_object(C||'projectKind','personal')));
-  SELECT body->>(C||'projectKind') INTO v_after FROM ckp.instances WHERE id='s82-proj';
-  IF (r->>'ok')::boolean IS NOT TRUE OR v_after <> 'personal' THEN
-    RAISE EXCEPTION 's82 (e) FAIL — the OWNER could not declare their own project''s kind: %', r;
-  END IF;
-  RAISE NOTICE 's82 (e) PASS — the owner''s projectKind patch lands: their project, their declaration';
+  -- (d) + (e) the kind of an older project says who has to agree: nobody patches it, its
+  -- owner neither. That changes as the rule of the kernel.
+  FOREACH v_who IN ARRAY ARRAY['s82-attacker','s82-owner'] LOOP
+    PERFORM set_config('ckp.requester',v_who,true);
+    r := ckp.update_typed(jsonb_build_object('id','s82-proj',
+          'patch', jsonb_build_object(C||'projectKind','personal')));
+    SELECT body->>(C||'projectKind') INTO v_after FROM ckp.instances WHERE id='s82-proj';
+    IF r->>'error' IS DISTINCT FROM 'kind_not_patchable' OR v_after <> 'shared' OR r->>'hint' NOT LIKE '%set_kernel_policy%' THEN
+      RAISE EXCEPTION 's82 (d) FAIL — % loosened the rule with a plain patch, or was refused for another reason: %', v_who, r;
+    END IF;
+  END LOOP;
+  RAISE NOTICE 's82 (d)(e) PASS — neither a stranger nor the owner patches projectKind: the rule changes through set_kernel_policy';
 
   -- (f) E-5: the stamped @id form patches identically to the bare form. The
   -- fixture is a full KernelShape-satisfying Kernel — an admitted type — so the
@@ -172,4 +161,4 @@ BEGIN
      OR (body->>'type' = C||'Vote' AND body->>(C||'about') = r_p->>'proposal_iri');
 END $$;
 
-\echo 's82 PASS — ownedBy unpatchable by anyone, projectKind owner-gated, one id vocabulary, the live apply path gated'
+\echo 's82 PASS — ownedBy unpatchable by anyone, projectKind unpatchable by anyone, one id vocabulary, the live apply path gated'
