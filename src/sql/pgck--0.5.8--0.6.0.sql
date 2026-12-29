@@ -12,6 +12,63 @@ CREATE TABLE IF NOT EXISTS ckp.composed (
 CREATE INDEX IF NOT EXISTS instances_name_idx ON ckp.instances USING hash ((body->>'@id'));
 CREATE INDEX IF NOT EXISTS instances_type_idx ON ckp.instances ((body->>'type'));
 
+-- The built-in verbs. A workspace called `pgck` could replace one for every kernel, by itself or by
+-- having the name before the verb was built in. Such a row becomes the built-in one again. Nothing
+-- else is touched.
+DELETE FROM ckp.plans p USING ckp.affordance_registry r
+ WHERE p.kernel = 'pgck' AND p.verb = 'concept.match' AND p.epoch > 1 AND r.kernel = 'pgck' AND r.verb = p.verb AND r.plane = 'query';
+INSERT INTO ckp.affordance_registry (kernel, verb, in_topic, plane) VALUES
+  ('pgck','surface.check',       'input.kernel.pgck.action.surface.check',       'instance'),
+  ('pgck','orbit.next',          'input.kernel.pgck.action.orbit.next',          'instance'),
+  ('pgck','signal.boundary',     'input.kernel.pgck.action.signal.boundary',     'instance'),
+  ('pgck','score.tick',          'input.kernel.pgck.action.score.tick',          'instance'),
+  ('pgck','integrity.check',     'input.kernel.pgck.action.integrity.check',     'instance'),
+  ('pgck','authority.mine',      'input.kernel.pgck.action.authority.mine',      'instance'),
+  ('pgck','wave.signals',        'input.kernel.pgck.action.wave.signals',        'instance'),
+  ('pgck','wave.oracle',         'input.kernel.pgck.action.wave.oracle',         'instance'),
+  ('pgck','wave.project',        'input.kernel.pgck.action.wave.project',        'instance'),
+  ('pgck','adoption.check',      'input.kernel.pgck.action.adoption.check',      'instance'),
+  ('pgck','surface.typecheck',   'input.kernel.pgck.action.surface.typecheck',   'instance'),
+  ('pgck','surface.unshaped',    'input.kernel.pgck.action.surface.unshaped',    'instance'),
+  ('pgck','surface.refusals',    'input.kernel.pgck.action.surface.refusals',    'instance'),
+  ('pgck','surface.declared',    'input.kernel.pgck.action.surface.declared',    'instance'),
+  ('pgck','surface.grounding',   'input.kernel.pgck.action.surface.grounding',   'instance'),
+  ('pgck','surface.explain',     'input.kernel.pgck.action.surface.explain',     'instance'),
+  ('pgck','fleet.adoptions',     'input.kernel.pgck.action.fleet.adoptions',     'instance'),
+  ('pgck','project.resolve',     'input.kernel.pgck.action.project.resolve',     'instance'),
+  ('pgck','instance.create',      'input.kernel.pgck.action.instance.create',      'instance'),
+  ('pgck','instance.update',      'input.kernel.pgck.action.instance.update',      'instance'),
+  ('pgck','instance.link',        'input.kernel.pgck.action.instance.link',        'instance'),
+  ('pgck','instance.query',       'input.kernel.pgck.action.instance.query',       'instance'),
+  ('pgck','instance.get',         'input.kernel.pgck.action.instance.get',         'instance'),
+  ('pgck','instance.verify',      'input.kernel.pgck.action.instance.verify',      'instance'),
+  ('pgck','instance.snapshot',    'input.kernel.pgck.action.instance.snapshot',    'instance'),
+  ('pgck','instance.provenance',  'input.kernel.pgck.action.instance.provenance',  'instance'),
+  ('pgck','instance.validate',    'input.kernel.pgck.action.instance.validate',    'instance'),
+  ('pgck','instance.reach',       'input.kernel.pgck.action.instance.reach',       'instance'),
+  ('pgck','instance.transition',  'input.kernel.pgck.action.instance.transition',  'instance'),
+  ('pgck','instance.retire',      'input.kernel.pgck.action.instance.retire',      'instance'),
+  ('pgck','concept.match',        'input.kernel.pgck.action.concept.match',        'instance'),
+  ('pgck','instance.explain',     'input.kernel.pgck.action.instance.explain',     'instance'),
+  ('pgck','affordances',          'input.kernel.pgck.action.affordances',          'instance'),
+  ('pgck','kernels.list',         'input.kernel.pgck.action.kernels.list',         'instance'),
+  ('pgck','participant.join',     'input.kernel.pgck.action.participant.join',     'instance'),
+  ('pgck','notify',               'input.kernel.pgck.action.notify',               'instance'),
+  ('pgck','kernel.propose_change','input.kernel.pgck.action.kernel.propose_change','governance'),
+  ('pgck','kernel.vote',          'input.kernel.pgck.action.kernel.vote',          'governance'),
+  ('pgck','kernel.apply',         'input.kernel.pgck.action.kernel.apply',         'governance'),
+  ('pgck','kernel.germinate',     'input.kernel.pgck.action.kernel.germinate',     'instance'),
+  ('pgck','decision.record',      'input.kernel.pgck.action.decision.record',      'instance'),
+  ('pgck','decision.recall',      'input.kernel.pgck.action.decision.recall',      'instance'),
+  ('pgck','wave.open',            'input.kernel.pgck.action.wave.open',            'instance'),
+  ('pgck','wave.invite',          'input.kernel.pgck.action.wave.invite',          'instance'),
+  ('pgck','wave.join',            'input.kernel.pgck.action.wave.join',            'instance'),
+  ('pgck','wave.leave',           'input.kernel.pgck.action.wave.leave',           'instance'),
+  ('pgck','wave.close',           'input.kernel.pgck.action.wave.close',           'instance'),
+  ('pgck','wave.status',          'input.kernel.pgck.action.wave.status',          'instance')
+ON CONFLICT (kernel, verb) DO UPDATE SET in_topic = EXCLUDED.in_topic, out_topic = NULL, plane = EXCLUDED.plane, delegate = false, refreshed_at = now()
+ WHERE affordance_registry.plane <> EXCLUDED.plane OR COALESCE(affordance_registry.delegate, false);
+
 INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('not_an_iri',               '22023', 'a record, a type and a property are named by an IRI: no space, and none of < > " { } | \ ^ `'),
   ('verb_is_built_in',         '42501', 'every kernel has this verb and nobody replaces it. Take a name of your own, e.g. <workspace>.<verb>'),

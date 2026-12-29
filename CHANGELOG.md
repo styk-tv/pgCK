@@ -42,7 +42,7 @@ All notable changes to `pgCK` are logged here.
   now. A title with a backslash or a line break is kept as well, which was refused before.
 - A verb that every kernel has cannot be replaced by the kernel `pgck`, whose rows those verbs are, nor by anybody when it is
   one a kernel is changed with (`verb_is_built_in`). A workspace that was called `pgck` could change `decision.record` for
-  everybody.
+  everybody. The update makes a replaced one the built-in one again.
 - How a record changes, `instance.transition`, is said by the kernel it was made in and what that kernel adopted. A step that
   stood in any other graph counted too.
 - A type that is not an IRI is refused by name wherever it is sent, with `not_an_iri`, or `type_must_be_iri` for a plain word.
