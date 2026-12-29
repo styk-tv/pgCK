@@ -186,4 +186,17 @@ if PART "SELECT pgrdf.add_graph('urn:s34:breach')" >/dev/null 2>&1; then
 fi
 echo "s34: floor holds (participant: no tables, no pgrdf) ✓"
 
+# (6) pgRDF was there first, with a graph of its own. pgCK takes over what belongs to it, tables
+# before their sequences: PostgreSQL refuses the other order.
+SU "CREATE DATABASE with_pgrdf;" >/dev/null
+SU() { docker --context "$DC" exec -i "$NAME" psql -U postgres -d with_pgrdf -v ON_ERROR_STOP=1 -tAc "$1"; }
+SU "CREATE EXTENSION pgrdf;" >/dev/null
+SU "SELECT pgrdf.parse_turtle('<urn:a> <urn:b> <urn:c> .', pgrdf.add_graph('urn:s34:mine'), 'urn:s34#');" >/dev/null
+SU "CREATE EXTENSION pgck CASCADE;" >/dev/null || fail "(6) pgCK does not install next to an existing pgRDF"
+R="$(SU "SELECT count(*) FROM pg_class c WHERE c.relnamespace = 'pgrdf'::regnamespace AND c.relkind IN ('r','p','S') AND pg_get_userbyid(c.relowner) <> 'ck_substrate'")"
+[ "$R" = "0" ] || fail "(6) $R of pgRDF's tables and sequences still belong to somebody else"
+[ "$(SU "SELECT count(*) FROM pgrdf.sparql('SELECT ?o WHERE { GRAPH <urn:s34:mine> { <urn:a> <urn:b> ?o } }')")" = "1" ] || fail "(6) the graph that was there is gone"
+SU "CALL ckp.boot();" >/dev/null || fail "(6) boot"
+echo "s34: installs next to a pgRDF that was there first ✓"
+
 echo "s34_fresh_install: PASS"

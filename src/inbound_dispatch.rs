@@ -53,9 +53,9 @@ const MAX_QUEUE: usize = 1000;
 
 /// The verbs that only look. They overtake what other chats have waiting to be written.
 ///
-/// Any other verb keeps its place, so a new one never overtakes by accident, and so does a slow
-/// question like `instance.explain`. A chat's own order holds either way: an entry that does
-/// not belong here could make others wait, but not give anybody a wrong answer.
+/// Any other verb keeps its place, so a new one never overtakes by accident. A chat's own order
+/// holds either way: an entry that does not belong here could make others wait, but not give
+/// anybody a wrong answer.
 /// `authority.mine` notes when the chat was last seen and is here all the same, because every
 /// chat begins with it. The database has the same list in `ckp._only_looks`.
 const READS: &[&str] = &[
@@ -63,6 +63,7 @@ const READS: &[&str] = &[
     "authority.mine",
     "concept.match",
     "decision.recall",
+    "instance.explain",
     "instance.get",
     "instance.query",
     "instance.reach",

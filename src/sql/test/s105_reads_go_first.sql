@@ -73,6 +73,7 @@ BEGIN
     ('affordances',       '{}'::jsonb),
     ('concept.match',     '{"term":"Decision"}'),
     ('decision.recall',   '{"topic":"wood"}'),
+    ('instance.explain',  jsonb_build_object('id', v_id)),
     ('instance.get',      jsonb_build_object('id', v_id)),
     ('instance.query',    jsonb_build_object('type', C||'Decision')),
     ('instance.reach',    jsonb_build_object('from', 'urn:ckp:s105-one/kernel', 'via', C||'inProject')),
@@ -97,6 +98,10 @@ BEGIN
     IF (r->>'ok')::boolean IS NOT TRUE THEN RAISE EXCEPTION 's105 FAIL (%): %', v.verb, r; END IF;
     RAISE NOTICE 's105 PASS (% writes nothing)', v.verb;
   END LOOP;
+  -- explain tells about this record, not about the store
+  r := ckp._dispatch_safe('instance.explain', jsonb_build_object('id', v_id))->'materialization';
+  IF (r->>'direct')::int NOT BETWEEN 5 AND 40 THEN RAISE EXCEPTION 's105 FAIL (what is known of one record): %', r; END IF;
+  RAISE NOTICE 's105 PASS (explain counts what is said about the record)';
   -- and the check itself can fail
   r := ckp._dispatch_safe('decision.record', '{"topic":"steel","decision":"d","reason":"r"}');
   IF r->>'sqlstate' IS DISTINCT FROM '25006' THEN RAISE EXCEPTION 's105 FAIL (a write goes through): %', r; END IF;

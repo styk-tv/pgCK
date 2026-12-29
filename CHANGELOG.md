@@ -36,6 +36,9 @@ All notable changes to `pgCK` are logged here.
 
 - `instance.verify` and `instance.explain` find a record by its `@id` as well. `instance.verify` answered `verified: false`
   for a sound record that was named that way.
+- pgCK installs into a database that has pgRDF already. With pgRDF 0.6.44 `CREATE EXTENSION pgck` failed there.
+- `instance.explain` tells how many statements the graph holds about the record that was asked for, and how many of them
+  were inferred. It counted the whole store, up to a second on a large door, and said the same for every record.
 
 ## 0.5.8 — 2026-12-29
 

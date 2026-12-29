@@ -226,6 +226,8 @@ BEGIN
     SELECT c.relname, c.relkind
     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE n.nspname = 'pgrdf' AND c.relkind IN ('r','p','S')
+    -- tables first: a sequence that belongs to a table goes with it, and may not have another owner
+    ORDER BY c.relkind = 'S'
   LOOP
     IF r.relkind = 'S' THEN
       EXECUTE format('ALTER SEQUENCE pgrdf.%I OWNER TO ck_substrate', r.relname);

@@ -1253,7 +1253,7 @@ CREATE OR REPLACE FUNCTION ckp._only_looks(p_verb text)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
   SELECT COALESCE(p_verb = ANY (ARRAY[
-    'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'instance.get',
+    'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'instance.explain', 'instance.get',
     'instance.query', 'instance.reach', 'instance.verify', 'instances.count', 'instances.last',
     'instances.list', 'kernels.list', 'project.resolve', 'provenance', 'snapshot.board',
     'surface.check', 'surface.declared', 'surface.explain', 'surface.refusals', 'surface.typecheck',
@@ -1279,27 +1279,32 @@ $function$;
 CREATE OR REPLACE FUNCTION ckp.explain(p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
- SECURITY DEFINER
+ STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
 DECLARE
-  v_id   text := ckp._resolve_id(p_payload->>'id');
-  v_body jsonb;
-  v_mat  jsonb;
+  v_id     text := ckp._resolve_id(p_payload->>'id');
+  v_body   jsonb;
+  v_mat    jsonb;
+  v_kernel text;
+  v_g      bigint;
 BEGIN
   SELECT body INTO v_body FROM ckp.instances WHERE id = v_id;
   IF v_body IS NULL THEN
     RETURN jsonb_build_object('ok', false, 'error', 'unknown_instance', 'sqlstate', '42704', 'id', v_id);
   END IF;
-  -- direct-vs-inferred from the engine is_inferred column (graph-wide summary for the alpha;
-  -- the per-node derivation chain is deferred — engine ask #1).
-  BEGIN
-    SELECT jsonb_build_object('direct',   count(*) FILTER (WHERE NOT is_inferred),
-                              'inferred', count(*) FILTER (WHERE is_inferred))
-    INTO v_mat FROM pgrdf._pgrdf_quads;
-  EXCEPTION WHEN OTHERS THEN
-    v_mat := jsonb_build_object('note', 'is_inferred available; counts unavailable: '||SQLERRM);
-  END;
+  -- What the graph of its kernel says about this record, and how much of it was inferred. Until
+  -- 0.6.0 this counted every statement of the store, the same number for every record.
+  v_kernel := COALESCE(substring(v_body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' FROM '^urn:ckp:([^/]+)/'), ckp._project());
+  v_g := pgrdf.graph_id(format('urn:ckp:%s/instances', v_kernel));
+  SELECT jsonb_build_object('direct',   count(*) FILTER (WHERE NOT q.is_inferred),
+                            'inferred', count(*) FILTER (WHERE q.is_inferred))
+    INTO v_mat
+    FROM pgrdf._pgrdf_quads q
+   WHERE q.graph_id = v_g
+     AND q.subject_id IN (SELECT d.id FROM pgrdf._pgrdf_dictionary d
+                           WHERE d.term_type = 1
+                             AND d.lexical_value IN (v_body->>'@id', format('urn:ckp:%s/inst/%s', v_kernel, ckp._slug(v_id)), 'urn:ckp:instance:'||v_id));
   RETURN jsonb_build_object('ok', true, 'id', v_id, 'materialization', v_mat,
                             'derivation_chain', 'deferred (engine ask #1)');
 END;
