@@ -21,8 +21,8 @@ CREATE FUNCTION pg_temp.c(p text) RETURNS text LANGUAGE sql AS $$ SELECT 'https:
 CREATE FUNCTION pg_temp.load(p_property text) RETURNS void LANGUAGE sql AS $$
   SELECT pgrdf.parse_turtle(format('@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:s112:S> a sh:NodeShape ; sh:targetClass <urn:s112/T> ; sh:property <urn:s112:%1$s> . <urn:s112:%1$s> sh:path <urn:s112/%1$s> ; sh:minCount 1 .', p_property),
                             pgrdf.add_graph('urn:ckp:module:s112')) $$;
-CREATE FUNCTION pg_temp.adopt(p_kernel text) RETURNS text LANGUAGE sql AS $$
-  SELECT pg_temp.act('instance.create', jsonb_build_object('type', pg_temp.c('Adoption'), 'adopts', 'urn:ckp:module:s112', 'intoProject', 'urn:ckp:project:'||p_kernel,
+CREATE FUNCTION pg_temp.adopt(p_kernel text, p_into text DEFAULT NULL) RETURNS text LANGUAGE sql AS $$
+  SELECT pg_temp.act('instance.create', jsonb_build_object('type', pg_temp.c('Adoption'), 'adopts', 'urn:ckp:module:s112', 'intoProject', COALESCE(p_into, 'urn:ckp:project:'||p_kernel),
     'sourceDigest', repeat('a', 64), 'intoEpoch', 0), p_kernel)->>'id' $$;
 CREATE FUNCTION pg_temp.drop_it(p_id text, p_kernel text) RETURNS jsonb LANGUAGE sql AS $$
   SELECT pg_temp.act('instance.create', jsonb_build_object('type', pg_temp.c('Supersession'), 'supersedes', 'ckp://Adoption#'||p_id), p_kernel) $$;
@@ -57,5 +57,16 @@ SELECT pg_temp.ok('the second one counts again, with its own fingerprint', pg_te
 
 -- It costs nothing when nothing changed: one fingerprint per adoption, and no new one for a question.
 SELECT pg_temp.ok('one for each adoption', count(*) = 4 AND count(DISTINCT adoption) = 4, count(*)::text) FROM ckp.adoption_pins WHERE graph_iri = 'urn:ckp:module:s112';
+
+-- It is taken with the adoption, however the kernel is written and wherever its person was at the time. Taken
+-- at the next look, it was what the module said by then, and a change in between was never told.
+SELECT ckp.arrive('local-kay-s112b_a', 'bot', 'local-kay', 's112b', 'x/s112b'), ckp.arrive('local-kay-s112c_a', 'bot', 'local-kay', 's112c', 'x/s112c'), ckp.arrive('local-kay', 'human', 'local-kay', NULL, NULL) \g /dev/null
+CREATE FUNCTION pg_temp.as_kay(p_kernel text, p_verb text, p_payload jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+BEGIN PERFORM set_config('ckp.requester', 'local-kay', true), set_config('ckp.project', p_kernel, true); RETURN ckp._dispatch_safe(p_verb, p_payload); END $$;
+CREATE TEMP TABLE far AS SELECT k, pg_temp.as_kay(at, 'instance.create', jsonb_build_object('type', pg_temp.c('Adoption'), 'adopts', 'urn:ckp:module:s112', 'intoProject', f, 'sourceDigest', repeat('a', 64), 'intoEpoch', 0)) r
+  FROM (VALUES ('s112b', 's112b', 'urn:ckp:s112b'), ('s112c', 's112', 'urn:ckp:project:s112c')) v(k, at, f);
+SELECT pg_temp.load('d') \g /dev/null
+SELECT pg_temp.ok('a change right after it is seen: '||k, r->>'ok' = 'true' AND a->>'drifted' = 'true', concat_ws(' ', r, a))
+  FROM (SELECT k, r, pg_temp.as_kay(k, 'adoption.check', '{}') a FROM far) x;
 DELETE FROM ckp.adoption_pins WHERE graph_iri = 'urn:ckp:module:s112';
 SELECT 's112 PASS — an adoption is compared with what was adopted';

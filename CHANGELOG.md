@@ -14,6 +14,8 @@ All notable changes to `pgCK` are logged here.
 - Neither works in advance. An adoption for a kernel that is not there is refused with `unknown_kernel`: that kernel would
   have been judged by it from its first day. A supersession of a record that is not there is refused with
   `unknown_instance`. A script that prepares a door in the database, without a login, may still be early.
+- What an adoption or a supersession says is fixed: which module, for which kernel, what it replaces. Whoever had made one
+  could change it later, and so move a module out of another kernel's rules or back in.
 - A vote and a proposal can't be created with `instance.create`. They were never counted, but a reader saw an approval or a
   change that is `applied`. `kernel.vote` and `kernel.propose_change` make them.
 - `add_derived_affordance` can't replace a built-in verb either.
@@ -23,6 +25,8 @@ All notable changes to `pgCK` are logged here.
 - A refusal has its code in `code`, one of those that `surface.refusals` lists. `error` is the code when a verb refuses, and a
   sentence when the record itself is refused, so a client had to take the code out of the text. `error` and `sqlstate` stay
   as they were. A fault has no code.
+- `instance.get` without an id, or with one that is not there, has a code as well. A `filter` that is no list, or that has
+  no `op`, is refused in words. The caller got a sentence of PostgreSQL before.
 - `not_your_workspace` and `not_your_record` name the kernel in `kernel`, and the `hint` says what to do in this case.
 - `instance.validate` says when this caller may not make an adoption or a supersession, in `reference.refusal`.
 - A record that its shapes refuse comes back with `violations`, the same list that `instance.validate` gives. The code, the
@@ -47,7 +51,9 @@ All notable changes to `pgCK` are logged here.
 - A module that was updated as advised, with a new adoption and a supersession, is no longer reported as changed behind the
   kernel's back. The door took one fingerprint of a module, from whoever adopted it first, and never another. Now each
   adoption has its own, and `adoption.check` names the adoption it compared in `adoption`.
-- After the update a module that was reported before is still reported. Adopting it again ends that.
+- The fingerprint is taken with the adoption, however the kernel is written in it.
+- After the update a module that was reported before is still reported. Adopting it again ends that. A kernel with the
+  obligation `structural-pin` still takes a changed module under a new name only.
 
 **A question makes nothing**
 

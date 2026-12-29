@@ -239,11 +239,11 @@ DECLARE
   v_target text := p_body->>(C||'supersedes');
   v_into   text := p_body->>(C||'intoProject');
   v_kernel text := ckp._project_of(v_into);
-  v_graph  bigint;
   v_old    ckp.instances;
   v_found  boolean := false;
   v_no     jsonb;
   v_door   boolean := EXISTS (SELECT 1 FROM ckp.arrivals a WHERE a.participant = p_participant);
+  v_loaded bigint;
 BEGIN
   IF p_body->>'type' = C||'Supersession' THEN
     IF v_target IS NULL THEN RETURN NULL; END IF;   -- the shape asks for it
@@ -259,15 +259,14 @@ BEGIN
       'hint', format('no record is named %s. supersedes takes the @id of the record that is replaced', v_target));
   END IF;
   IF v_into IS NULL THEN RETURN NULL; END IF;       -- the shape asks for it
-  IF v_kernel IS NULL OR ckp._agreement_rule(v_kernel) IS NULL THEN
-    v_graph := pgrdf.graph_id('urn:ckp:'||v_kernel||'/kernel/ck');   -- a kernel that was loaded, and never made here
-    IF NOT v_door OR EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_graph) THEN RETURN NULL; END IF;
+  IF NOT v_door AND ckp._kernel_owner(v_kernel) IS NULL THEN RETURN NULL; END IF;
+  -- one that was loaded, and never made here, is there as well
+  v_loaded := pgrdf.graph_id('urn:ckp:'||v_kernel||'/kernel/ck');
+  IF v_kernel IS NULL OR (ckp._agreement_rule(v_kernel) IS NULL AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_loaded)) THEN
     RETURN jsonb_strip_nulls(jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'unknown_kernel', 'kernel', v_kernel,
       'hint', format('intoProject names no kernel that is here: %s. Write urn:ckp:project:<kernel>. A kernel is there once its workspace has connected, or with kernel.germinate', v_into)));
   END IF;
-  IF ckp._kernel_owner(v_kernel) IS NULL
-     OR EXISTS (SELECT 1 FROM ckp._voice(p_participant, v_kernel) w WHERE w.role IN ('own-bot', 'person')) THEN
-    RETURN NULL; END IF;
+  IF EXISTS (SELECT 1 FROM ckp._voice(p_participant, v_kernel) w WHERE w.role IN ('own-bot', 'person')) THEN RETURN NULL; END IF;
   RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_workspace', 'kernel', v_kernel,
     'hint', format('which modules belong to %s is said by that workspace or its person. Ask it to adopt the module, or to replace the adoption', v_kernel));
 END;
@@ -837,6 +836,77 @@ BEGIN
                  LIMIT 1),
     'properties', v_props,
     'note', 'comments are read from the COMPOSED surface, asserted-only — what the gate judges is what this prose explains. A property with a null comment is declared but untaught; that gap is the module author''s, and now it is visible.');
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._query(p_verb text, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  N      text := 'urn:ckp:board/';
+  p_type text := p_payload->>'type';
+  p_kern text := p_payload->>'kernel';
+  p_n    int  := COALESCE((p_payload->>'n')::int, (p_payload->>'limit')::int,
+                          CASE WHEN p_verb='instances.last' THEN 10 ELSE 50 END);
+  v_res  jsonb;
+  v_total bigint;
+BEGIN
+  IF p_verb = 'instance.get' THEN
+    -- 0.4.90 (§3 id-form, operator ruling 2026-08-29). This passed the RAW id to
+    -- _envelope, which looks up ckp.instances.id — the BARE form only. Every other
+    -- form the substrate itself emits (`ckp://Type#id` for 82 of 98 rows on the
+    -- measured bench, `urn:ckp:…`) missed, and the reply was `ok:true,
+    -- instance:null` — a CONFIDENT ABSENCE about an id the substrate minted. Two
+    -- independent clients built the same private query+filter lens to work around
+    -- it, which is the proof it belongs here. _resolve_id already handled all three
+    -- forms; this call site simply never asked it.
+    --
+    -- The ruling has two halves and both ship: resolve every emitted form, AND
+    -- never null on an id we minted — an unknown id REFUSES, naming the forms.
+    DECLARE
+      v_rid text := ckp._resolve_id(p_payload->>'id');
+      v_env jsonb;
+    BEGIN
+      IF p_payload->>'id' IS NULL OR btrim(p_payload->>'id') = '' THEN
+        RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'code', 'id_required',
+          'hint', 'send `id`: the record to read, by its id or its @id', 'error', 'instance.get: id required');
+      END IF;
+      v_env := ckp._envelope(v_rid);
+      IF v_env IS NULL THEN
+        RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'code', 'unknown_instance',
+          'error', format('instance.get: no instance resolves %L. Accepted forms are the '
+                          'bare id (vote-123…), the stamped @id (ckp://Type#vote-123…), and '
+                          'urn:ckp:instance:<id>. A confident null here would be worse than '
+                          'this refusal — if you minted this id from a reply, that reply is '
+                          'the form to send back.', p_payload->>'id'));
+      END IF;
+      RETURN jsonb_build_object('ok', true, 'instance', v_env);
+    END;
+  ELSIF p_verb = 'instances.count' THEN
+    SELECT count(*) INTO v_total FROM ckp.instances
+      WHERE (p_type IS NULL OR body->>'type'=p_type OR body->>'type' LIKE '%'||p_type)
+        AND (p_kern IS NULL OR body->>(N||'target_kernel')=p_kern);
+    -- a count IS its own total: returned = total, verdict measured 'complete'
+    RETURN jsonb_build_object('ok', true, 'count', v_total)
+      || ckp._read_verdict(v_total::int, NULL, v_total);
+  ELSE  -- instances.list / instances.last
+    v_res := jsonb_build_object('ok', true, 'count', (
+        SELECT count(*) FROM ckp.instances
+        WHERE (p_type IS NULL OR body->>'type'=p_type OR body->>'type' LIKE '%'||p_type)
+          AND (p_kern IS NULL OR body->>(N||'target_kernel')=p_kern)),
+      'instances', COALESCE((
+        SELECT jsonb_agg(ckp._envelope(id) ORDER BY ts DESC)
+        FROM (SELECT id, ts_created ts FROM ckp.instances
+          WHERE (p_type IS NULL OR body->>'type'=p_type OR body->>'type' LIKE '%'||p_type)
+            AND (p_kern IS NULL OR body->>(N||'target_kernel')=p_kern)
+          ORDER BY ts_created DESC LIMIT p_n) s), '[]'::jsonb));
+    v_res := v_res || ckp._read_verdict(jsonb_array_length(v_res->'instances'), p_n, (v_res->>'count')::bigint);
+    RETURN v_res;
+  END IF;
 END;
 $function$
 ;
@@ -2034,6 +2104,7 @@ AS $function$
   SELECT code FROM ckp.refusal_registry
    WHERE code = CASE WHEN p_error LIKE '%fails the composed shape gate: %' THEN 'shape_violation'
                      WHEN p_error LIKE 'ckp.seal: type % is not admitted%' THEN 'type_not_admitted'
+                     WHEN p_error LIKE 'invalid input syntax for type %' THEN 'invalid_param'
                      ELSE substring(p_error from '^ckp[.]seal: ([a-z_]+) —') END
 $function$
 ;
@@ -2085,7 +2156,7 @@ BEGIN
      OR COALESCE((p_res->>'delegate')::boolean, false) THEN
     RETURN p_res;
   END IF;
-  SELECT * INTO r FROM ckp.refusal_registry WHERE code = p_res->>'error';
+  SELECT * INTO r FROM ckp.refusal_registry WHERE code = COALESCE(p_res->>'code', p_res->>'error');
   IF NOT FOUND THEN
     v_hint := ckp._raised_hint(p_res->>'error');
     -- fault-shaped: not in the closed set, stays unflagged
@@ -2093,7 +2164,7 @@ BEGIN
     RETURN jsonb_strip_nulls(jsonb_build_object('hint', v_hint, 'code', ckp._raised_code(p_res->>'error'))) || p_res || '{"refused": true}';
   END IF;
   v_hint := COALESCE(p_res->>'hint', r.teaches);
-  -- 0.6.1: the code has a field of its own. `error` is the code here, and a sentence when the seal refuses.
+  -- 0.6.1: the code has a field of its own. `error` is mostly the code here, and a sentence when the seal refuses.
   RETURN p_res || jsonb_build_object('refused', true, 'code', r.code,
              'sqlstate', COALESCE(p_res->>'sqlstate', r.sqlstate),
              'hint', concat_ws(' — ', v_hint, ckp._refusal_names(p_res, v_hint)));
@@ -2191,6 +2262,7 @@ DECLARE
   C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
   GOVERNED text[] := ARRAY[C||'Kernel', C||'Project', C||'Vote', C||'Proposal', C||'Decision', C||'Seat'];
   WAVE     text := 'https://conceptkernel.org/ontology/v3.11/wave#Wave';
+  FIXED    text[] := ARRAY['type', '@id', C||'adopts', C||'intoProject', C||'supersedes'];
   v_type   text := p_body->>'type';
   v_old    jsonb;
   v_was    text;
@@ -2201,6 +2273,10 @@ BEGIN
   SELECT body INTO v_old FROM ckp.instances WHERE id = p_id;
   IF v_old->>'type' = ANY(GOVERNED) AND v_type IS DISTINCT FROM v_old->>'type' THEN
     v_what := format('%s is a %s and cannot be replaced by another type', p_id, substring(v_old->>'type' from '[^#]*$'));
+  -- 0.6.1: who made one could change it, and so move a module out of another kernel's rules or back in
+  ELSIF v_old->>'type' IN (C||'Adoption', C||'Supersession')
+        AND EXISTS (SELECT 1 FROM unnest(FIXED) f WHERE p_body->>f IS DISTINCT FROM v_old->>f) THEN
+    v_what := format('what %s says is fixed. Create a Supersession of the adoption that is no longer to count, and adopt anew', v_old->>'@id');
   ELSIF v_type = C||'Decision' THEN
     v_what := 'a decision is made with decision.record, answered with kernel.vote and withdrawn with instance.retire';
   -- 0.5.8: a wave with a state is one that chats join. Without it, it is a note on a board.
@@ -2448,6 +2524,119 @@ BEGIN
   END;
   RETURN v_res || jsonb_build_object('proposal', v_pid, 'proposal_iri', 'ckp://Proposal#'||v_pid,
                                      'op', v_op, 'verified', ckp.verify(v_pid));
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.query(p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_type    text := p_payload->>'type';
+  v_proj    text := ckp._project();
+  v_ops     jsonb := '{"eq":"=","neq":"<>","lt":"<","lte":"<=","gt":">","gte":">=","contains":"LIKE"}'::jsonb;
+  v_key_re  text := '^[A-Za-z][A-Za-z0-9:#/._-]*$';   -- the unshaped-fallback key gate
+  v_propmap jsonb;          -- declared localname -> full path IRI ({} when the type is unshaped)
+  v_shaped  boolean;
+  v_where   text;
+  v_limit   int := LEAST(GREATEST(COALESCE((p_payload->>'limit')::int, 100), 1), 1000);
+  v_offset  int := GREATEST(COALESCE((p_payload->>'offset')::int, 0), 0);
+  f         jsonb;
+  v_op text; v_key_in text; v_key text; v_val text;
+  v_sql text; v_result jsonb;
+BEGIN
+  IF v_type IS NULL OR v_type !~ '^[A-Za-z]' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'invalid_type', 'sqlstate', '22023', 'type', v_type);
+  END IF;
+  IF ckp._type_name_refusal(v_type) IS NOT NULL THEN RETURN ckp._type_name_refusal(v_type); END IF;
+
+  -- Derive the type's declared property map. 0.4.51: one definition
+  -- (ckp._propmap), and this is the ONE declared exception to it — p_composed
+  -- false keeps the kernel-graph read, because v_shaped below turns the map
+  -- into a REFUSAL set for filter keys. Widening it here would newly refuse
+  -- reads that resolve today against substrate-stamped keys no shape declares.
+  -- Held as a named argument with a reason rather than tightened silently.
+  v_propmap := ckp._propmap(v_type, v_proj, false);
+  v_shaped := (v_propmap <> '{}'::jsonb);
+
+  v_where := format('(body->>%L) = %L', 'type', v_type);   -- base: this instance type only
+
+  IF jsonb_typeof(p_payload->'filter') NOT IN ('array', 'null') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'invalid_param', 'sqlstate', '22023', 'param', 'filter',
+      'hint', '`filter` is a list: [{"key": …, "op": "eq", "value": …}]');
+  END IF;
+  FOR f IN SELECT jsonb_array_elements(COALESCE(NULLIF(p_payload->'filter', 'null'), '[]'::jsonb)) LOOP
+    v_op := f->>'op'; v_key_in := f->>'key'; v_val := f->>'value';
+    IF NOT COALESCE(v_ops ? v_op, false) THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'invalid_operator', 'sqlstate', '22023', 'op', v_op,
+                                'allowed', (SELECT jsonb_agg(k) FROM jsonb_object_keys(v_ops) k));
+    END IF;
+
+    -- KEY RESOLUTION.
+    IF v_shaped THEN
+      -- shaped type: the key MUST be a declared property (by localname or full IRI).
+      IF v_propmap ? v_key_in THEN
+        v_key := v_propmap->>v_key_in;                                   -- declared localname -> IRI
+      ELSIF v_key_in IS NOT NULL
+            AND EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) e WHERE e.value = v_key_in) THEN
+        v_key := v_key_in;                                              -- already a declared full IRI
+      ELSE
+        RETURN jsonb_build_object('ok', false, 'error', 'undeclared_filter_key', 'sqlstate', '42704',
+                                  'key', v_key_in, 'type', v_type,
+                                  'declared', (SELECT jsonb_agg(k) FROM jsonb_object_keys(v_propmap) k));
+      END IF;
+    ELSE
+      -- unshaped for THIS session's project (the shape isn't in urn:ckp:<project>/kernel/ck, or
+      -- the type is genuinely unshaped). Resolve the key against the ACTUAL instance-body keys —
+      -- exact full-IRI OR by localname suffix — so the filter runs against the key the bodies use,
+      -- independent of the shape/project read (pgCK#6). Bare-key bodies (localname == key) resolve
+      -- to themselves, so s29 back-compat holds.
+      IF v_key_in IS NULL OR v_key_in !~ v_key_re THEN
+        RETURN jsonb_build_object('ok', false, 'error', 'invalid_filter_key', 'sqlstate', '22023', 'key', v_key_in);
+      END IF;
+      SELECT bk INTO v_key
+      FROM ckp.instances i
+      CROSS JOIN LATERAL jsonb_object_keys(i.body) AS bk
+      WHERE i.body->>'type' = v_type
+        AND (bk = v_key_in OR regexp_replace(bk, '^.*[/#]', '') = v_key_in)
+      LIMIT 1;
+      IF v_key IS NULL THEN
+        -- NEVER a silent [] (pgCK#6): the key maps to no stored property on this type.
+        IF EXISTS (SELECT 1 FROM ckp.instances WHERE body->>'type' = v_type) THEN
+          RETURN jsonb_build_object('ok', false, 'error', 'unresolved_shape', 'sqlstate', '42704',
+                                    'key', v_key_in, 'type', v_type,
+                                    'hint', 'no shape for this type in the session project and no instance carries this property key');
+        END IF;
+        v_key := v_key_in;   -- no instances of this type: the filtered read is legitimately empty
+      END IF;
+    END IF;
+
+    -- WHERE construction (unchanged operator logic; quote_literal values + enum operators).
+    IF v_op = 'contains' THEN
+      v_where := v_where || format(' AND (body->>%L) LIKE %L', v_key, '%'||COALESCE(v_val,'')||'%');
+    ELSIF v_op IN ('lt','lte','gt','gte') THEN
+      IF v_val IS NULL OR v_val !~ '^-?[0-9.]+$' THEN
+        RETURN jsonb_build_object('ok', false, 'error', 'invalid_numeric_value', 'sqlstate', '22023', 'op', v_op, 'value', v_val);
+      END IF;
+      v_where := v_where || format(' AND (body->>%L) ~ ''^-?[0-9.]+$'' AND (body->>%L)::numeric %s %s',
+                                   v_key, v_key, v_ops->>v_op, v_val);
+    ELSE  -- eq, neq
+      v_where := v_where || format(' AND (body->>%L) %s %L', v_key, v_ops->>v_op, v_val);
+    END IF;
+  END LOOP;
+
+  v_sql := format(
+    'SELECT jsonb_agg(jsonb_build_object(''id'', id, ''body'', body) ORDER BY id) '
+    'FROM (SELECT id, body FROM ckp.instances WHERE %s ORDER BY id LIMIT %s OFFSET %s) t',
+    v_where, v_limit, v_offset);
+  EXECUTE v_sql INTO v_result;
+  RETURN jsonb_build_object('ok', true, 'type', v_type, 'shaped', v_shaped,
+                            'count', COALESCE(jsonb_array_length(v_result), 0),
+                            'rows', COALESCE(v_result, '[]'::jsonb))
+         || ckp._read_verdict(COALESCE(jsonb_array_length(v_result), 0), v_limit);
 END;
 $function$
 ;
@@ -3086,11 +3275,13 @@ BEGIN
   -- this record existed, so the new terms were missing from the stored copy. A create that
   -- used them failed and rolled its own recomposition back, so it stayed that way until some
   -- other seal went through. A module that is absent is left for the next seal to refuse.
-  IF v_type = N||'Supersession'
-     OR (v_type = N||'Adoption' AND p_body->>(N||'intoProject') = 'urn:ckp:project:'||v_project
-         AND EXISTS (SELECT 1 FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } } LIMIT 1',
-                                                       p_body->>(N||'adopts'))))) THEN
+  -- 0.6.1: in the kernel it names, whichever way that is written and wherever this was said. The
+  -- fingerprint is taken here too, and taken later it would be of what the module says by then.
+  IF v_type = N||'Supersession' THEN
     PERFORM ckp._composed_shapes(v_project);
+  ELSIF v_type = N||'Adoption' AND pgrdf.graph_id('urn:ckp:'||ckp._project_of(p_body->>(N||'intoProject'))||'/kernel/ck') IS NOT NULL
+        AND EXISTS (SELECT 1 FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } } LIMIT 1', p_body->>(N||'adopts')))) THEN
+    PERFORM ckp._composed_shapes(ckp._project_of(p_body->>(N||'intoProject')));
   END IF;
 
   RETURN v_sha;

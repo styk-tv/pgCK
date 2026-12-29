@@ -99,7 +99,7 @@ SELECT pg_temp.ok('a workspace adopts for itself', bool_and(r->>'ok' = 'true') A
 SELECT pg_temp.ok('nobody adopts for another, written '||f, r->>'ok' = 'false' AND r->>'refused' = 'true' AND r->>'sqlstate' = '42501'
                   AND r->>'error' LIKE 'ckp.seal: not_your_workspace — %' AND r->>'hint' IS NOT NULL AND pg_temp.has() = 'ab', r::text)
   FROM (SELECT f, pg_temp.adopt('c', 's111z', f) r FROM (VALUES ('urn:ckp:project:s111'), ('urn:ckp:project/s111'), ('urn:ckp:s111'), ('urn:ckp:s111/kernel/ck')) v(f)) x;
-SELECT pg_temp.ok('nor moves an adoption there', r->>'ok' = 'false' AND r->>'error' LIKE '%not_your_workspace%' AND pg_temp.has() = 'ab', r::text)
+SELECT pg_temp.ok('nor moves an adoption there', r->>'ok' = 'false' AND r->>'code' = 'governed_record' AND pg_temp.has() = 'ab', r::text)
   FROM (SELECT pg_temp.act('instance.update', jsonb_build_object('id', pg_temp.adopt('c', 's111z', 'urn:ckp:project:s111z')->>'id',
                  'patch', '{"intoProject":"urn:ckp:project:s111"}'::jsonb), 's111z', 'local-zoe-s111z_a') r) x;
 SELECT pg_temp.ok('nor takes one out', r->>'ok' = 'false' AND r->>'error' LIKE 'ckp.seal: not_your_workspace — %' AND pg_temp.has() = 'ab', r::text)
@@ -123,6 +123,44 @@ SELECT pg_temp.ok('a workspace called project, written '||f, r->>'ok' = 'false' 
 -- What replaces a record names one that is there.
 SELECT pg_temp.ok('nothing is replaced before it is made', r->>'ok' = 'false' AND r->>'code' = 'unknown_instance' AND r->>'sqlstate' = '42704' AND r->>'id' = 'urn:ckp:instance:s111-later', r::text)
   FROM (SELECT pg_temp.drop_it('urn:ckp:instance:s111-later', 's111z') r) x;
+
+-- A kernel that was loaded and never made belongs to its workspace as well.
+SELECT pgrdf.parse_turtle('<urn:s111:l> <urn:s111:is> <urn:s111:loaded> .', pgrdf.add_graph('urn:ckp:s111-loaded/kernel/ck')) \g /dev/null
+SELECT ckp.arrive('local-kay-s111-loaded_a', 'bot', 'local-kay', 's111-loaded', 'x/loaded') \g /dev/null
+SELECT pg_temp.ok('a loaded kernel is not open to others', z->>'code' = 'not_your_workspace' AND k->>'ok' = 'true', concat_ws(' ', z, k))
+  FROM (SELECT pg_temp.adopt('a', 's111z', 'urn:ckp:project:s111-loaded') z, pg_temp.act('instance.create', jsonb_build_object('type', pg_temp.c('Adoption'),
+          'adopts', 'urn:ckp:module:s111-a', 'intoProject', 'urn:ckp:project:s111-loaded', 'sourceDigest', repeat('a', 64), 'intoEpoch', 0), 's111-loaded', 'local-kay-s111-loaded_a') k) x;
+
+-- What an adoption or a supersession says is fixed. Zoe made one of each for this kernel when everybody
+-- could, and whoever makes a record may change it: that moved a module out, or one back in.
+INSERT INTO ckp.instances (id, body) SELECT 's111-old-'||n, more || jsonb_build_object('type', pg_temp.c(t), '@id', 'ckp://'||t||'#s111-old-'||n,
+    pg_temp.c('createdBy'), 'urn:ckp:participant:local-zoe-s111z', pg_temp.c('producedBy'), 'urn:ckp:s111z/kernel/ck')
+  FROM (VALUES ('in', 'Adoption', jsonb_build_object(pg_temp.c('adopts'), 'urn:ckp:module:s111-c', pg_temp.c('intoProject'), 'urn:ckp:project:s111', pg_temp.c('sourceDigest'), repeat('a', 64), pg_temp.c('intoEpoch'), 0)),
+               ('gone', 'Adoption', jsonb_build_object(pg_temp.c('adopts'), 'urn:ckp:module:s111-d', pg_temp.c('intoProject'), 'urn:ckp:project:s111', pg_temp.c('sourceDigest'), repeat('a', 64), pg_temp.c('intoEpoch'), 0)),
+               ('out', 'Supersession', jsonb_build_object(pg_temp.c('supersedes'), 'ckp://Adoption#s111-old-gone'))) v(n, t, more);
+SELECT pg_temp.ok('as they were made before', pg_temp.has() = 'abc', pg_temp.has());
+CREATE FUNCTION pg_temp.patch(p_id text, p_patch jsonb, p_who text DEFAULT 's111z') RETURNS jsonb LANGUAGE sql AS $$
+  SELECT pg_temp.act('instance.update', jsonb_build_object('id', p_id, 'patch', p_patch), p_who, CASE p_who WHEN 's111' THEN 'local-kay-s111_a' ELSE 'local-zoe-s111z_a' END) $$;
+SELECT pg_temp.ok('who made it does not change it: '||w, r->>'ok' = 'false' AND r->>'code' = want AND pg_temp.has() = 'abc', r::text) FROM (VALUES
+  ('where it belongs',   'governed_record',    pg_temp.patch('s111-old-in',  '{"intoProject":"urn:ckp:project:s111z"}')),
+  ('which module it is', 'governed_record',    pg_temp.patch('s111-old-in',  '{"adopts":"urn:ckp:module:s111-d"}')),
+  ('what it replaces',   'governed_record',    pg_temp.patch('s111-old-out', '{"supersedes":"ckp://Adoption#s111-old-in"}')),
+  ('its digest',         'not_your_workspace', pg_temp.patch('s111-old-in',  jsonb_build_object('sourceDigest', repeat('b', 64))))) v(w, want, r);
+SELECT pg_temp.ok('nor does the kernel itself', r->>'code' = 'governed_record' AND r->>'hint' LIKE '%Supersession%' AND pg_temp.has() = 'abc', r::text)
+  FROM (SELECT pg_temp.patch((SELECT r->>'id' FROM took WHERE m = 'a'), '{"adopts":"urn:ckp:module:s111-c"}', 's111') r) x;
+SELECT pg_temp.ok('its digest it may', r->>'ok' = 'true', r::text) FROM (SELECT pg_temp.patch((SELECT r->>'id' FROM took WHERE m = 'a'), jsonb_build_object('sourceDigest', repeat('a', 64)), 's111') r) x;
+SELECT pg_temp.ok('and it takes out what another one made', r->>'ok' = 'true' AND pg_temp.has() = 'ab', r::text) FROM (SELECT pg_temp.drop_it('ckp://Adoption#s111-old-in', 's111') r) x;
+DO $$
+DECLARE C text := pg_temp.c(''); b jsonb := jsonb_build_object('type', C||'Adoption', '@id', 'ckp://Adoption#s111-script', C||'adopts', 'urn:ckp:module:s111-a', C||'intoProject', 'urn:ckp:project:s111-script', C||'sourceDigest', repeat('a', 64), C||'intoEpoch', 0);
+        v text;
+BEGIN
+  PERFORM set_config('ckp.requester', 'svc:s111', true), set_config('ckp.project', 's111', true);
+  PERFORM ckp.seal('s111-script', b);
+  PERFORM ckp.seal('s111-script', b || jsonb_build_object(C||'sourceDigest', repeat('b', 64)));
+  BEGIN PERFORM ckp.seal('s111-script', b || jsonb_build_object('type', C||'Signal')); EXCEPTION WHEN insufficient_privilege THEN v := SQLERRM; END;
+  PERFORM pg_temp.ok('a script with a fixed name may run again', (SELECT body->>(C||'sourceDigest') FROM ckp.instances WHERE id = 's111-script') = repeat('b', 64));
+  PERFORM pg_temp.ok('and it stays an adoption', v LIKE '%governed_record%' AND (SELECT body->>'type' FROM ckp.instances WHERE id = 's111-script') = C||'Adoption', v);
+END $$;
 
 -- 6. What was adopted, asked for one module or for all.
 SELECT pg_temp.ok('all modules without a field', r->>'ok' = 'true' AND jsonb_array_length(r->'modules') = 2, r::text) FROM (SELECT pg_temp.act('adoption.check', '{}') r) x;
@@ -218,12 +256,20 @@ SELECT pg_temp.ok('the code of '||w, r->>'ok' = 'false' AND r->>'refused' = 'tru
   ('a shape, on update', 'shape_violation',   pg_temp.act('instance.update', jsonb_build_object('id', (SELECT r->>'id' FROM pen), 'patch', '{"size":null}'::jsonb))),
   ('an unknown type',    'type_not_admitted', pg_temp.act('instance.create', '{"type":"urn:ckp:s111/type/Ink","name":"A"}')),
   ('an unknown record',  'unknown_instance',  pg_temp.act('instance.update', '{"id":"nothing","patch":{"name":"A"}}')),
+  ('reading one',        'unknown_instance',  pg_temp.act('instance.get', '{"id":"nothing"}')),
+  ('reading none',       'id_required',       pg_temp.act('instance.get', '{}')),
+  ('a filter, no list',  'invalid_param',     pg_temp.act('instance.query', '{"type":"urn:ckp:s111/type/Pen","filter":{"op":"eq","value":"A"}}')),
+  ('a filter of words',  'invalid_operator',  pg_temp.act('instance.query', '{"type":"urn:ckp:s111/type/Pen","filter":["name"]}')),
+  ('one without an op',  'invalid_operator',  pg_temp.act('instance.query', '{"type":"urn:ckp:s111/type/Pen","filter":[{"key":"name","value":"A"}]}')),
+  ('a limit in words',   'invalid_param',     pg_temp.act('instance.query', '{"type":"urn:ckp:s111/type/Pen","limit":"all"}')),
   ('an unknown field',   'invalid_param',     pg_temp.act('adoption.check', '{"module":"x"}')),
   ('a governed record',  'governed_record',   pg_temp.act('instance.create', jsonb_build_object('type', pg_temp.c('Seat'))))) v(w, want, r);
 SELECT pg_temp.ok('whose it is, as fields: '||w, r->>'code' = want AND r->>'kernel' = 's111' AND (want = 'not_your_workspace' OR r->>'type' = 'urn:ckp:s111/type/Pen' AND r ? 'id'), r::text) FROM (VALUES
   ('a module', 'not_your_workspace', pg_temp.adopt('c', 's111z')),
   ('a record', 'not_your_record',    pg_temp.act('instance.update', jsonb_build_object('id', (SELECT r->>'id' FROM pen), 'patch', '{"name":"A"}'::jsonb), 's111z', 'local-zoe-s111z_a')),
   ('replaced', 'not_your_record',    pg_temp.drop_it('ckp://Pen#'||(SELECT r->>'id' FROM pen), 's111z'))) v(w, want, r);
+SELECT pg_temp.ok('what was said before is still said', g->>'error' LIKE '%no instance resolves%' AND g->>'sqlstate' = '42704' AND n->>'ok' = 'true', concat_ws(' ', g, n))
+  FROM (SELECT pg_temp.act('instance.get', '{"id":"nothing"}') g, pg_temp.act('instance.query', '{"type":"urn:ckp:s111/type/Pen","filter":null}') n) x;
 SELECT pg_temp.ok('an answer has no code', NOT r ? 'code', r::text) FROM (SELECT pg_temp.act('adoption.check', '{}') r) x;
 CREATE FUNCTION pg_temp.try(p_type text, p_more jsonb, p_who text) RETURNS jsonb LANGUAGE sql AS $$
   SELECT pg_temp.act('instance.validate', jsonb_build_object('type', pg_temp.c(p_type)) || p_more, p_who, CASE p_who WHEN 's111' THEN 'local-kay-s111_a' ELSE 'local-zoe-s111z_a' END) $$;
