@@ -67,6 +67,9 @@ DO $$
 DECLARE v_r jsonb;
 BEGIN
   PERFORM set_config('ckp.requester', 'svc:s74', false);
+  -- 0.5.2 refuses a kernel by plain create before the shape is asked. Stand where the
+  -- governed verbs stand, so that it is still the shape that answers here.
+  PERFORM set_config('ckp.governed_act', 'on', true);
   SELECT ckp.dispatch('instance.create', jsonb_build_object(
            'type','https://conceptkernel.org/ontology/v3.11/core#Kernel',
            'label','s74 no segment',

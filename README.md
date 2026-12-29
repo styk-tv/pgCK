@@ -13,7 +13,7 @@
 This is the **Concept Kernel Protocol** (CKP, v3.12 wave). The root ontology ships **in this repository** at [`ontology/v3.12/core.ttl`](ontology/v3.12/core.ttl), pinned by a per-revision `.sha256` sidecar beside it — so the law a release enforces is a file you can hash yourself:
 
 ```sh
-cd ontology/v3.12 && shasum -a 256 -c core.ttl.wave-3.12-pass-3.sha256   # OK
+cd ontology/v3.12 && shasum -a 256 -c core.ttl.wave-3.12-v0.5.2.sha256   # OK
 ```
 
 > **The wire IRIs are the `v3.11` namespace**, and deliberately so — the v3.12 wave revises the law without renaming it, so a client's IRIs keep working across the wave. Always write full IRIs; the namespace is `https://conceptkernel.org/ontology/v3.11/core#`.
@@ -161,8 +161,10 @@ The local loop runs in Docker. On a Mac that is [Colima](https://github.com/abio
 just up          # start pgck-dev, building first if needed
 just build       # after a change: build, deliver, reload pgck-dev
 just psql        # psql into pgck-dev
-just smoke-s4    # governed suite (s4…s96), in its own throwaway stack
+just smoke-s4    # governed suite (s4…s97), in its own throwaway stack
 just smoke-s34   # fresh-install gate (CREATE EXTENSION from zero)
+just test-login  # Rust tests of the login and message path
+just test-door   # a complete throwaway door on 127.0.0.1:8787, checked over its websocket
 ```
 
 Both suites must be green before a release. Every gate under [`src/sql/test/`](src/sql/test/) ships with the **negative control** that proves it can fail — a check that cannot fail the thing it claims is not a check.

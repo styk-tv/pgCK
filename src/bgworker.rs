@@ -183,7 +183,14 @@ pub fn tick() {
         // Roster union, ledger half — refreshed here (SPI-bound, extension
         // present), consumed by the next tick's refresh_callout_policy.
         refresh_ledger_kernels();
-        crate::inbound_dispatch::drain_and_dispatch();
+        crate::inbound_dispatch::drain_and_dispatch(|| {
+            // A kernel was just created: logins grant it now, not in 5 seconds.
+            if let Ok(mut last) = LEDGER_LAST.lock() {
+                *last = None;
+            }
+            refresh_ledger_kernels();
+            crate::refresh_callout_policy();
+        });
         let _ = crate::publish_drain::drain_once();
     }
 

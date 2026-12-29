@@ -102,6 +102,7 @@ SUITE=(
   s94_delegate_affordance_routes_and_carries.sql
   s95_undeclared_key_is_reported.sql
   s96_upgrade_floor_covers_functions.sql
+  s97_arrival_and_agreement.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }

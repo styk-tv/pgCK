@@ -37,6 +37,9 @@ jobs:
         with: { pg: "18" }
       - run: cargo test --no-default-features --features pg18,embedded-nats nats::parser::tests
       - run: cargo test --no-default-features --features pg18,embedded-nats nats::router::tests
+      # The login and message path. The default features leave this code out, so nothing
+      # compiled these tests until 0.5.2. Locally: just test-login
+      - run: cargo test --locked --no-default-features --features pg18,nats-client --lib -- auth_callout jwt_verify nats_client
 
   clippy:
     runs-on: ubuntu-22.04
@@ -51,6 +54,7 @@ jobs:
       - uses: ./.github/actions/setup-pgrx
         with: { pg: "${{ matrix.pg }}" }
       - run: cargo clippy --no-default-features --features pg${{ matrix.pg }} -- -D warnings
+      - run: cargo clippy --no-default-features --features pg${{ matrix.pg }},nats-client --all-targets -- -D warnings
 
   test:
     runs-on: ubuntu-22.04

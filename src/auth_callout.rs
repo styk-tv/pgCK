@@ -13,6 +13,7 @@
 //! CALLS, never edits. The NATS-side signing key is a separate account NKey
 //! (`pgck.nats_account_seed`, env-delivered like the OIDC GUCs).
 
+use crate::inbound_dispatch::Arrival;
 use crate::jwt_verify::{callout_identity, Admission, AuthConfig};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nkeys::KeyPair;
@@ -76,6 +77,8 @@ fn subject_token(sub: &str) -> String {
 ///   `input.kernel.<k>.id.<sub-token>.action.>` for each `k` — the broker thereby
 ///   enforces the `<sub>` segment the F1-inbound bridge binds to `ckp.requester`.
 ///   Plus read: events + results per kernel + its own inbox.
+///   A bot also gets the kernel it speaks for, even when that kernel does not exist
+///   yet: the door creates it on arrival (`ckp.arrive`), and grants are fixed at CONNECT.
 /// - **Anonymous** — subscribe-only on each kernel's event stream; NO publish.
 ///
 /// An empty `kernels` yields no kernel-scoped grants (a misconfigured deployment
@@ -83,11 +86,12 @@ fn subject_token(sub: &str) -> String {
 /// defaults the set from config, so this is the fail-closed floor, not the norm.
 pub fn permissions_for(admission: &Admission, kernels: &[String]) -> UserPermissions {
     match admission {
-        Admission::Verified { sub, .. } => {
+        Admission::Verified { sub, holder, .. } => {
             let token = subject_token(sub);
-            let mut pub_allow = Vec::with_capacity(kernels.len());
-            let mut sub_allow = Vec::with_capacity(kernels.len() * 2 + 1);
-            for k in kernels {
+            let own = holder.kernel.iter().filter(|k| !kernels.contains(k));
+            let mut pub_allow = Vec::with_capacity(kernels.len() + 1);
+            let mut sub_allow = Vec::with_capacity(kernels.len() * 2 + 3);
+            for k in kernels.iter().chain(own) {
                 pub_allow.push(input_subject(k, &token));
                 sub_allow.push(event_subject(k));
                 sub_allow.push(result_subject(k));
@@ -266,7 +270,8 @@ pub fn build_response(
 
 /// Full responder pipeline: a `$SYS.REQ.USER.AUTH` request JWT + the realm verifier
 /// config + the account signing key + the current time → a signed
-/// AuthorizationResponse JWT to publish on the request's reply subject.
+/// AuthorizationResponse JWT to publish on the request's reply subject, and who arrived
+/// if the connection was verified.
 ///
 /// A malformed request yields an error response; a valid request always yields a
 /// response (verified ⇒ dispatch perms, otherwise anonymous subscribe-only) — the
@@ -278,14 +283,16 @@ pub fn handle_request(
     now_unix: i64,
     admit_anonymous: bool,
     kernels: &[String],
-) -> String {
+) -> (String, Option<Arrival>) {
     let req = match parse_auth_request(request_jwt) {
         Some(r) => r,
         None => {
             // Can't even address a response without the user_nkey; emit a
             // best-effort error keyed to an empty subject (broker will reject).
-            return build_response("", "", account, Err("malformed request".into()), now_unix)
-                .unwrap_or_default();
+            let refusal =
+                build_response("", "", account, Err("malformed request".into()), now_unix)
+                    .unwrap_or_default();
+            return (refusal, None);
         }
     };
     let admission = callout_identity(req.auth_token.as_deref(), cfg, now_unix);
@@ -332,7 +339,7 @@ pub fn handle_request(
     // operator who wants unverified connections refused outright sets
     // pgck.admit_anonymous=false and gets a refusal instead of a downgrade.
     if !admit_anonymous && matches!(admission, Admission::Anonymous) {
-        return build_response(
+        let refusal = build_response(
             &req.user_nkey,
             &req.server_id,
             account,
@@ -340,6 +347,7 @@ pub fn handle_request(
             now_unix,
         )
         .unwrap_or_default();
+        return (refusal, None);
     }
 
     let perms = permissions_for(&admission, kernels);
@@ -357,12 +365,34 @@ pub fn handle_request(
         Admission::Anonymous => None,
     };
     let user_jwt = build_user_jwt(&req.user_nkey, &name, &perms, account, now_unix, exp);
-    build_response(&req.user_nkey, &req.server_id, account, user_jwt, now_unix).unwrap_or_default()
+    let response = build_response(&req.user_nkey, &req.server_id, account, user_jwt, now_unix)
+        .unwrap_or_default();
+    // Named exactly as its messages will name it: the subject token, not the raw sub.
+    let arrival = match admission {
+        Admission::Verified { sub, holder, .. } => Some(Arrival {
+            sub: subject_token(&sub),
+            holder,
+        }),
+        Admission::Anonymous => None,
+    };
+    (response, arrival)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jwt_verify::Holder;
+
+    fn verified(sub: &str, kernel: Option<&str>) -> Admission {
+        Admission::Verified {
+            sub: sub.into(),
+            exp: 2_000_000_000,
+            holder: Holder {
+                kernel: kernel.map(str::to_string),
+                ..Holder::default()
+            },
+        }
+    }
 
     /// The default single-kernel set, as `pgck.kernels` defaults it. 0.4.78:
     /// the canonical spelling — these tests asserted grants on `pgCK`, the very
@@ -378,8 +408,13 @@ mod tests {
     fn unverified_is_refused_when_admit_anonymous_is_false() {
         let account = KeyPair::new_account();
         let req = fake_request_jwt("UCONN", "NSERVER", Some("not-a-jwt-at-all"));
-        let strict = handle_request(&req, None, &account, 1_800_000_000, false, &kv());
-        let lenient = handle_request(&req, None, &account, 1_800_000_000, true, &kv());
+        let (strict, refused) = handle_request(&req, None, &account, 1_800_000_000, false, &kv());
+        let (lenient, anon) = handle_request(&req, None, &account, 1_800_000_000, true, &kv());
+        assert_eq!(
+            (refused, anon),
+            (None, None),
+            "an unverified connection never arrives"
+        );
         // the lenient path mints a user-JWT; the strict path must not
         let lclaims = decode_claims(&lenient).unwrap();
         assert!(lclaims["nats"]["jwt"].is_string(), "lenient admits");
@@ -404,16 +439,10 @@ mod tests {
     #[test]
     fn verified_pub_grant_is_scoped_to_the_connections_own_identity() {
         let sub = "some-verified-sub"; // synthetic — never a captured identity
-        let p = permissions_for(
-            &Admission::Verified {
-                sub: sub.into(),
-                exp: 2_000_000_000,
-            },
-            &kv(),
-        );
+        let p = permissions_for(&verified(sub, None), &kv());
         assert_eq!(
             p.pub_allow,
-            vec![format!("input.kernel.pgCK.id.{sub}.action.>")]
+            vec![format!("input.kernel.pgck.id.{sub}.action.>")]
         );
         assert!(p.sub_allow.iter().any(|s| s == &event_subject("pgck")));
         assert!(p.sub_allow.iter().any(|s| s == &result_subject("pgck")));
@@ -426,13 +455,7 @@ mod tests {
     fn grant_is_derived_per_kernel_not_a_pgck_literal() {
         let sub = "u-1";
         let kernels = vec!["demo".to_string(), "Dictionary".to_string()];
-        let p = permissions_for(
-            &Admission::Verified {
-                sub: sub.into(),
-                exp: 2_000_000_000,
-            },
-            &kernels,
-        );
+        let p = permissions_for(&verified(sub, None), &kernels);
         // publish: one identity-scoped input subject PER kernel, none literal-pgCK
         assert_eq!(
             p.pub_allow,
@@ -456,6 +479,24 @@ mod tests {
         );
     }
 
+    // A new workspace can reach its own kernel before it exists, and only that one.
+    #[test]
+    fn a_bot_is_granted_its_own_kernel_even_when_it_is_new() {
+        let p = permissions_for(&verified("u-1", Some("pgrdf")), &kv());
+        assert_eq!(
+            p.pub_allow,
+            vec![
+                "input.kernel.pgck.id.u-1.action.>".to_string(),
+                "input.kernel.pgrdf.id.u-1.action.>".to_string(),
+            ]
+        );
+        assert!(p.sub_allow.contains(&event_subject("pgrdf")));
+        assert!(p.sub_allow.contains(&result_subject("pgrdf")));
+        // an existing kernel is not granted twice
+        let p = permissions_for(&verified("u-1", Some("pgck")), &kv());
+        assert_eq!(p.pub_allow.len(), 1);
+    }
+
     // Anonymous over multiple kernels: subscribe on each event stream, no publish.
     #[test]
     fn anonymous_reads_every_configured_kernel_event_stream() {
@@ -472,13 +513,7 @@ mod tests {
     // than silently falling back to a `pgCK` literal.
     #[test]
     fn empty_kernel_set_grants_nothing_kernel_scoped() {
-        let p = permissions_for(
-            &Admission::Verified {
-                sub: "u".into(),
-                exp: 2_000_000_000,
-            },
-            &[],
-        );
+        let p = permissions_for(&verified("u", None), &[]);
         assert!(p.pub_allow.is_empty());
         // only the kernel-independent inbox remains for a verified connection
         assert_eq!(p.sub_allow, vec![INBOX_SUBJECT.to_string()]);
@@ -570,19 +605,14 @@ mod tests {
     fn user_jwt_is_signed_by_account_and_well_formed() {
         let account = KeyPair::new_account();
         let sub = "some-verified-sub"; // synthetic — never a real account name
-        let perms = permissions_for(
-            &Admission::Verified {
-                sub: sub.into(),
-                exp: 2_000_000_000,
-            },
-            &kv(),
-        );
+        let perms = permissions_for(&verified(sub, None), &kv());
         let jwt = build_user_jwt(
             "UXYZ",
             &format!("urn:ckp:participant:{sub}"),
             &perms,
             &account,
             1_700_000_000,
+            None,
         )
         .expect("mint");
         let parts: Vec<&str> = jwt.split('.').collect();
@@ -598,7 +628,7 @@ mod tests {
         assert_eq!(claims["nats"]["type"], "user");
         assert_eq!(
             claims["nats"]["pub"]["allow"][0],
-            format!("input.kernel.pgCK.id.{sub}.action.>")
+            format!("input.kernel.pgck.id.{sub}.action.>")
         );
     }
 
@@ -626,7 +656,7 @@ mod tests {
     fn handle_request_without_config_admits_anonymous() {
         let account = KeyPair::new_account();
         let req = fake_request_jwt("UCONN", "NSERVER", Some("unverifiable.token"));
-        let resp = handle_request(&req, None, &account, 1_700_000_000, true, &kv());
+        let (resp, _) = handle_request(&req, None, &account, 1_700_000_000, true, &kv());
         let parts: Vec<&str> = resp.split('.').collect();
         assert_eq!(parts.len(), 3);
         let claims = decode_claims(&resp).unwrap();
@@ -688,7 +718,7 @@ mod tests {
     fn response_is_signed_by_account() {
         let account = KeyPair::new_account();
         let req = fake_request_jwt("UCONN", "NSERVER", None);
-        let resp = handle_request(&req, None, &account, 1, true, &kv());
+        let (resp, _) = handle_request(&req, None, &account, 1, true, &kv());
         let parts: Vec<&str> = resp.split('.').collect();
         let signing_input = format!("{}.{}", parts[0], parts[1]);
         let sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
@@ -718,7 +748,7 @@ mod tests {
         let token = sign_realm_jwt(&claims, kid, &realm);
 
         let req = fake_request_jwt("UCONN", "NSERVER", Some(&token));
-        let resp = handle_request(&req, Some(&cfg), &account, now, true, &kv());
+        let (resp, _) = handle_request(&req, Some(&cfg), &account, now, true, &kv());
         let rclaims = decode_claims(&resp).unwrap();
         let user_jwt = rclaims["nats"]["jwt"].as_str().expect("embedded user JWT");
         let uclaims = decode_claims(user_jwt).unwrap();
@@ -735,7 +765,7 @@ mod tests {
     fn anonymous_user_jwt_carries_no_exp() {
         let account = KeyPair::new_account();
         let req = fake_request_jwt("UCONN", "NSERVER", None);
-        let resp = handle_request(&req, None, &account, 1_700_000_000, true, &kv());
+        let (resp, _) = handle_request(&req, None, &account, 1_700_000_000, true, &kv());
         let rclaims = decode_claims(&resp).unwrap();
         let user_jwt = rclaims["nats"]["jwt"].as_str().expect("embedded user JWT");
         let uclaims = decode_claims(user_jwt).unwrap();

@@ -33,7 +33,7 @@
 DO $$
 DECLARE
   C text := 'https://conceptkernel.org/ontology/v3.11/core#';
-  r jsonb; v_pid text; v_aff jsonb; v_row record; v_ob record; v_body jsonb; n int;
+  r jsonb; v_pid text; v_aff jsonb; v_row record; v_applied jsonb; v_ob record; v_body jsonb; n int;
 BEGIN
   PERFORM set_config('ckp.requester', 'svc:s94', true);
   DELETE FROM ckp.affordance_registry WHERE kernel = 's94k';
@@ -62,7 +62,9 @@ BEGIN
   IF (r->>'ok')::boolean IS NOT TRUE THEN
     RAISE EXCEPTION 's94 (b) FAIL — a delegate without a query was refused at propose: %', r; END IF;
   v_pid := r->>'proposal_iri';
-  RAISE NOTICE 's94 (b) PASS — add_affordance {verb, delegate:true} proposes (quorum 1: rehearsal)';
+  -- 0.5.2: a personal kernel settles its own bot's proposal in the same call.
+  v_applied := r->'applied';
+  RAISE NOTICE 's94 (b) PASS — add_affordance {verb, delegate:true} proposes';
 
   -- (c) NEGATIVE CONTROL — a delegate WITH a query is refused: the tool computes, the
   -- substrate does not hold a body for it.
@@ -73,15 +75,15 @@ BEGIN
     RAISE EXCEPTION 's94 (c) FAIL — delegate+query was not refused by name: %', r; END IF;
   RAISE NOTICE 's94 (c) PASS — a delegate carrying a query is refused with the clause named';
 
-  -- (d) vote + apply: BOTH HALVES IN ONE ACT.
+  -- (d) BOTH HALVES IN ONE ACT. The older vote + apply that follow still answer ok.
   r := ckp.dispatch('kernel.vote', jsonb_build_object('about', v_pid, 'value', 'approve'));
   IF (r->>'ok')::boolean IS NOT TRUE THEN
     RAISE EXCEPTION 's94 (d) FIXTURE FAIL — vote refused: %', r; END IF;
   r := ckp.dispatch('kernel.apply', jsonb_build_object('about', v_pid));
   IF (r->>'ok')::boolean IS NOT TRUE THEN
     RAISE EXCEPTION 's94 (d) FAIL — apply refused: %', r; END IF;
-  IF r->'applied'->>'delegate_affordance' IS DISTINCT FROM 's94.mk' THEN
-    RAISE EXCEPTION 's94 (d) FAIL — apply did not report the delegate registration: %', r->'applied'; END IF;
+  IF v_applied->>'delegate_affordance' IS DISTINCT FROM 's94.mk' THEN
+    RAISE EXCEPTION 's94 (d) FAIL — the enactment did not report the delegate registration: %', v_applied; END IF;
   SELECT * INTO v_row FROM ckp.affordance_registry WHERE kernel = 's94k' AND verb = 's94.mk';
   IF v_row IS NULL THEN
     RAISE EXCEPTION 's94 (d) FAIL — no registry row: the verb does not route'; END IF;

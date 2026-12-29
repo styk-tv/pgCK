@@ -301,6 +301,23 @@ CREATE TABLE IF NOT EXISTS ckp.proof_obligations (
 );
 ALTER TABLE ckp.proof_obligations ADD CONSTRAINT proof_obligations_pkey PRIMARY KEY (project, obligation);
 
+-- 0.5.2 — who has connected, as their verified token described them. One row per identity,
+-- refreshed on every connect. Votes are counted by voice, and this is what says whose voice
+-- an identity is, so it is user data and survives a dump.
+CREATE TABLE IF NOT EXISTS ckp.arrivals (
+  participant text PRIMARY KEY,
+  kind        text NOT NULL CHECK (kind IN ('bot', 'human')),
+  person      text,
+  kernel      text,
+  repository  text,
+  conflict    jsonb,
+  created     boolean NOT NULL DEFAULT false,
+  error       text,
+  first_seen  timestamp with time zone NOT NULL DEFAULT now(),
+  last_seen   timestamp with time zone NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS arrivals_kernel_idx ON ckp.arrivals (kernel);
+
 CREATE INDEX ckp_outbox_seq_idx ON ckp.outbox USING btree (seq);
 CREATE INDEX dictionary_v_idx ON ckp.dictionary USING btree (v);
 
@@ -3345,7 +3362,9 @@ END;
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp.apply(p_payload jsonb)
+-- The effect of an agreed proposal, for every rule: change the graph or the policy, advance
+-- the epoch, seal the proposal as applied. Whether it is agreed is the caller's question.
+CREATE OR REPLACE FUNCTION ckp._enact(p_about text, p_project text, p_approvals integer, p_quorum integer)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -3353,152 +3372,21 @@ CREATE OR REPLACE FUNCTION ckp.apply(p_payload jsonb)
 AS $function$
 DECLARE
   C           text := 'https://conceptkernel.org/ontology/v3.11/core#';
-  v_about     text := p_payload->>'about';
-  v_proj      text := ckp._project();
+  v_about     text := p_about;
+  v_proj      text := p_project;
+  v_approvals int  := p_approvals;
+  v_quorum    int  := p_quorum;
   v_prop      jsonb;
   v_pid       text;
   v_op        text;
-  v_quorum    int;
-  v_approvals int;
   v_epoch     int;
   v_new_body  jsonb;
   v_ttl       text;
   v_ga        jsonb;
   v_applied   jsonb := jsonb_build_object('graph_changed', false);
 BEGIN
-  IF v_about IS NULL OR v_about !~ '^[A-Za-z][A-Za-z0-9+.:#/_-]*$' THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'invalid_about', 'sqlstate', '22023', 'about', v_about);
-  END IF;
-  -- 0.4.99 (C-2) — OWNERSHIP ON APPLY, IN THE SUBSTRATE.
-  --
-  -- ckp.apply checked that the proposal exists, is pending, and has enough
-  -- DISTINCT non-anonymous approvals. That is all. The owner-applies rule lived
-  -- only in a client — CK-dev's Action panel offers the button to the owner and
-  -- notes that "a counterparty applying lands the change in THEIR graph", which
-  -- is the substrate's actual behaviour showing through a screen. A screen is
-  -- not a gate: any party with a credential could apply a quorum-met proposal
-  -- and land somebody else's governed change wherever they stood.
-  --
-  -- Quorum answers "did enough parties agree". It does not answer "may THIS
-  -- party enact it". Those are different questions and only the first was asked.
-  --
-  -- Bind only what declared itself, exactly as C-1's quorum floor does: if the
-  -- target project seals ckp:ownedBy, the applier must BE that owner; if no
-  -- owner is declared, nothing is imposed. Inventing an owner for a project that
-  -- never named one would be the substrate choosing on the caller's behalf —
-  -- the defect 0.4.81 fixed by defaulting projectKind to NULL.
-  DECLARE
-    v_about_proj text := substring(v_about from '^urn:ckp:([a-z0-9-]+)/');
-    v_owner      text;
-    v_me         text := NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), '');
-  BEGIN
-    IF v_about_proj IS NOT NULL THEN
-      SELECT i.body->>(C||'ownedBy') INTO v_owner FROM ckp.instances i
-       WHERE i.body->>'@id' = 'urn:ckp:project:'||v_about_proj
-         AND i.body->>'type' = C||'Project'
-       ORDER BY i.ts_created DESC LIMIT 1;
-      IF v_owner IS NOT NULL THEN
-        v_me := CASE WHEN v_me IS NULL THEN NULL
-                     ELSE 'urn:ckp:participant:'||ckp._slug(v_me) END;
-        IF v_me IS DISTINCT FROM v_owner THEN
-          RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
-            'error', 'not_owner',
-            'about', v_about, 'owner', v_owner,
-            'hint', format('proposal %L targets %L, which is owned by %s. Quorum answers whether '
-                           'enough parties AGREED; it does not answer whether THIS party may enact '
-                           'the change. Ask the owner to apply, or propose against a project you '
-                           'own. Applying from elsewhere would land this change in your own graph, '
-                           'which is not what the voters approved.',
-                           v_about, v_about_proj, v_owner));
-        END IF;
-      END IF;
-    END IF;
-  END;
-
-  -- Placed BEFORE the proposal lookup deliberately. "May this party enact
-  -- changes to this about-graph" is answerable from `about` alone, and asking it
-  -- first means a stranger learns nothing about whether a proposal exists — an
-  -- ownership refusal should not double as an existence oracle.
   SELECT id, body INTO v_pid, v_prop FROM ckp.instances
     WHERE body->>'@id' = v_about AND body->>'type' = C||'Proposal';
-  IF v_prop IS NULL THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'unknown_proposal', 'sqlstate', '42704', 'about', v_about);
-  END IF;
-  IF v_prop->>(C||'proposalState') <> 'pending' THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'proposal_not_pending', 'sqlstate', '55000', 'state', v_prop->>(C||'proposalState'));
-  END IF;
-  -- 0.4.102 (C-2, SECOND HALF) — THE GATE MUST SIT ON THE PATH THE LIVE VERB
-  -- TAKES. The 0.4.99 ownership check above parses the CALLER'S `about` for a
-  -- urn:ckp:<proj>/ prefix — but a real apply's `about` is the Proposal @id
-  -- (ckp://Proposal#…), which that regex never matches, so the live path was
-  -- ungated: any party could apply a quorum-met proposal against an owned
-  -- project by addressing the proposal, which is the only way anyone ever
-  -- addresses one. Found by the TDD E-1 exercise — the FIRST full
-  -- propose→vote→apply the ledger ever ran — not by C-2's probe, which asked
-  -- the question in the one spelling the gate could hear. A check that cannot
-  -- fail the thing it claims is not a check.
-  --
-  -- Re-derive the target project from the SEALED proposal's own `about` —
-  -- written at propose from server state, never the applier's word — and ask
-  -- the same question the pre-lookup gate asks, with the same rule: a declared
-  -- owner binds, an undeclared one imposes nothing.
-  DECLARE
-    v_tgt_proj  text := substring(v_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/');
-    v_tgt_owner text;
-    v_applier   text := NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), '');
-  BEGIN
-    IF v_tgt_proj IS NOT NULL THEN
-      SELECT i.body->>(C||'ownedBy') INTO v_tgt_owner FROM ckp.instances i
-       WHERE i.body->>'@id' = 'urn:ckp:project:'||v_tgt_proj
-         AND i.body->>'type' = C||'Project'
-       ORDER BY i.ts_created DESC LIMIT 1;
-      IF v_tgt_owner IS NOT NULL THEN
-        v_applier := CASE WHEN v_applier IS NULL THEN NULL
-                          ELSE 'urn:ckp:participant:'||ckp._slug(v_applier) END;
-        IF v_applier IS DISTINCT FROM v_tgt_owner THEN
-          RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
-            'error', 'not_owner',
-            'about', v_prop->>(C||'about'), 'owner', v_tgt_owner,
-            'hint', format('this proposal targets %s, which is owned by %s. Quorum answers '
-                           'whether enough parties AGREED; it does not answer whether THIS '
-                           'party may enact the change. Ask the owner to apply.',
-                           v_prop->>(C||'about'), v_tgt_owner));
-        END IF;
-      END IF;
-      -- 0.4.107 (C-6): role narrowing on the apply, same target derivation.
-      -- Sits AFTER the ownership gate: an owner is never narrowed by the roles
-      -- they set, and a non-owner who somehow reaches here (unowned project)
-      -- still needs the apply grant where Memberships exist.
-      IF NOT ckp._role_permits(v_tgt_proj,
-              'urn:ckp:participant:'||ckp.urn_normalise(COALESCE(NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), ''), '')),
-              'apply') THEN
-        RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
-          'error', 'role_required', 'action', 'apply', 'project', v_tgt_proj,
-          'hint', 'this project seals Memberships, and yours (if any) holds no Role whose Grant carries permAction ''apply''.');
-      END IF;
-    END IF;
-  END;
-  -- 0.4.98 (C-1 / L-8): the floor binds at APPLY as well, so a proposal sealed
-  -- at quorum 1 before the project declared `shared` — or before this shipped —
-  -- cannot still be self-applied. GREATEST, never replacement: a proposal that
-  -- asked for MORE than the floor keeps what it asked for.
-  v_quorum := GREATEST(COALESCE((v_prop->>(C||'requiresQuorum'))::int, 1),
-                       ckp._quorum_floor(v_proj));
-  -- 0.4.62 — QUORUM IS DISTINCT ACCOUNTABLE PARTIES. This counted VOTES: one
-  -- identity voting twice was two approvals, and ckp.seal mints a FRESH
-  -- anon:<uuid> per unattributed call, so N naked-path seals presented as N
-  -- distinct parties — one psql caller could manufacture any quorum (ck-dev's
-  -- finding-1786732252462817000; measured unexploited, 3 anon votes on 3
-  -- proposals). Now: distinct createdBy, anon:* excluded — an identity nobody
-  -- can be held to cannot be a party to a decision. The three historical
-  -- anon-applied proposals stand as fenced history, not precedent.
-  SELECT count(DISTINCT body->>(C||'createdBy')) INTO v_approvals FROM ckp.instances
-    WHERE body->>'type' = C||'Vote' AND body->>(C||'about') = v_about AND body->>(C||'voteValue') = 'approve'
-      AND COALESCE(body->>(C||'createdBy'),'') NOT LIKE 'urn:ckp:participant:anon:%';
-  IF v_approvals < v_quorum THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'quorum_not_met', 'sqlstate', '55000', 'approvals', v_approvals, 'quorum', v_quorum);
-  END IF;
-
   v_op := v_prop->>(C||'proposalOp');
 
   -- 4a. GRAPH APPLY (shape ops) — translate the op into the kernel graph (the §5.2 EFFECT).
@@ -3550,9 +3438,11 @@ BEGIN
         RETURN jsonb_build_object('ok', false, 'error', 'invalid_patch', 'sqlstate', '22023',
           'hint', 'set_kernel_policy needs {field, value}');
       END IF;
+      PERFORM set_config('ckp.governed_act', 'on', true);
       v_upd := ckp.update_typed(jsonb_build_object(
                  'id', v_kid,
                  'patch', jsonb_build_object(C||v_field, v_val)));
+      PERFORM set_config('ckp.governed_act', '', true);
       IF (v_upd->>'ok') IS DISTINCT FROM 'true' THEN
         -- the refusal travels VERBATIM. A policy refused by the shape gate must
         -- say which clause refused it, not be flattened into "apply failed".
@@ -3668,7 +3558,9 @@ BEGIN
   END IF;
 
   v_new_body := v_prop || jsonb_build_object(C||'proposalState', 'applied', C||'appliedEpoch', v_epoch::text);
+  PERFORM set_config('ckp.governed_act', 'on', true);
   PERFORM ckp.seal(v_pid, v_new_body);
+  PERFORM set_config('ckp.governed_act', '', true);
 
   -- 0.4.90 (L-6 / R5.3, CK.Lib.Js) — THE SUCCESS PATH CARRIES THE PAIR TOO.
   -- The REFUSAL path returned approvals AND quorum (see quorum_not_met above);
@@ -3687,6 +3579,168 @@ BEGIN
                               ELSE format('quorum %s cleared by %s DISTINCT non-anonymous identities', v_quorum, v_approvals) END,
                             'applied', v_applied,
                             'verified', ckp.verify(v_pid));
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.apply(p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C           text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_about     text := p_payload->>'about';
+  v_proj      text := ckp._project();
+  v_prop      jsonb;
+  v_pid       text;
+  v_quorum    int;
+  v_approvals int;
+BEGIN
+  IF v_about IS NULL OR v_about !~ '^[A-Za-z][A-Za-z0-9+.:#/_-]*$' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'invalid_about', 'sqlstate', '22023', 'about', v_about);
+  END IF;
+  -- 0.5.2 — a kernel with a rule is settled by the rule, not by who calls apply. Applying a
+  -- change that already took effect is not an error.
+  IF ckp._agreement(v_about) IS NOT NULL THEN
+    v_prop := ckp._settle(v_about);
+    IF v_prop->>'state' = 'pending' AND (v_prop->>'ok')::boolean THEN
+      RETURN v_prop || jsonb_build_object('ok', false, 'refused', true, 'error', 'quorum_not_met', 'sqlstate', '55000');
+    END IF;
+    RETURN v_prop;
+  END IF;
+  -- 0.4.99 (C-2) — OWNERSHIP ON APPLY, IN THE SUBSTRATE.
+  --
+  -- ckp.apply checked that the proposal exists, is pending, and has enough
+  -- DISTINCT non-anonymous approvals. That is all. The owner-applies rule lived
+  -- only in a client — CK-dev's Action panel offers the button to the owner and
+  -- notes that "a counterparty applying lands the change in THEIR graph", which
+  -- is the substrate's actual behaviour showing through a screen. A screen is
+  -- not a gate: any party with a credential could apply a quorum-met proposal
+  -- and land somebody else's governed change wherever they stood.
+  --
+  -- Quorum answers "did enough parties agree". It does not answer "may THIS
+  -- party enact it". Those are different questions and only the first was asked.
+  --
+  -- Bind only what declared itself, exactly as C-1's quorum floor does: if the
+  -- target project seals ckp:ownedBy, the applier must BE that owner; if no
+  -- owner is declared, nothing is imposed. Inventing an owner for a project that
+  -- never named one would be the substrate choosing on the caller's behalf —
+  -- the defect 0.4.81 fixed by defaulting projectKind to NULL.
+  DECLARE
+    v_about_proj text := substring(v_about from '^urn:ckp:([a-z0-9-]+)/');
+    v_owner      text;
+    v_me         text := NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), '');
+  BEGIN
+    IF v_about_proj IS NOT NULL THEN
+      SELECT i.body->>(C||'ownedBy') INTO v_owner FROM ckp.instances i
+       WHERE i.body->>'@id' = 'urn:ckp:project:'||v_about_proj
+         AND i.body->>'type' = C||'Project'
+       ORDER BY i.ts_created DESC LIMIT 1;
+      IF v_owner IS NOT NULL THEN
+        v_me := CASE WHEN v_me IS NULL THEN NULL
+                     ELSE 'urn:ckp:participant:'||ckp._slug(v_me) END;
+        IF NOT ckp._acts_for_owner(v_me, v_about_proj) THEN
+          RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
+            'error', 'not_owner',
+            'about', v_about, 'owner', v_owner,
+            'hint', format('proposal %L targets %L, which is owned by %s. Quorum answers whether '
+                           'enough parties AGREED; it does not answer whether THIS party may enact '
+                           'the change. Ask the owner to apply, or propose against a project you '
+                           'own. Applying from elsewhere would land this change in your own graph, '
+                           'which is not what the voters approved.',
+                           v_about, v_about_proj, v_owner));
+        END IF;
+      END IF;
+    END IF;
+  END;
+
+  -- Placed BEFORE the proposal lookup deliberately. "May this party enact
+  -- changes to this about-graph" is answerable from `about` alone, and asking it
+  -- first means a stranger learns nothing about whether a proposal exists — an
+  -- ownership refusal should not double as an existence oracle.
+  SELECT id, body INTO v_pid, v_prop FROM ckp.instances
+    WHERE body->>'@id' = v_about AND body->>'type' = C||'Proposal';
+  IF v_prop IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'unknown_proposal', 'sqlstate', '42704', 'about', v_about);
+  END IF;
+  IF v_prop->>(C||'proposalState') <> 'pending' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'proposal_not_pending', 'sqlstate', '55000', 'state', v_prop->>(C||'proposalState'));
+  END IF;
+  -- 0.4.102 (C-2, SECOND HALF) — THE GATE MUST SIT ON THE PATH THE LIVE VERB
+  -- TAKES. The 0.4.99 ownership check above parses the CALLER'S `about` for a
+  -- urn:ckp:<proj>/ prefix — but a real apply's `about` is the Proposal @id
+  -- (ckp://Proposal#…), which that regex never matches, so the live path was
+  -- ungated: any party could apply a quorum-met proposal against an owned
+  -- project by addressing the proposal, which is the only way anyone ever
+  -- addresses one. Found by the TDD E-1 exercise — the FIRST full
+  -- propose→vote→apply the ledger ever ran — not by C-2's probe, which asked
+  -- the question in the one spelling the gate could hear. A check that cannot
+  -- fail the thing it claims is not a check.
+  --
+  -- Re-derive the target project from the SEALED proposal's own `about` —
+  -- written at propose from server state, never the applier's word — and ask
+  -- the same question the pre-lookup gate asks, with the same rule: a declared
+  -- owner binds, an undeclared one imposes nothing.
+  DECLARE
+    v_tgt_proj  text := substring(v_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/');
+    v_tgt_owner text;
+    v_applier   text := NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), '');
+  BEGIN
+    IF v_tgt_proj IS NOT NULL THEN
+      SELECT i.body->>(C||'ownedBy') INTO v_tgt_owner FROM ckp.instances i
+       WHERE i.body->>'@id' = 'urn:ckp:project:'||v_tgt_proj
+         AND i.body->>'type' = C||'Project'
+       ORDER BY i.ts_created DESC LIMIT 1;
+      IF v_tgt_owner IS NOT NULL THEN
+        v_applier := CASE WHEN v_applier IS NULL THEN NULL
+                          ELSE 'urn:ckp:participant:'||ckp._slug(v_applier) END;
+        IF NOT ckp._acts_for_owner(v_applier, v_tgt_proj) THEN
+          RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
+            'error', 'not_owner',
+            'about', v_prop->>(C||'about'), 'owner', v_tgt_owner,
+            'hint', format('this proposal targets %s, which is owned by %s. Quorum answers '
+                           'whether enough parties AGREED; it does not answer whether THIS '
+                           'party may enact the change. Ask the owner to apply.',
+                           v_prop->>(C||'about'), v_tgt_owner));
+        END IF;
+      END IF;
+      -- 0.4.107 (C-6): role narrowing on the apply, same target derivation.
+      -- Sits AFTER the ownership gate: an owner is never narrowed by the roles
+      -- they set, and a non-owner who somehow reaches here (unowned project)
+      -- still needs the apply grant where Memberships exist.
+      IF NOT ckp._role_permits(v_tgt_proj,
+              'urn:ckp:participant:'||ckp.urn_normalise(COALESCE(NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), ''), '')),
+              'apply') THEN
+        RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
+          'error', 'role_required', 'action', 'apply', 'project', v_tgt_proj,
+          'hint', 'this project seals Memberships, and yours (if any) holds no Role whose Grant carries permAction ''apply''.');
+      END IF;
+    END IF;
+  END;
+  -- 0.4.98 (C-1 / L-8): the floor binds at APPLY as well, so a proposal sealed
+  -- at quorum 1 before the project declared `shared` — or before this shipped —
+  -- cannot still be self-applied. GREATEST, never replacement: a proposal that
+  -- asked for MORE than the floor keeps what it asked for.
+  v_quorum := GREATEST(COALESCE((v_prop->>(C||'requiresQuorum'))::int, 1),
+                       ckp._quorum_floor(v_proj));
+  -- 0.4.62 — QUORUM IS DISTINCT ACCOUNTABLE PARTIES. This counted VOTES: one
+  -- identity voting twice was two approvals, and ckp.seal mints a FRESH
+  -- anon:<uuid> per unattributed call, so N naked-path seals presented as N
+  -- distinct parties — one psql caller could manufacture any quorum (ck-dev's
+  -- finding-1786732252462817000; measured unexploited, 3 anon votes on 3
+  -- proposals). Now: distinct createdBy, anon:* excluded — an identity nobody
+  -- can be held to cannot be a party to a decision. The three historical
+  -- anon-applied proposals stand as fenced history, not precedent.
+  SELECT count(DISTINCT body->>(C||'createdBy')) INTO v_approvals FROM ckp.instances
+    WHERE body->>'type' = C||'Vote' AND body->>(C||'about') = v_about AND body->>(C||'voteValue') = 'approve'
+      AND COALESCE(body->>(C||'createdBy'),'') NOT LIKE 'urn:ckp:participant:anon:%';
+  IF v_approvals < v_quorum THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'quorum_not_met', 'sqlstate', '55000', 'approvals', v_approvals, 'quorum', v_quorum);
+  END IF;
+
+  RETURN ckp._enact(v_about, v_proj, v_approvals, v_quorum);
 END;
 $function$
 ;
@@ -5324,6 +5378,11 @@ BEGIN
   IF v_owner IS NOT NULL AND v_owner = p_participant THEN
     RETURN true;
   END IF;
+  -- 0.5.2: under a rule the kernel's own bot is as much its owner as its person is.
+  IF ckp._agreement_rule(p_project) IS NOT NULL
+     AND EXISTS (SELECT 1 FROM ckp._voice(p_participant, p_project) w WHERE w.role = 'own-bot') THEN
+    RETURN true;
+  END IF;
   RETURN EXISTS (
     SELECT 1
       FROM ckp.instances m
@@ -5405,7 +5464,10 @@ CREATE OR REPLACE FUNCTION ckp.germinate_kernel(p_project text, p_label text DEF
                                                 -- on minCount/sh:in and names the
                                                 -- clause, instead of the substrate
                                                 -- choosing a kind nobody asked for.
-                                                p_kind text DEFAULT NULL)
+                                                p_kind text DEFAULT NULL,
+                                                -- 0.5.2: who must agree to a change.
+                                                -- Left out, it follows the kind.
+                                                p_agreement text DEFAULT NULL)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -5424,7 +5486,15 @@ DECLARE
   v_pid   text := format('urn:ckp:project:%s', p_project);
   v_prior text;
   v_seeded boolean;
+  v_rule   text := COALESCE(p_agreement, CASE p_kind WHEN 'personal' THEN 'bot' WHEN 'shared' THEN 'bot+bot' END);
+  v_kind   text := CASE p_agreement WHEN 'bot' THEN 'personal' WHEN 'human' THEN 'personal'
+                                    WHEN 'bot+bot' THEN 'shared' WHEN 'bot+human' THEN 'shared' ELSE p_kind END;
 BEGIN
+  IF p_agreement IS NOT NULL AND p_agreement NOT IN ('bot', 'bot+bot', 'bot+human', 'human') THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023',
+      'error', 'invalid_agreement', 'value', p_agreement,
+      'allowed', jsonb_build_array('bot', 'bot+bot', 'bot+human', 'human'));
+  END IF;
   IF p_project IS NULL OR btrim(p_project) = '' THEN
     RETURN jsonb_build_object('ok', false, 'error', 'project required', 'sqlstate', '22004');
   END IF;
@@ -5454,7 +5524,9 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'refused', true,
       'sqlstate', '42501', 'error', 'germination requires a verified identity: ckp.ownedBy is stamped from the connection, never supplied. Anonymous callers cannot own a project.');
   END IF;
-  v_owner := 'urn:ckp:participant:' || ckp._slug(v_sub);
+  -- 0.5.2: a bot that acts for a known person creates the kernel for that person.
+  v_owner := COALESCE((SELECT a.person FROM ckp.arrivals a WHERE a.participant = ckp._participant(v_sub) AND a.kind = 'bot'),
+                      'urn:ckp:participant:' || ckp._slug(v_sub));
 
   -- 0.4.89 (F-TAKEOVER, finding-1788052032938005000): germination CLEARS the kernel
   -- graph and re-stamps ownedBy, and until now nothing refused a SECOND germination
@@ -5479,6 +5551,15 @@ BEGIN
                  WHERE i.body->>'@id' = v_kid
                    AND i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Kernel')
     INTO v_seeded;
+  -- 0.5.2: a kernel with a rule is created once. Doing it again would clear its graph and
+  -- its rule in one step, past everyone the rule says must agree.
+  IF v_seeded AND ckp._agreement_rule(p_project) IS NOT NULL
+     AND EXISTS (SELECT 1 FROM ckp._voice(ckp._participant(v_sub), p_project) w
+                  WHERE w.role = 'own-bot' OR ckp._participant(v_sub) = v_prior) THEN
+    RETURN jsonb_build_object('ok', true, 'already', true, 'kernel', v_kid, 'graph', v_iri,
+                              'project', v_pid, 'ownedBy', v_prior, 'organs', 3,
+                              'agreement', ckp._agreement_rule(p_project));
+  END IF;
   IF v_seeded AND COALESCE(v_prior, '') IS DISTINCT FROM v_owner THEN
     RETURN jsonb_build_object('ok', false, 'refused', true,
       'sqlstate', '42501',
@@ -5520,15 +5601,17 @@ $ttl$, v_base, ckp._ttl_string(v_label), v_pid,
 
   -- 2. the Project — ownedBy STAMPED, never supplied. This is the triple a client
   --    cannot write and the reason germination is a governed verb at all.
+  PERFORM set_config('ckp.governed_act', 'on', true);
   PERFORM ckp.seal(v_pid, jsonb_build_object(
     'type', 'https://conceptkernel.org/ontology/v3.11/core#Project',
     '@id',  v_pid,
     'http://www.w3.org/2000/01/rdf-schema#label', v_label,
-    'https://conceptkernel.org/ontology/v3.11/core#projectKind', p_kind,
+    'https://conceptkernel.org/ontology/v3.11/core#projectKind', v_kind,
     'https://conceptkernel.org/ontology/v3.11/core#ownedBy', v_owner));
 
   -- 3. the Kernel as a SEALED, ATTRIBUTED fact — so the kernel exists in the ledger
   --    and not only as quads a stranger could have written.
+  IF NOT ckp._law_declares_agreement() THEN v_rule := NULL; END IF;
   PERFORM ckp.seal(v_kid, jsonb_build_object(
     'type', 'https://conceptkernel.org/ontology/v3.11/core#Kernel',
     '@id',  v_kid,
@@ -5550,14 +5633,17 @@ $ttl$, v_base, ckp._ttl_string(v_label), v_pid,
       -- v_kid (which already ends in /kernel) sealed a Kernel whose hasOrgan
       -- pointed at three resources that do not exist. KernelShape only counts
       -- them and checks nodeKind, so the gate passed and the drift was silent.
-      jsonb_build_array(v_base||'/organ/ck', v_base||'/organ/tool', v_base||'/organ/data')));
+      jsonb_build_array(v_base||'/organ/ck', v_base||'/organ/tool', v_base||'/organ/data'))
+    || CASE WHEN v_rule IS NULL THEN '{}'::jsonb
+            ELSE jsonb_build_object('https://conceptkernel.org/ontology/v3.11/core#agreement', v_rule) END);
+  PERFORM set_config('ckp.governed_act', '', true);
 
   RETURN jsonb_build_object('ok', true, 'kernel', v_kid, 'graph', v_iri,
-                            'project', v_pid, 'ownedBy', v_owner, 'organs', 3);
+                            'project', v_pid, 'ownedBy', v_owner, 'organs', 3, 'agreement', v_rule);
 END;
 $function$;
 
-COMMENT ON FUNCTION ckp.germinate_kernel(text, text, text) IS
+COMMENT ON FUNCTION ckp.germinate_kernel(text, text, text, text) IS
   'Governed germination. A client declares its STRUCTURE (Kernel + three organs); the '
   'substrate stamps WHO OWNS IT (ckp:ownedBy) from the verified connection, exactly as '
   'ckp:createdBy is derived — never from the payload. Refuses anonymously, and refuses a '
@@ -5727,7 +5813,7 @@ BEGIN
     res := ckp.integrity_check(v_proj);
 
   WHEN 'authority.mine' THEN
-    res := ckp.authority_of(NULL);
+    res := ckp.authority_of(NULL) || ckp._arrival_report(v_proj);
 
   -- 0.4.51 — THE CHECKER SURFACE. Every one of these answered a question this
   -- kernel had to answer with a hand-written psql probe in PASS-30, which is a
@@ -5852,7 +5938,8 @@ BEGIN
     res := ckp.germinate_kernel(
              COALESCE(p_payload->>'project', p_payload->>'name'),
              p_payload->>'label',
-             p_payload->>'projectKind');
+             p_payload->>'projectKind',
+             p_payload->>'agreement');
 
   WHEN 'kernel.create' THEN
     DECLARE nm text := p_payload->>'name'; gid text;
@@ -6183,6 +6270,9 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('role_required',              '42501', 'this project seals Memberships (Tier-2 roles) and the acting participant holds no Role whose Grant carries the needed permAction; roles NARROW — a project with no Memberships imposes nothing, and the owner is never narrowed by roles they set'),
   ('no_orbit_declared',          '42704', 'the kernel declares no orbitPeriodSeconds/orbitAnchor — no orbit is a real answer, not a zero; declare the law through propose→vote→apply'),
   -- 0.4.113 — the two the delegate seam can answer, registered with the code that returns them.
+  ('workspace_name_taken',       '55000', 'another repo already uses this workspace name; the reply''s `use` is a free one. Connect again under it'),
+  ('governed_record',            '42501', 'kernels, projects, votes and proposals change only through the verbs that govern them'),
+  ('invalid_agreement',          '22023', 'ckp:agreement is one of bot, bot+bot, bot+human, human'),
   ('unattributed_call',          '42501', 'a delegated verb has effects in the tool tier and travels under the CALLING seat''s identity; no verified identity, no carry — the door derives it from the connection, direct SQL sets ckp.requester'),
   ('affordance_undeclared',      '42704', 'the verb routes (registry row) but no ckp:Affordance declares it, so there is no sealed authority for the carrier frame to reference — the #56 gap; ckp.declare_routed_affordances() closes it for germinated kernels')
 ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDED.teaches;
@@ -6303,7 +6393,7 @@ CREATE OR REPLACE FUNCTION ckp.dispatch(p_verb text, p_payload jsonb)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
 BEGIN
-  RETURN ckp._refusal_envelope(ckp._dispatch_route(p_verb, p_payload));
+  RETURN ckp._refusal_envelope(COALESCE(ckp._enter(p_verb), ckp._dispatch_route(p_verb, p_payload)));
 END;
 $function$;
 
@@ -6721,6 +6811,506 @@ AS $function$
 $function$
 ;
 
+-- ==================== 0.5.2 — ARRIVALS, AND ONE WAY TO AGREE ====================
+--
+-- A verified connection ARRIVES: ckp.arrive records who it is and, for a bot, creates the
+-- kernel it speaks for when that kernel does not exist. Nothing else creates a kernel on
+-- its own.
+--
+-- A kernel's ckp:agreement says who must agree before a governed change takes effect:
+-- 'bot', 'bot+bot', 'bot+human' or 'human'. Every propose, vote and apply on such a kernel
+-- goes through ckp._settle, which asks ckp._agreement and enacts the change once it is
+-- settled. A kernel without a rule keeps the older flow: counted logins, owner applies.
+
+CREATE OR REPLACE FUNCTION ckp._law_declares_agreement()
+ RETURNS boolean
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+BEGIN
+  -- An upgraded door keeps its loaded core until ckp.boot() runs again. Under a core
+  -- without the property a stamped rule would be an undeclared key nobody judges.
+  RETURN EXISTS (SELECT 1 FROM pgrdf.sparql(
+    'PREFIX sh: <http://www.w3.org/ns/shacl#>
+     PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#>
+     SELECT ?b WHERE { GRAPH <urn:ckp:core> {
+       ckp:KernelShape sh:property ?b . ?b sh:path ckp:agreement } }'));
+EXCEPTION WHEN OTHERS THEN
+  RETURN false;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._participant(p_sub text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT 'urn:ckp:participant:'||ckp.urn_normalise(p_sub) WHERE NULLIF(btrim(p_sub), '') IS NOT NULL;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._me()
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT ckp._participant(current_setting('ckp.requester', true));
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._kernel_owner(p_project text)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT i.body->>'https://conceptkernel.org/ontology/v3.11/core#ownedBy' FROM ckp.instances i
+   WHERE i.body->>'@id' = 'urn:ckp:project:'||p_project
+     AND i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Project'
+   ORDER BY i.ts_created DESC LIMIT 1;
+$function$
+;
+
+-- The kernel's rule, or NULL for a kernel that has none.
+CREATE OR REPLACE FUNCTION ckp._agreement_rule(p_project text)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT i.body->>'https://conceptkernel.org/ontology/v3.11/core#agreement' FROM ckp.instances i
+   WHERE i.body->>'@id' = 'urn:ckp:'||p_project||'/kernel'
+     AND i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Kernel'
+   ORDER BY i.ts_created DESC LIMIT 1;
+$function$
+;
+
+-- The kernel's person: its owner, when the owner is known to be a person.
+CREATE OR REPLACE FUNCTION ckp._kernel_person(p_project text)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT o.owner FROM (SELECT ckp._kernel_owner(p_project) AS owner) o
+   WHERE EXISTS (SELECT 1 FROM ckp.arrivals a
+                  WHERE a.person = o.owner OR (a.participant = o.owner AND a.kind = 'human'));
+$function$
+;
+
+-- Is this participant the kernel's owner, or the bot of that person's own workspace?
+CREATE OR REPLACE FUNCTION ckp._acts_for_owner(p_participant text, p_project text)
+ RETURNS boolean
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE(p_participant = o.owner, false)
+      OR EXISTS (SELECT 1 FROM ckp.arrivals a
+                  WHERE a.participant = p_participant AND a.kind = 'bot'
+                    AND a.kernel = p_project AND a.person = o.owner AND a.conflict IS NULL)
+    FROM (SELECT ckp._kernel_owner(p_project) AS owner) o;
+$function$
+;
+
+-- Whose voice a participant is on a kernel, and in which role. All tools and threads of
+-- one workspace are one voice. Until a kernel has a person on record, any verified person
+-- may fill that role.
+--
+-- A realm signs which kernel its bot speaks for. A local token is signed by a person's own
+-- key, so there the workspace is that person's claim: it is believed for kernels they own,
+-- and for kernels nobody owns. Someone else working in the same repo is a voice of their own.
+CREATE OR REPLACE FUNCTION ckp._voice(p_participant text, p_project text)
+ RETURNS TABLE(voice text, role text)
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  P        text := 'urn:ckp:participant:';
+  v_a      ckp.arrivals;
+  v_person text;
+  v_speaks boolean;
+BEGIN
+  IF p_participant IS NULL OR p_participant LIKE P||'anon%' THEN RETURN; END IF;
+  SELECT * INTO v_a FROM ckp.arrivals a WHERE a.participant = p_participant;
+  IF v_a.kind = 'human' THEN
+    v_person := ckp._kernel_person(p_project);
+    voice := 'person:'||substring(p_participant from length(P) + 1);
+    role  := CASE WHEN v_person IS NULL OR v_person = p_participant THEN 'person' ELSE 'other-person' END;
+    RETURN NEXT;
+    RETURN;
+  END IF;
+  v_speaks := v_a.kernel IS NOT NULL AND v_a.conflict IS NULL
+          AND (v_a.person IS NULL OR v_a.person = COALESCE(ckp._kernel_owner(v_a.kernel), v_a.person));
+  IF p_participant = ckp._kernel_owner(p_project) OR (v_speaks AND v_a.kernel = p_project) THEN
+    voice := 'kernel:'||p_project;
+    role  := 'own-bot';
+  ELSE
+    voice := CASE WHEN v_speaks THEN 'kernel:'||v_a.kernel
+                  WHEN v_a.kernel IS NOT NULL THEN 'kernel:'||v_a.kernel||'@'||substring(v_a.person from length(P) + 1)
+                  ELSE p_participant END;
+    role  := 'other-bot';
+  END IF;
+  RETURN NEXT;
+END;
+$function$
+;
+
+-- Where a proposal stands under its kernel's rule. A pure read of the sealed Votes; the
+-- latest vote of each voice counts.
+CREATE OR REPLACE FUNCTION ckp._agreement(p_about text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C         text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_prop    jsonb;
+  v_project text;
+  v_rule    text;
+  v_state   text;
+  v_yes     jsonb;
+  v_no      jsonb;
+  v_own     boolean;
+  v_other   boolean;
+  v_person  boolean;   -- true approved, false rejected, NULL has not said
+  v_voices  int;
+  v_more    int;
+  v_wait    text[] := ARRAY[]::text[];
+BEGIN
+  SELECT body INTO v_prop FROM ckp.instances
+   WHERE body->>'@id' = p_about AND body->>'type' = C||'Proposal';
+  v_project := substring(v_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/');
+  v_rule := ckp._agreement_rule(v_project);
+  IF v_rule IS NULL THEN RETURN NULL; END IF;
+
+  WITH latest AS (
+    SELECT DISTINCT ON (w.voice) w.voice, w.role,
+           i.body->>(C||'voteValue') = 'approve' AS yes, i.body->>(C||'createdBy') AS by
+      FROM ckp.instances i
+      CROSS JOIN LATERAL ckp._voice(i.body->>(C||'createdBy'), v_project) w
+     WHERE i.body->>'type' = C||'Vote' AND i.body->>(C||'about') = p_about
+     ORDER BY w.voice, i.ts_created DESC, i.id DESC)
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('voice', voice, 'by', by) ORDER BY voice) FILTER (WHERE yes), '[]'::jsonb),
+         COALESCE(jsonb_agg(jsonb_build_object('voice', voice, 'by', by) ORDER BY voice) FILTER (WHERE NOT yes), '[]'::jsonb),
+         COALESCE(bool_or(yes) FILTER (WHERE role = 'own-bot'), false),
+         COALESCE(bool_or(yes) FILTER (WHERE role = 'other-bot'), false),
+         bool_and(yes) FILTER (WHERE role = 'person'),
+         count(*) FILTER (WHERE yes)
+    INTO v_yes, v_no, v_own, v_other, v_person, v_voices
+    FROM latest;
+  v_more := GREATEST(COALESCE((v_prop->>(C||'requiresQuorum'))::int, 1) - v_voices, 0);
+
+  IF v_person IS NOT TRUE AND v_rule IN ('human', 'bot+human') THEN v_wait := v_wait || 'person'::text; END IF;
+  IF NOT v_own AND v_rule = 'bot+human' THEN v_wait := v_wait || 'own-bot'::text; END IF;
+  -- The person's word replaces the bots' under the two bot rules.
+  IF v_person IS NOT TRUE AND v_rule IN ('bot', 'bot+bot') THEN
+    IF NOT v_own THEN v_wait := v_wait || 'own-bot'::text; END IF;
+    IF v_rule = 'bot+bot' AND NOT v_other THEN v_wait := v_wait || 'other-bot'::text; END IF;
+  END IF;
+
+  v_state := CASE
+    WHEN v_prop->>(C||'proposalState') = 'applied'  THEN 'settled'
+    WHEN v_prop->>(C||'proposalState') = 'rejected' THEN 'rejected'
+    WHEN v_person IS FALSE THEN 'rejected'
+    WHEN v_person IS TRUE  THEN CASE WHEN cardinality(v_wait) = 0 THEN 'settled'
+                                     WHEN v_no <> '[]'::jsonb THEN 'contested' ELSE 'waiting' END
+    WHEN v_no <> '[]'::jsonb THEN 'contested'
+    WHEN cardinality(v_wait) = 0 AND v_more = 0 THEN 'settled'
+    ELSE 'waiting' END;
+
+  RETURN jsonb_build_object(
+      'rule', v_rule, 'state', v_state, 'approvedBy', v_yes, 'rejectedBy', v_no,
+      'waitingFor', CASE WHEN v_state IN ('settled', 'rejected') THEN '[]'::jsonb
+                         -- a rejection waits for that voice, or for the person
+                         WHEN v_state = 'contested' AND NOT ('person' = ANY(v_wait)) THEN to_jsonb(v_wait || 'person'::text)
+                         ELSE to_jsonb(v_wait) END)
+    || CASE WHEN v_state = 'waiting' AND v_more > 0 AND v_person IS NOT TRUE
+            THEN jsonb_build_object('moreVoices', v_more) ELSE '{}'::jsonb END;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._cast_vote(p_about text, p_value text)
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C     text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_vid text := 'vote-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
+BEGIN
+  PERFORM ckp.seal(v_vid, jsonb_build_object(
+    'type',         C||'Vote',
+    '@id',          'ckp://Vote#'||v_vid,
+    C||'about',     p_about,
+    C||'voteValue', p_value));
+  RETURN v_vid;
+END;
+$function$
+;
+
+-- Ask the rule, and act on the answer: enact a settled change, close a rejected one, or
+-- report what it is waiting for. Safe for anyone to call, because it decides nothing.
+-- An enactment that fails leaves nothing behind and says why.
+CREATE OR REPLACE FUNCTION ckp._settle(p_about text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C         text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_pid     text;
+  v_prop    jsonb;
+  v_a       jsonb := ckp._agreement(p_about);
+  v_n       int   := jsonb_array_length(v_a->'approvedBy');
+  v_q       int;
+  v_project text;
+  v_was     text  := current_setting('ckp.project', true);
+  v_res     jsonb;
+  v_detail  text;
+BEGIN
+  SELECT id, body INTO v_pid, v_prop FROM ckp.instances
+   WHERE body->>'@id' = p_about AND body->>'type' = C||'Proposal';
+  v_project := substring(v_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/');
+  v_q := COALESCE((v_prop->>(C||'requiresQuorum'))::int, 1);
+  v_res := jsonb_build_object('ok', true, 'proposal', p_about, 'approvals', v_n, 'quorum', v_q, 'agreement', v_a);
+
+  IF v_prop->>(C||'proposalState') = 'applied' THEN
+    RETURN v_res || jsonb_build_object('state', 'applied', 'already', true,
+                                       'epoch', (v_prop->>(C||'appliedEpoch'))::int);
+  ELSIF v_prop->>(C||'proposalState') IN ('rejected', 'draft') THEN
+    RETURN v_res || jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000',
+      'error', 'proposal_not_pending', 'state', v_prop->>(C||'proposalState'));
+  END IF;
+
+  IF v_a->>'state' = 'rejected' THEN
+    PERFORM set_config('ckp.governed_act', 'on', true);
+    PERFORM ckp.seal(v_pid, v_prop || jsonb_build_object(C||'proposalState', 'rejected'));
+    PERFORM set_config('ckp.governed_act', '', true);
+    RETURN v_res || jsonb_build_object('state', 'rejected');
+  ELSIF v_a->>'state' <> 'settled' THEN
+    RETURN v_res || jsonb_build_object('state', 'pending');
+  END IF;
+
+  BEGIN
+    -- The change lands in the kernel it is about, whichever kernel the last voice spoke to.
+    PERFORM set_config('ckp.project', v_project, true);
+    v_res := ckp._enact(p_about, v_project, v_n, v_q);
+    IF (v_res->>'ok') IS DISTINCT FROM 'true' THEN
+      RAISE EXCEPTION 'enactment refused' USING ERRCODE = 'CK001', DETAIL = v_res::text;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS v_detail = PG_EXCEPTION_DETAIL;
+    -- terms first seen inside an aborted block are poisoned in the engine's cache (0.4.71)
+    IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+    v_res := CASE WHEN SQLSTATE = 'CK001' THEN v_detail::jsonb
+                  ELSE jsonb_build_object('ok', false, 'refused', true, 'error', SQLERRM, 'sqlstate', SQLSTATE) END;
+    RETURN v_res || jsonb_build_object('proposal', p_about, 'state', 'pending', 'agreement', v_a);
+  END;
+  PERFORM set_config('ckp.project', COALESCE(v_was, ''), true);
+  RETURN (v_res - 'rehearsal' - 'quorumNote') || jsonb_build_object('agreement', ckp._agreement(p_about));
+END;
+$function$
+;
+
+-- Kernels, projects, votes and proposals are written by the verbs that govern them. Every
+-- other seal may not change what they decide: the seal overwrites by id, so without this a
+-- plain create or update could loosen a rule, take over a kernel or rewrite a vote.
+CREATE OR REPLACE FUNCTION ckp._protect_governed(p_id text, p_body jsonb)
+ RETURNS void
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  GOVERNED text[] := ARRAY[C||'Kernel', C||'Project', C||'Vote', C||'Proposal'];
+  v_type   text := p_body->>'type';
+  v_old    jsonb;
+  v_was    text;
+  v_what   text;
+BEGIN
+  IF current_setting('ckp.governed_act', true) = 'on' THEN RETURN; END IF;
+
+  SELECT body INTO v_old FROM ckp.instances WHERE id = p_id;
+  IF v_old->>'type' = ANY(GOVERNED) AND v_type IS DISTINCT FROM v_old->>'type' THEN
+    v_what := format('%s is a %s and cannot be replaced by another type', p_id, substring(v_old->>'type' from '[^#]*$'));
+  ELSIF v_type = ANY(GOVERNED) THEN
+    IF v_old IS NULL THEN
+      SELECT body INTO v_old FROM ckp.instances
+       WHERE body->>'@id' = p_body->>'@id' AND body->>'type' = v_type
+       ORDER BY ts_created DESC LIMIT 1;
+    END IF;
+    IF v_old IS NULL THEN
+      IF v_type IN (C||'Kernel', C||'Project') THEN
+        v_what := 'a kernel and its project are created by connecting from the workspace, or by kernel.germinate';
+      END IF;
+    ELSIF v_type = C||'Kernel' THEN
+      IF p_body->>(C||'agreement') IS DISTINCT FROM v_old->>(C||'agreement')
+         OR p_body->(C||'retiredAtEpoch') IS DISTINCT FROM v_old->(C||'retiredAtEpoch') THEN
+        v_what := 'the rule of a kernel changes only through kernel.propose_change {op: set_kernel_policy, detail: {field: agreement, value: …}}, and a kernel is retired only by instance.retire';
+      END IF;
+    ELSIF v_type = C||'Project' THEN
+      IF p_body->>(C||'ownedBy') IS DISTINCT FROM v_old->>(C||'ownedBy') THEN
+        v_what := format('%s is owned by %s, and no verb transfers ownership', v_old->>'@id', v_old->>(C||'ownedBy'));
+      END IF;
+    ELSIF v_type = C||'Vote' THEN
+      v_what := 'a vote is never rewritten. Vote again: the latest vote counts';
+    ELSE
+      v_was := v_old->>(C||'proposalState');
+      IF (p_body - (C||'proposalState')) @> jsonb_strip_nulls(jsonb_build_object(
+             C||'about', v_old->(C||'about'), C||'proposalOp', v_old->(C||'proposalOp'),
+             C||'requiresQuorum', v_old->(C||'requiresQuorum'), 'proposalDetail', v_old->'proposalDetail')) IS NOT TRUE
+         OR (p_body->>(C||'proposalState') IS DISTINCT FROM v_was
+             AND NOT (v_was = 'draft' AND p_body->>(C||'proposalState') = 'pending')) THEN
+        v_what := 'a proposal moves only by vote, and its content is fixed once proposed. Propose again instead';
+      END IF;
+    END IF;
+  END IF;
+  IF v_what IS NOT NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'ckp.seal: governed_record — '||v_what;
+  END IF;
+END;
+$function$
+;
+
+-- A verified connection has arrived. Called by the worker before that connection's first
+-- message is handled, with values the login responder read from the verified token.
+-- Never raises for a refusal: the reason is stored and shown by authority.mine.
+CREATE OR REPLACE FUNCTION ckp.arrive(p_sub text, p_kind text, p_person text, p_kernel text, p_repository text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C          text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_known    text;
+  v_conflict jsonb;
+  v_created  boolean := false;
+  v_error    text;
+  v_res      jsonb;
+BEGIN
+  IF p_kernel IS NOT NULL AND p_repository IS NOT NULL THEN
+    SELECT a.repository INTO v_known FROM ckp.arrivals a
+     WHERE a.kernel = p_kernel AND a.repository IS NOT NULL AND a.conflict IS NULL
+     ORDER BY a.first_seen LIMIT 1;
+    IF v_known <> p_repository THEN
+      v_conflict := jsonb_build_object('repository', v_known, 'use', ckp._slug(p_repository));
+    END IF;
+  END IF;
+
+  INSERT INTO ckp.arrivals AS a (participant, kind, person, kernel, repository, conflict)
+  VALUES (ckp._participant(p_sub), p_kind, ckp._participant(p_person), p_kernel, p_repository, v_conflict)
+  ON CONFLICT (participant) DO UPDATE SET
+    kind = EXCLUDED.kind, person = EXCLUDED.person, kernel = EXCLUDED.kernel,
+    repository = EXCLUDED.repository, conflict = EXCLUDED.conflict,
+    created = false, error = NULL, last_seen = now();
+
+  IF p_kind = 'bot' AND p_kernel IS NOT NULL AND v_conflict IS NULL
+     AND NOT EXISTS (SELECT 1 FROM ckp.instances
+                      WHERE body->>'@id' = 'urn:ckp:'||p_kernel||'/kernel' AND body->>'type' = C||'Kernel') THEN
+    BEGIN
+      PERFORM set_config('ckp.requester', p_sub, true);
+      PERFORM set_config('ckp.project', p_kernel, true);
+      IF pgrdf.graph_id('urn:ckp:'||p_kernel||'/kernel/ck') IS NOT NULL
+         AND EXISTS (SELECT 1 FROM pgrdf.sparql(format(
+               'SELECT ?s WHERE { GRAPH <urn:ckp:%s/kernel/ck> { ?s ?p ?o } } LIMIT 1', p_kernel))) THEN
+        -- Germination clears this graph. Someone filled it from inside the database, so
+        -- replacing it is their decision, not a side effect of connecting.
+        v_error := format('kernel graph %s already holds data that was loaded directly into the database. Germinate it explicitly with kernel.germinate to replace that data.', p_kernel);
+      ELSE
+        v_res := ckp.germinate_kernel(p_kernel, p_kernel, NULL, 'bot');
+        v_created := COALESCE((v_res->>'ok')::boolean, false);
+        IF NOT v_created THEN v_error := v_res->>'error'; END IF;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_created := false;
+      v_error := SQLERRM;
+      IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+    END;
+    UPDATE ckp.arrivals SET created = v_created, error = v_error WHERE participant = ckp._participant(p_sub);
+  END IF;
+
+  RETURN jsonb_strip_nulls(jsonb_build_object('kind', p_kind, 'kernel', p_kernel,
+    'created', v_created, 'conflict', v_conflict, 'error', v_error));
+END;
+$function$
+;
+
+COMMENT ON FUNCTION ckp.arrive(text, text, text, text, text) IS
+  'Record a verified connection and create the kernel its bot speaks for, once, if it does '
+  'not exist. Every value comes from the verified token. Called by the bridge worker only.';
+
+-- What every message of a verified connection passes through first: the person a bot acts
+-- for is set beside the requester, and a workspace whose name belongs to another repo is
+-- told which name to use. NULL means carry on.
+CREATE OR REPLACE FUNCTION ckp._enter(p_verb text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE v_a ckp.arrivals;
+BEGIN
+  SELECT * INTO v_a FROM ckp.arrivals WHERE participant = ckp._me();
+  IF v_a.participant IS NULL THEN RETURN NULL; END IF;
+  IF v_a.kind = 'bot' AND v_a.person IS NOT NULL
+     AND COALESCE(current_setting('ckp.on_behalf_of', true), '') = '' THEN
+    PERFORM set_config('ckp.on_behalf_of', substring(v_a.person from length('urn:ckp:participant:') + 1), true);
+  END IF;
+  IF v_a.conflict IS NOT NULL AND p_verb <> 'authority.mine' THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000',
+      'error', 'workspace_name_taken', 'kernel', v_a.kernel,
+      'repository', v_a.conflict->>'repository', 'use', v_a.conflict->>'use',
+      'hint', format('kernel %s belongs to %s. Connect again as workspace %s.',
+                     v_a.kernel, v_a.conflict->>'repository', v_a.conflict->>'use'));
+  END IF;
+  RETURN NULL;
+END;
+$function$
+;
+
+-- The part of authority.mine that says who you are here and what this kernel is.
+CREATE OR REPLACE FUNCTION ckp._arrival_report(p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_a      ckp.arrivals;
+  v_voice  text;
+  v_exists boolean;
+  v_mine   boolean;
+BEGIN
+  SELECT * INTO v_a FROM ckp.arrivals WHERE participant = ckp._me();
+  SELECT w.voice INTO v_voice FROM ckp._voice(ckp._me(), p_project) w;
+  v_exists := EXISTS (SELECT 1 FROM ckp.instances
+                       WHERE body->>'@id' = 'urn:ckp:'||p_project||'/kernel' AND body->>'type' = C||'Kernel');
+  v_mine := COALESCE(v_a.kernel = p_project, false);
+  RETURN jsonb_build_object(
+    'you', jsonb_build_object('kind', v_a.kind, 'voice', v_voice, 'person', v_a.person),
+    'kernel', jsonb_build_object(
+      'name', p_project, 'exists', v_exists,
+      'created', CASE WHEN NOT v_exists THEN NULL WHEN v_mine AND v_a.created THEN 'now' ELSE 'earlier' END,
+      'agreement', ckp._agreement_rule(p_project), 'owner', ckp._kernel_owner(p_project),
+      'error', CASE WHEN v_mine THEN v_a.error END,
+      'conflict', CASE WHEN v_mine THEN v_a.conflict END));
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.propose_change(p_kernel_urn text, p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -6761,6 +7351,11 @@ DECLARE
   v_body   jsonb;
   v_ttl    text;
   v_report jsonb;
+  -- 0.5.2: the kernel this change is about, and the rule it is settled by, if it has one
+  v_target text := substring(v_about from '^urn:ckp:([a-z0-9-]+)/');
+  v_rule   text := ckp._agreement_rule(v_target);
+  v_res    jsonb;
+  v_detail_text text;
 BEGIN
   -- 1. INJECTION-SAFE FIELD GATE (mirrors ProposalShape; makes step 2's TTL construction safe).
   -- P0-E, SECOND HALF. That the OP has a projector is not enough: the DETAIL must
@@ -6832,7 +7427,7 @@ BEGIN
   -- 0.4.98 (C-1 / L-8): a project that declared `shared` cannot then propose a
   -- change it may approve alone. The refusal names the clause and the cure, and
   -- points at the declaration rather than at a policy nobody can read.
-  IF v_quorum < ckp._quorum_floor(p_kernel_urn) THEN
+  IF v_rule IS NULL AND v_quorum < ckp._quorum_floor(p_kernel_urn) THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000',
       'error', 'invalid_requires_quorum',
       'value', v_quorum,
@@ -6886,10 +7481,30 @@ BEGIN
     -- silently got {}.
     'proposalDetail',    COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb)
   );
-  PERFORM ckp.seal(v_pid, v_body);
+  IF v_rule IS NULL THEN
+    PERFORM ckp.seal(v_pid, v_body);
+    RETURN jsonb_build_object('ok', true, 'proposal', v_pid, 'proposal_iri', 'ckp://Proposal#'||v_pid,
+                              'state', 'pending', 'op', v_op, 'verified', ckp.verify(v_pid));
+  END IF;
 
-  RETURN jsonb_build_object('ok', true, 'proposal', v_pid, 'proposal_iri', 'ckp://Proposal#'||v_pid,
-                            'state', 'pending', 'op', v_op, 'verified', ckp.verify(v_pid));
+  -- 0.5.2 — under a rule, proposing is agreeing, and a change that settles at once takes
+  -- effect in this call. If it cannot take effect, nothing is recorded: a proposal that
+  -- everyone needed has approved and that can never land would only be litter.
+  BEGIN
+    PERFORM ckp.seal(v_pid, v_body);
+    PERFORM ckp._cast_vote('ckp://Proposal#'||v_pid, 'approve');
+    v_res := ckp._settle('ckp://Proposal#'||v_pid);
+    IF (v_res->>'ok') IS DISTINCT FROM 'true' THEN
+      RAISE EXCEPTION 'enactment refused' USING ERRCODE = 'CK001', DETAIL = v_res::text;
+    END IF;
+  EXCEPTION WHEN SQLSTATE 'CK001' THEN
+    GET STACKED DIAGNOSTICS v_detail_text = PG_EXCEPTION_DETAIL;
+    IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+    RETURN (v_detail_text::jsonb - 'proposal' - 'state' - 'agreement')
+        || jsonb_build_object('op', v_op, 'note', 'The change could not take effect, so nothing was recorded. Correct it and propose again.');
+  END;
+  RETURN v_res || jsonb_build_object('proposal', v_pid, 'proposal_iri', 'ckp://Proposal#'||v_pid,
+                                     'op', v_op, 'verified', ckp.verify(v_pid));
 END;
 $function$
 ;
@@ -7835,6 +8450,7 @@ DECLARE
   v_epoch  int;
   v_body   jsonb;
   v_type   text;
+  v_was    text;
 BEGIN
   IF v_reason IS NULL OR length(btrim(v_reason)) < 1 THEN
     RETURN jsonb_build_object('ok', false, 'error', 'reason_required', 'sqlstate', '22004', 'id', v_id);
@@ -7879,13 +8495,48 @@ BEGIN
   -- + proof, every prior body stays in the chain. Nothing is ever unsealed.
   v_epoch := COALESCE((SELECT epoch FROM ckp.kernel_epoch WHERE kernel = v_proj), 0);
   v_type  := v_body->>'type';
+  v_was   := v_body->>(C||'proposalState');
   v_body  := v_body || jsonb_build_object(
                C||'retiredAtEpoch', to_jsonb(v_epoch),
                C||'reason', btrim(v_reason));
   IF v_type = C||'Proposal' THEN
     v_body := v_body || jsonb_build_object(C||'proposalState', 'rejected');
   END IF;
-  PERFORM ckp.seal(v_id, v_body);
+  -- 0.5.2 — retiring is a decision too. Where a rule is in force, a proposal is withdrawn by
+  -- the voice that made it or by the kernel's person, a kernel is retired by its person or,
+  -- under 'bot', by its own bot, and a vote is never withdrawn, only cast again.
+  DECLARE
+    v_kernel text := CASE v_type
+        WHEN C||'Kernel'   THEN substring(v_body->>'@id' from '^urn:ckp:([a-z0-9-]+)/kernel$')
+        WHEN C||'Project'  THEN substring(v_body->>'@id' from '^urn:ckp:project:([a-z0-9-]+)$')
+        WHEN C||'Proposal' THEN substring(v_body->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/')
+        WHEN C||'Vote'     THEN (SELECT substring(p.body->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/')
+                                   FROM ckp.instances p WHERE p.body->>'@id' = v_body->>(C||'about')
+                                    AND p.body->>'type' = C||'Proposal' LIMIT 1) END;
+    v_rule   text := ckp._agreement_rule(v_kernel);
+    v_voice  text;
+    v_role   text;
+    v_may    boolean;
+  BEGIN
+    IF v_rule IS NOT NULL THEN
+      SELECT w.voice, w.role INTO v_voice, v_role FROM ckp._voice(ckp._me(), v_kernel) w;
+      v_may := CASE v_type
+           WHEN C||'Proposal' THEN v_was IN ('pending', 'draft') AND (v_role = 'person'
+                OR v_voice = (SELECT w.voice FROM ckp._voice(v_body->>(C||'createdBy'), v_kernel) w))
+           WHEN C||'Vote' THEN false
+           ELSE v_role = 'person' OR (v_role = 'own-bot' AND v_rule = 'bot') END;
+      IF v_may IS NOT TRUE THEN
+        RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record',
+          'id', v_id, 'hint', CASE v_type
+            WHEN C||'Proposal' THEN 'an open proposal is withdrawn by whoever made it or by the kernel''s person; an applied one is changed by a new proposal'
+            WHEN C||'Vote' THEN 'vote again instead: the latest vote of each voice counts'
+            ELSE format('kernel %s has the rule %s, so its person retires it', v_kernel, v_rule) END);
+      END IF;
+    END IF;
+    IF v_kernel IS NOT NULL THEN PERFORM set_config('ckp.governed_act', 'on', true); END IF;
+    PERFORM ckp.seal(v_id, v_body);
+    PERFORM set_config('ckp.governed_act', '', true);
+  END;
   RETURN jsonb_build_object('ok', true, 'id', v_id,
     'retiredAtEpoch', v_epoch,
     'declaredStateMoved', (v_type = C||'Proposal'),
@@ -8127,13 +8778,17 @@ BEGIN
         SELECT i.body->>(N||'ownedBy') INTO v_mown FROM ckp.instances i
          WHERE i.body->>'@id' = v_mo AND i.body->>'type' = N||'Project'
          ORDER BY i.ts_created DESC LIMIT 1;
-        IF v_mown IS NOT NULL AND v_mown IS DISTINCT FROM v_participant THEN
+        IF v_mown IS NOT NULL AND NOT ckp._acts_for_owner(v_participant, substring(v_mo from '^urn:ckp:project:(.*)$'))
+           AND v_mown IS DISTINCT FROM v_participant THEN
           RAISE EXCEPTION USING ERRCODE = '42501',
             MESSAGE = format('ckp.seal: not_owner — a Membership in %s is the owner''s to seal (owner: %s). Roles narrow a project on its owner''s declaration; a stranger who could bind roles could bind themselves in.', v_mo, v_mown);
         END IF;
       END IF;
     END;
   END IF;
+
+  -- 0.5.2 — what governs a kernel is written only by the verbs that govern it.
+  PERFORM ckp._protect_governed(p_instance_id, p_body);
 
   -- 1. VALIDATE the payload against the COMPOSED shapes graph (P0-B, pgCK#25).
   --
@@ -8184,6 +8839,20 @@ BEGIN
     -- stored body in step 2 are two renderings of this single value, so the
     -- gate and the store cannot disagree about what was stamped.
     v_stamps := ckp._derived_stamps(p_instance_id, v_type, v_project, v_participant, v_comp);
+    -- 0.5.2: the verbs that govern a record move its state, they do not become its author.
+    -- Approving a proposal used to make the approver its createdBy. Who retired a record is
+    -- still recorded, because retiring is an act of its own.
+    IF current_setting('ckp.governed_act', true) = 'on' THEN
+      DECLARE v_old jsonb;
+      BEGIN
+        SELECT body INTO v_old FROM ckp.instances WHERE id = p_instance_id AND body->>'type' = v_type;
+        IF v_old ? (N||'createdBy') AND v_old->(N||'retiredAtEpoch') IS NOT DISTINCT FROM p_body->(N||'retiredAtEpoch') THEN
+          v_stamps := (v_stamps - (N||'onBehalfOf')) || jsonb_strip_nulls(jsonb_build_object(
+            N||'createdBy', v_old->(N||'createdBy'), N||'onBehalfOf', v_old->(N||'onBehalfOf')));
+          p_body := p_body || jsonb_strip_nulls(jsonb_build_object(N||'participant', v_old->(N||'participant')));
+        END IF;
+      END;
+    END IF;
     v_cand := ckp._body_to_ttl(p_body, p_instance_id, v_comp)
               || ckp._parent_closure_ttl(v_type, p_instance_id, v_comp)
               || ckp._stamps_to_ttl(p_instance_id, v_stamps);
@@ -9183,9 +9852,9 @@ DECLARE
   v_quorum    int;
   v_approvals int;
   v_vid       text;
-  v_body      jsonb;
   v_ttl       text;
   v_report    jsonb;
+  v_res       jsonb;
 BEGIN
   -- 1. injection-safe field gate (mirrors VoteShape).
   IF v_value IS NULL OR v_value NOT IN ('approve','reject') THEN
@@ -9202,6 +9871,11 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'unknown_proposal', 'sqlstate', '42704', 'about', v_about);
   END IF;
   IF v_prop->>(C||'proposalState') <> 'pending' THEN
+    -- 0.5.2: under a rule a proposal may settle before its proposer votes. Agreeing with
+    -- what already took effect is not an error, and no vote is recorded for it.
+    IF v_prop->>(C||'proposalState') = 'applied' AND v_value = 'approve' AND ckp._agreement(v_about) IS NOT NULL THEN
+      RETURN ckp._settle(v_about) || jsonb_build_object('vote', NULL, 'value', v_value, 'quorum_met', true);
+    END IF;
     RETURN jsonb_build_object('ok', false, 'error', 'proposal_not_pending', 'sqlstate', '55000',
                               'state', v_prop->>(C||'proposalState'));
   END IF;
@@ -9220,11 +9894,9 @@ BEGIN
   END;
   v_quorum := COALESCE((v_prop->>(C||'requiresQuorum'))::int, 1);
 
-  v_vid := 'vote-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
-
   -- 3. authoritative SHACL gate (VoteShape) — values field-validated, so the TTL is safe.
   v_ttl := '@prefix ckp: <'||C||'> .'||chr(10)||
-           '<ckp://Vote#'||v_vid||'> a ckp:Vote ; ckp:about <'||v_about||'> ; '||
+           '<ckp://Vote#new> a ckp:Vote ; ckp:about <'||v_about||'> ; '||
            'ckp:voteValue "'||v_value||'" .';
   v_report := ckp.validate_report(v_ttl, v_core);
   IF (v_report->>'conforms') IS DISTINCT FROM 'true' THEN
@@ -9232,13 +9904,15 @@ BEGIN
   END IF;
 
   -- 4. seal the Vote (sealed by the session identity — a human approval is indistinguishable).
-  v_body := jsonb_build_object(
-    'type',         C||'Vote',
-    '@id',          'ckp://Vote#'||v_vid,
-    C||'about',     v_about,
-    C||'voteValue', v_value
-  );
-  PERFORM ckp.seal(v_vid, v_body);
+  v_vid := ckp._cast_vote(v_about, v_value);
+
+  -- 0.5.2 — a kernel with a rule: this voice may be the one that settles it.
+  IF ckp._agreement(v_about) IS NOT NULL THEN
+    v_res := ckp._settle(v_about);
+    RETURN v_res || jsonb_build_object('vote', v_vid, 'value', v_value,
+                                       'quorum_met', v_res->'agreement'->>'state' = 'settled',
+                                       'verified', ckp.verify(v_vid));
+  END IF;
 
   -- 5. quorum: DISTINCT accountable parties (0.4.62) — see ckp.apply for the
   -- mechanism and ck-dev's finding. Votes are not approvals; parties are.

@@ -38,6 +38,14 @@ pub struct InboundAction {
     pub identity: Option<String>,
 }
 
+/// A verified connection the login responder just admitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrival {
+    /// The identity as it appears in this connection's subjects.
+    pub sub: String,
+    pub holder: crate::jwt_verify::Holder,
+}
+
 /// Bound the queue so a stalled tick can't grow it without limit — the client
 /// re-dispatches on its Trace-Id timeout, so dropping the tail is safe.
 const MAX_QUEUE: usize = 1000;
@@ -56,6 +64,75 @@ pub fn enqueue(action: InboundAction) {
     }
 }
 
+fn arrivals() -> &'static Mutex<VecDeque<Arrival>> {
+    static Q: OnceLock<Mutex<VecDeque<Arrival>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Queue an admitted connection (called from the relay thread).
+pub fn enqueue_arrival(arrival: Arrival) {
+    if let Ok(mut q) = arrivals().lock() {
+        if q.len() < MAX_QUEUE {
+            q.push_back(arrival);
+        }
+    }
+}
+
+fn take_arrivals() -> Vec<Arrival> {
+    arrivals()
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default()
+}
+
+/// Record one arrival and create the workspace's kernel if it is new. `ckp.arrive` never
+/// raises for a refusal; it stores the reason and returns it. Returns whether a kernel was
+/// created. A catalog from before 0.5.2 has no such function, and nothing happens.
+fn arrive(a: &Arrival) -> bool {
+    let a = a.clone();
+    let kind = if a.holder.human { "human" } else { "bot" };
+    let result: Result<Option<String>, pgrx::spi::Error> = BackgroundWorker::transaction(|| {
+        Spi::connect_mut(|client| {
+            let known = client
+                .select(
+                    "SELECT to_regprocedure('ckp.arrive(text,text,text,text,text)') IS NOT NULL",
+                    Some(1),
+                    &[],
+                )?
+                .first()
+                .get_one::<bool>()?;
+            if known != Some(true) {
+                return Ok(None);
+            }
+            client
+                .update(
+                    "SELECT ckp.arrive($1, $2, $3, $4, $5)::text",
+                    Some(1),
+                    &[
+                        a.sub.clone().into(),
+                        kind.into(),
+                        a.holder.person.clone().into(),
+                        a.holder.kernel.clone().into(),
+                        a.holder.repository.clone().into(),
+                    ],
+                )?
+                .first()
+                .get_one::<String>()
+        })
+    });
+    match result {
+        Ok(Some(report)) => {
+            pgrx::log!("pgck: arrival {} {}", a.sub, report);
+            report.contains("\"created\": true")
+        }
+        Ok(None) => false,
+        Err(e) => {
+            pgrx::log!("pgck: arrival {} could not be recorded: {e}", a.sub);
+            false
+        }
+    }
+}
+
 fn take_all() -> Vec<InboundAction> {
     match queue().lock() {
         Ok(mut q) => q.drain(..).collect(),
@@ -67,9 +144,27 @@ fn take_all() -> Vec<InboundAction> {
 /// Called from the bgworker `tick()` (which owns SPI). Each action runs in its own
 /// transaction; the typed result (or a structured `ok:false` on error, so the
 /// client's Trace-Id correlation still resolves) is queued for publish.
-pub fn drain_and_dispatch() {
-    for action in take_all() {
+///
+/// The messages are taken first and the arrivals second. An arrival is queued before its
+/// connection can send, so every message in hand has its arrival in hand too, and a new
+/// workspace's first call finds its kernel.
+///
+/// `kernels_changed` runs after a kernel was created and before anyone is told, so whoever
+/// hears of the new kernel can log in to it at once.
+pub fn drain_and_dispatch(kernels_changed: impl Fn()) {
+    let actions = take_all();
+    let mut created = false;
+    for arrival in take_arrivals() {
+        created |= arrive(&arrival);
+    }
+    if created {
+        kernels_changed();
+    }
+    for action in actions {
         let result = dispatch_one(&action);
+        if action.verb == "kernel.germinate" {
+            kernels_changed();
+        }
         let _ =
             crate::nats_client::publish(&action.result_subject, result.as_bytes(), &action.headers);
     }

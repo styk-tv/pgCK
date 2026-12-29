@@ -49,6 +49,7 @@ pgrdf-fetch:
 builder out mode="package": colima-up
     mkdir -p "{{out}}"
     for v in pgck-target-pg{{pg}} ck-build-cargo-registry ck-build-cargo-git ck-build-pgrx; do docker volume create "$v" >/dev/null; done
+    tools/wait-for-sync.sh
     CK_EXT_DIR="{{out}}" {{stack}} -p pgck-dev run --rm --name pgck-builder builder {{mode}}
 
 # ---- the pgck.localhost bench --------------------------------------------------
@@ -63,7 +64,7 @@ ck-artifacts:
 
 # ---- release tests ---------------------------------------------------------------
 
-# The governed SQL suite (s4…s96), in its own throwaway stack.
+# The governed SQL suite (s4…s97), in its own throwaway stack.
 smoke-s4: pgrdf-fetch (builder ext)
     CK_EXT_DIR="{{ext}}" tools/smoke-s4.sh
 
@@ -73,6 +74,22 @@ smoke-s4: pgrdf-fetch (builder ext)
 # smoke-s4 runs with a kernel loaded; s34 proves the from-zero consumer journey.
 smoke-s34: pgrdf-fetch (builder ext)
     tools/smoke-s34-fresh-install.sh
+
+# The Rust tests of the login and message path, which need the nats-client feature.
+test-login:
+    tools/test-login.sh
+
+# A complete throwaway door on http://127.0.0.1:8787: broker, database, web front, real
+# logins. `test-door` checks and removes it. `door` leaves it running, and trusts the public
+# keys in the given files as well.
+test-door: colima-up
+    tools/test-door.sh check
+
+door *jwks: colima-up
+    tools/test-door.sh up {{jwks}}
+
+door-down:
+    tools/test-door.sh down
 
 # The three-state obligation ledger. A STATUS REPORT, not a gate: it exits 0
 # whatever it finds, so obligations can be watched as they flip. It becomes a

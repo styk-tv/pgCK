@@ -1,0 +1,225 @@
+// Checks a running test door over its real websocket, the way a tool would use it.
+//
+//   node check.mjs <key folder>      (tools/test-door.sh runs this)
+//
+// Kernel names carry a random part, so it can be run again on the same door.
+import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const DOOR = '127.0.0.1:8787';
+const dir = process.argv[2];
+const key = (f) => JSON.parse(readFileSync(join(dir, f), 'utf8'));
+const [ann, bob, realm] = ['local.json', 'local2.json', 'realm.json'].map(key);
+const run = crypto.randomBytes(3).toString('hex');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const now = () => Math.floor(Date.now() / 1000);
+
+// ── tokens ────────────────────────────────────────────────────────────────────
+function sign(k, claims, kid = k.kid) {
+  const part = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const text = `${part({ alg: 'EdDSA', kid })}.${part({ iat: now(), exp: now() + 600, ...claims })}`;
+  const sig = crypto.sign(null, Buffer.from(text), crypto.createPrivateKey({ key: k, format: 'jwk' }));
+  return `${text}.${sig.toString('base64url')}`;
+}
+const bot = (k, workspace, tool, repository, more = {}) => sign(k, {
+  iss: 'urn:ckp:local', aud: DOOR, kind: 'bot', sub: `local-${k.kid}-${workspace}-${tool}`,
+  person: `local-${k.kid}`, workspace, repository, ...more });
+const person = (k, more = {}) => sign(k, { iss: 'urn:ckp:local', aud: DOOR, kind: 'human', sub: `local-${k.kid}`, ...more });
+
+// ── a small NATS client: connect, subscribe, publish with a trace id ──────────
+const open = new Set();
+async function connect(token) {
+  const ws = new WebSocket(`ws://${DOOR}/wss`);
+  ws.binaryType = 'arraybuffer';
+  const sub = token && JSON.parse(Buffer.from(token.split('.')[1], 'base64url')).sub;
+  const c = { sub, closed: false, errors: [], waiting: new Map(), got: [] };
+  let buf = Buffer.alloc(0), ready, refuse;
+  const up = new Promise((res, rej) => { ready = res; refuse = rej; });
+  c.gone = new Promise((res) => ws.addEventListener('close', () => { c.closed = true; open.delete(c); refuse(new Error(c.errors[0] ?? 'closed')); res(); }));
+  ws.addEventListener('error', () => {});
+  ws.addEventListener('message', ({ data }) => {
+    buf = Buffer.concat([buf, Buffer.from(data)]);
+    for (;;) {
+      const end = buf.indexOf('\r\n');
+      if (end < 0) return;
+      const [op, ...a] = buf.subarray(0, end).toString().split(' ');
+      if (op === 'MSG' || op === 'HMSG') {
+        const size = Number(a.at(-1)), head = op === 'HMSG' ? Number(a.at(-2)) : 0;
+        if (buf.length < end + 4 + size) return;
+        const body = buf.subarray(end + 2, end + 2 + size);
+        buf = buf.subarray(end + 4 + size);
+        const trace = /Trace-Id: ?(\S+)/i.exec(body.subarray(0, head).toString())?.[1];
+        const msg = { subject: a[0], trace, data: JSON.parse(body.subarray(head).toString() || 'null') };
+        c.got.push(msg);
+        c.waiting.get(trace)?.(msg.data);
+        continue;
+      }
+      buf = buf.subarray(end + 2);
+      if (op === 'INFO' && !c.info) {
+        c.info = true;
+        ws.send(`CONNECT ${JSON.stringify({ verbose: false, pedantic: false, headers: true, lang: 'check', version: '1', protocol: 1, ...(token && { auth_token: token }) })}\r\nPING\r\n`);
+      } else if (op === 'PING') ws.send('PONG\r\n');
+      else if (op === 'PONG') ready();
+      else if (op === '-ERR') c.errors.push(a.join(' '));
+    }
+  });
+  let sid = 0;
+  c.listen = (subject) => ws.send(`SUB ${subject} ${++sid}\r\n`);
+  c.publish = (subject, body, trace) => {
+    const h = Buffer.from(`NATS/1.0\r\nTrace-Id: ${trace}\r\n\r\n`), b = Buffer.from(JSON.stringify(body));
+    ws.send(Buffer.concat([Buffer.from(`HPUB ${subject} ${h.length} ${h.length + b.length}\r\n`), h, b, Buffer.from('\r\n')]));
+  };
+  const heard = new Set();
+  c.call = (kernel, verb, body = {}) => new Promise((res, rej) => {
+    if (!heard.has(kernel)) { heard.add(kernel); c.listen(`result.kernel.${kernel}.>`); }
+    const trace = crypto.randomUUID();
+    const t = setTimeout(() => rej(new Error(`no answer to ${verb} on ${kernel} in 10 s ${c.errors}`)), 10_000);
+    c.waiting.set(trace, (d) => { clearTimeout(t); c.waiting.delete(trace); res(d); });
+    c.publish(`input.kernel.${kernel}.id.${sub}.action.${verb}`, body, trace);
+  });
+  c.close = () => ws.close();
+  await up;
+  open.add(c);
+  return c;
+}
+
+// ── checks ────────────────────────────────────────────────────────────────────
+let failed = 0, passed = 0;
+async function check(name, fn) {
+  try { await fn(); passed++; console.log(`  ok    ${name}`); }
+  catch (e) { failed++; console.log(`  FAIL  ${name}\n        ${e.message}`); }
+}
+const must = (cond, got) => { if (!cond) throw new Error(`got ${typeof got === 'string' ? got : JSON.stringify(got)}`); };
+const refused = (name, token) => check(`refused: ${name}`, async () => {
+  let c;
+  try { c = await connect(token); } catch (e) { return must(/authorization|authentication/i.test(e.message), e.message); }
+  c.close();
+  throw new Error('it was let in');
+});
+const klass = (k, n) => ({ about: `urn:ckp:${k}/kernel/ck`, op: 'add_class', detail: { class: `https://example.org/${k}#${n}` } });
+const rule = (k, v) => ({ about: `urn:ckp:${k}/kernel/ck`, op: 'set_kernel_policy', detail: { field: 'agreement', value: v } });
+
+// pgCK connects to the broker by itself, a moment after the database is up. Until then every
+// login is refused, and the refusals below would pass for the wrong reason.
+for (let i = 0; ; i++) {
+  try { (await connect(person(ann))).close(); break; }
+  catch (e) { if (i > 60) { console.log(`door FAIL: no login is answered: ${e.message}`); process.exit(1); } await sleep(500); }
+}
+
+const K = `new-${run}`;
+console.log(`checks on http://${DOOR}, kernels *-${run}`);
+
+await check('the client is served', async () => {
+  const r = await fetch(`http://${DOOR}/cklib/ck.js`);
+  must(r.ok && /javascript/.test(r.headers.get('content-type')), r.status);
+  must((await fetch(`http://${DOOR}/cklib/README.md`)).status === 404, 'a file that is not the client was served');
+});
+
+await Promise.all([
+  refused('no token', null),
+  refused('a key the door does not know', bot(crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' }), K, 'x')),
+  refused('a known key id, signed by another key', sign(bob, { iss: 'urn:ckp:local', aud: DOOR, kind: 'human', sub: `local-${ann.kid}` }, ann.kid)),
+  refused('a token for another door', person(ann, { aud: 'pgck.localhost' })),
+  refused('an expired token', person(ann, { iat: now() - 900, exp: now() - 300 })),
+  refused('a token that lives too long', person(ann, { exp: now() + 86_400 })),
+  refused('a person name that is not the key\'s', person(ann, { sub: `local-${bob.kid}` })),
+  refused('a bot that names another person', bot(ann, K, 'x', undefined, { person: `local-${bob.kid}` })),
+  refused('a bot without a workspace', bot(ann, undefined, 'x')),
+  refused('a token that does not say who holds it', person(ann, { kind: undefined })),
+  refused('a realm token that claims a local name', sign(realm, { iss: 'https://realm.test', aud: 'pgck', sub: `local-${ann.kid}` })),
+]);
+
+let one, two;
+await check('a new workspace connects, and its kernel is there on its first call', async () => {
+  const t = Date.now();
+  one = await connect(bot(ann, K, 'claude', `check/${K}`));
+  const r = await one.call(K, 'authority.mine');
+  must(r.kernel?.exists && r.kernel.created === 'now' && r.kernel.agreement === 'bot', r);
+  must(r.kernel.owner === `urn:ckp:participant:local-${ann.kid}`, r.kernel);
+  must(r.you?.kind === 'bot' && r.you.voice === `kernel:${K}` && r.you.person === r.kernel.owner, r.you);
+  console.log(`        connected, created and answered in ${Date.now() - t} ms`);
+});
+await check('its second tool is the same voice in the same kernel', async () => {
+  two = await connect(bot(ann, K, 'codex', `check/${K}`));
+  const r = await two.call(K, 'authority.mine');
+  must(r.kernel?.created === 'earlier' && r.you.voice === `kernel:${K}`, r);
+});
+await check('connecting again creates nothing', async () => {
+  one.close();
+  one = await connect(bot(ann, K, 'claude', `check/${K}`));
+  const r = await one.call(K, 'authority.mine');
+  must(r.kernel?.created === 'earlier' && !r.kernel.error, r.kernel);
+});
+await check('it can change its kernel in one call', async () => {
+  const r = await one.call(K, 'kernel.propose_change', klass(K, 'Note'));
+  must(r.ok && r.state === 'applied', r);
+});
+await check('two tools of one new workspace at once make one kernel', async () => {
+  const k = `twin-${run}`;
+  const cs = await Promise.all(['a', 'b', 'c'].map((t) => connect(bot(ann, k, t, `check/${k}`))));
+  const rs = await Promise.all(cs.map((c) => c.call(k, 'authority.mine')));
+  must(rs.every((r) => r.kernel.exists && !r.kernel.error), rs);
+  must(rs.filter((r) => r.kernel.created === 'now').length === 1, rs.map((r) => r.kernel));
+});
+await check('another repo with the same folder name is refused, then works under the free name', async () => {
+  const c = await connect(bot(ann, K, 'claude-other', `else/${K}`));
+  const no = await c.call(K, 'kernel.propose_change', klass(K, 'Taken'));
+  must(no.ok === false && no.error === 'workspace_name_taken' && no.use, no);
+  const why = await c.call(K, 'authority.mine');
+  must(why.kernel?.conflict?.use === no.use, why.kernel);
+  c.close();
+  const again = await connect(bot(ann, no.use, 'claude', `else/${K}`));
+  const r = await again.call(no.use, 'authority.mine');
+  must(r.kernel.exists && r.kernel.created === 'now' && !r.kernel.conflict, r.kernel);
+  must((await one.call(K, 'authority.mine')).kernel.conflict === null, 'the first repo lost its name');
+});
+await check('a tool cannot send as another', async () => {
+  const before = two.errors.length;
+  two.publish(`input.kernel.${K}.id.${one.sub}.action.kernel.propose_change`, klass(K, 'Forged'), 'forged');
+  await sleep(500);
+  must(two.errors.slice(before).some((e) => /permissions violation/i.test(e)), two.errors);
+});
+
+const O = `other-${run}`;
+let other, me;
+await check('bot+bot: another kernel\'s bot completes it', async () => {
+  other = await connect(bot(bob, O, 'claude', `check/${O}`));
+  await other.call(O, 'authority.mine');
+  must((await one.call(K, 'kernel.propose_change', rule(K, 'bot+bot'))).state === 'applied', 'the rule did not change');
+  const p = await one.call(K, 'kernel.propose_change', klass(K, 'Two'));
+  must(p.state === 'pending' && p.agreement.waitingFor.join() === 'other-bot', p);
+  must((await two.call(K, 'kernel.vote', { about: p.proposal_iri, value: 'approve' })).state === 'pending', 'one workspace counted twice');
+  const v = await other.call(K, 'kernel.vote', { about: p.proposal_iri, value: 'approve' });
+  must(v.ok && v.state === 'applied', v);
+});
+await check('human: only the person settles it, over a connection of their own', async () => {
+  me = await connect(person(ann));
+  const h = `hum-${run}`;
+  const g = await me.call(K, 'kernel.germinate', { project: h, agreement: 'human' });
+  must(g.ok && g.agreement === 'human', g);
+  me.close(); me = await connect(person(ann));       // a login sees the kernels that exist when it is made
+  const b = await connect(bot(ann, K, 'late', `check/${K}`));
+  const p = await b.call(h, 'kernel.propose_change', klass(h, 'Mine'));
+  must(p.state === 'pending' && p.agreement.waitingFor.join() === 'person', p);
+  const seen = await me.call(h, 'instance.get', { id: p.proposal });
+  must(JSON.stringify(seen).includes('add_class'), seen);
+  const v = await me.call(h, 'kernel.vote', { about: p.proposal_iri, value: 'approve' });
+  must(v.ok && v.state === 'applied', v);
+});
+await check('a realm bot\'s kernel is created the same way', async () => {
+  const k = `realm-${run}`;
+  const c = await connect(sign(realm, { iss: 'https://realm.test', aud: 'pgck', sub: crypto.randomUUID(),
+    azp: `bot-${k}.door`, preferred_username: `service-account-bot-${k}.door` }));
+  const r = await c.call(k, 'authority.mine');
+  must(r.kernel.exists && r.kernel.created === 'now' && r.you.voice === `kernel:${k}`, r);
+});
+await check('the broker ends a connection when its token expires', async () => {
+  const c = await connect(bot(ann, K, 'short', `check/${K}`, { exp: now() + 3 }));
+  const end = await Promise.race([c.gone.then(() => 'closed'), sleep(8000).then(() => 'still open after 8 s')]);
+  must(end === 'closed', end);
+});
+
+for (const c of open) c.close();
+console.log(failed ? `door: ${failed} of ${passed + failed} checks FAILED` : `door: PASS (${passed} checks)`);
+process.exit(failed ? 1 : 0);

@@ -749,6 +749,10 @@ ckp:KernelShape a sh:NodeShape ;
   # δ is compared against |score|, so a negative δ empties the deferred band —
   # and §2's contradiction detector lives in that band, so it would vanish
   # silently rather than fail.
+  # 0.5.2 — who must agree before a governed change takes effect. No minCount: a kernel
+  # sealed before the property existed has no rule, and keeps the older counted quorum.
+  sh:property [ sh:path ckp:agreement ; sh:maxCount 1 ; sh:datatype xsd:string ;
+                sh:in ( "bot" "bot+bot" "bot+human" "human" ) ] ;
   sh:property [ sh:path ckp:thresholdDefer ; sh:maxCount 1 ; sh:datatype xsd:decimal ;
                 sh:minInclusive 0 ] ;
   sh:property [ sh:path ckp:thresholdPromote ; sh:maxCount 1 ; sh:datatype xsd:decimal ] ;
@@ -1029,6 +1033,10 @@ ckp:scoreValue a owl:DatatypeProperty ;
 ckp:computedAtEpoch a owl:DatatypeProperty ;
   rdfs:domain ckp:Score ; rdfs:range xsd:integer ;
   rdfs:comment "The epoch whose law (weights, decay, thresholds) computed this Score. Two kernels' scores — or one kernel's scores across a law change — are never silently comparable; this stamp is what makes staleness detectable rather than suspected." .
+
+ckp:agreement a owl:DatatypeProperty ;
+  rdfs:domain ckp:Kernel ; rdfs:range xsd:string ;
+  rdfs:comment "Law: who must agree before a governed change to this kernel takes effect. bot — its own bot; bot+bot — its own bot and another kernel's bot; bot+human — its own bot and a person; human — a person, bots only propose. All tools of one workspace are one voice. The kernel's person can settle or end any change under every rule, except that bot+human also needs the bot. Set at germination, and changed only by a proposal agreed under the rule in force." .
 
 ckp:weightAssent a owl:DatatypeProperty ;
   rdfs:domain ckp:Kernel ; rdfs:range xsd:decimal ;

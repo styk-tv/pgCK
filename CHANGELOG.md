@@ -3,6 +3,44 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.5.2 — in progress
+
+**A new workspace needs no setup**
+
+- A verified connection creates its workspace's kernel by itself, once, and its first call finds it. The
+  kernel name comes only from the verified token. Realm bots are covered too: their token already names
+  their kernel.
+- A machine can sign in with its own key. `pgck.local_jwks` holds the public keys the door trusts,
+  `pgck.local_audience` the door's host name. Empty means no local keys.
+- Two repos with the same folder name do not share a kernel. The second gets `workspace_name_taken` with a
+  free name.
+- `authority.mine` also says who you are here (`you`) and what this kernel is (`kernel`).
+
+**One way to agree on a change**
+
+- Each new kernel has one rule, `ckp:agreement`: `bot`, `bot+bot`, `bot+human` or `human`. All tools of one
+  workspace are one voice. The kernel's person can settle or end any change.
+- A change takes effect in the call that settles it, which on a `bot` kernel is the proposal itself. `apply`
+  and an approving vote on a change that already took effect still answer `ok`.
+- The rule, a project's owner, votes and proposals can no longer be changed by a plain create or update.
+- A kernel and its project are created only by connecting or by `kernel.germinate`, no longer by a plain
+  create. Under a rule, a kernel is retired by its person, or by its own bot where the rule is `bot`.
+- Kernels that exist keep their flow until one of their changes sets a rule.
+
+**Fixed**
+
+- A kernel created over the wire is open to new logins at once, not after up to 5 seconds.
+- `just build` right after an edit could deliver the previous code: Colima reports old file times for up to
+  20 seconds. The build now waits until it sees the files as they are.
+- Approving or applying a proposal no longer rewrites who proposed it.
+- The login and message tests did not compile and never ran in CI. They do now.
+
+**Law:** `ckp:agreement` on `ckp:Kernel`. After the upgrade run `CALL ckp.boot()` to load it. Until then new
+kernels are created without a rule.
+
+**Tests:** s97, and `just test-door`, a complete throwaway door that is checked over a real websocket.
+
+
 ## 0.5.1 — 2026-12-29
 
 **Layout**

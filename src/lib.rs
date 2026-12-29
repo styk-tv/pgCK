@@ -94,6 +94,16 @@ static PGCK_OIDC_ISSUER: pgrx::GucSetting<Option<std::ffi::CString>> =
 static PGCK_OIDC_AUDIENCE: pgrx::GucSetting<Option<std::ffi::CString>> =
     pgrx::GucSetting::<Option<std::ffi::CString>>::new(None);
 
+// Keys on the user's own machine (0.5.2). The same rule as the realm: a public key DOCUMENT,
+// never a URL. The audience is this door's host name, so a token for one door fails at another.
+// Both are needed; either one missing means local tokens are not accepted.
+#[cfg(feature = "nats-client")]
+static PGCK_LOCAL_JWKS: pgrx::GucSetting<Option<std::ffi::CString>> =
+    pgrx::GucSetting::<Option<std::ffi::CString>>::new(None);
+#[cfg(feature = "nats-client")]
+static PGCK_LOCAL_AUDIENCE: pgrx::GucSetting<Option<std::ffi::CString>> =
+    pgrx::GucSetting::<Option<std::ffi::CString>>::new(None);
+
 // The NATS account seed (`SA…`) the auth-callout responder signs AuthorizationResponses
 // with (SPEC.OAUTH2 §3.2). The matching public key (`A…`) is the `issuer` in the broker's
 // `auth_callout` stanza — the deployment generates the pair and delivers the seed here.
@@ -139,44 +149,70 @@ pub(crate) fn nats_account_seed() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
-/// Load the OIDC auth config ONCE from the `pgck.oidc_*` GUCs (operator/env-delivered), parse the
-/// realm JWKS into memory, and cache it. Absent or unparseable config → `None` → the auth-callout
+/// Load the login config ONCE from the `pgck.oidc_*` and `pgck.local_*` GUCs, parse the public
+/// keys into memory, and cache them. Absent or unparseable config → `None` → the auth-callout
 /// admits anonymously (tokens NOT verified) — never a failure. The verified `sub` this later gates
 /// becomes the `ckp.requester` the seal path persists (F-A). Used by the callout responder (piece 3).
 #[cfg(feature = "nats-client")]
 pub(crate) fn oidc_auth_config() -> Option<&'static crate::jwt_verify::AuthConfig> {
-    static OIDC_CFG: std::sync::OnceLock<Option<crate::jwt_verify::AuthConfig>> =
-        std::sync::OnceLock::new();
+    use crate::jwt_verify::AuthConfig;
+    static OIDC_CFG: std::sync::OnceLock<Option<AuthConfig>> = std::sync::OnceLock::new();
+
+    fn setting(guc: &pgrx::GucSetting<Option<std::ffi::CString>>) -> Option<String> {
+        guc.get()
+            .map(|v| v.to_string_lossy().into_owned())
+            .filter(|v| !v.trim().is_empty())
+    }
+    // The #22 contract, named at the moment it is violated: these GUCs carry the JWKS
+    // DOCUMENT, never its URL. pgCK has no egress in the live path by design, so the
+    // delivery side pulls the document at init and pre-populates it. A URL here parses as
+    // not-JSON and identity silently stays anonymous, so say exactly what happened.
+    fn load(
+        name: &str,
+        jwks: &str,
+        parsed: impl FnOnce() -> Result<AuthConfig, crate::jwt_verify::VerifyError>,
+    ) -> Option<AuthConfig> {
+        let start = jwks.trim_start();
+        if start.starts_with("http://") || start.starts_with("https://") {
+            log!(
+                "pgck: {name} carries a URL, not the JWKS document — pgCK never fetches (no \
+                 egress in the live path). The DELIVERY side must pull the document at init and \
+                 pre-populate this GUC with the JSON. Its tokens are NOT verified until it does."
+            );
+            return None;
+        }
+        match parsed() {
+            Ok(cfg) => {
+                log!("pgck: login config loaded from {name} — tokens verified in-memory");
+                Some(cfg)
+            }
+            Err(e) => {
+                log!("pgck: {name} present but unusable ({e:?}); its tokens are NOT verified");
+                None
+            }
+        }
+    }
+
     OIDC_CFG
         .get_or_init(|| {
-            let jwks = PGCK_OIDC_JWKS.get()?.to_string_lossy().into_owned();
-            let issuer = PGCK_OIDC_ISSUER.get()?.to_string_lossy().into_owned();
-            let audience = PGCK_OIDC_AUDIENCE.get()?.to_string_lossy().into_owned();
-            // The #22 contract, named at the moment it is violated: this GUC carries
-            // the JWKS DOCUMENT, never its URL. pgCK has no egress in the live path
-            // by design, so the delivery side pulls the document at init and
-            // pre-populates it — pre-populated, no egress is ever required. A URL
-            // here parses as not-JSON and identity silently stays anonymous, so say
-            // exactly what happened and whose fix it is.
-            if jwks.trim_start().starts_with("http://") || jwks.trim_start().starts_with("https://")
-            {
-                log!(
-                    "pgck: pgck.oidc_jwks carries a URL, not the JWKS document — pgCK never \
-                     fetches (no egress in the live path). The DELIVERY side must pull the \
-                     document at init and pre-populate this GUC with the JSON. Tokens NOT \
-                     verified (anonymous) until it does."
-                );
-                return None;
-            }
-            match crate::jwt_verify::AuthConfig::from_parts(&jwks, &issuer, &audience) {
-                Ok(cfg) => {
-                    log!("pgck: OIDC auth-config loaded — tokens verified in-memory against the configured realm JWK");
-                    Some(cfg)
-                }
-                Err(e) => {
-                    log!("pgck: OIDC auth-config present but unparseable ({e:?}); tokens NOT verified (anonymous)");
-                    None
-                }
+            let realm = (|| {
+                let jwks = setting(&PGCK_OIDC_JWKS)?;
+                let issuer = setting(&PGCK_OIDC_ISSUER)?;
+                let audience = setting(&PGCK_OIDC_AUDIENCE)?;
+                load("pgck.oidc_jwks", &jwks, || {
+                    AuthConfig::from_parts(&jwks, &issuer, &audience)
+                })
+            })();
+            let local = (|| {
+                let jwks = setting(&PGCK_LOCAL_JWKS)?;
+                let audience = setting(&PGCK_LOCAL_AUDIENCE)?;
+                load("pgck.local_jwks", &jwks, || {
+                    AuthConfig::local(&jwks, &audience)
+                })
+            })();
+            match (realm, local) {
+                (Some(realm), Some(local)) => Some(realm.and(local)),
+                (one, other) => one.or(other),
             }
         })
         .as_ref()
@@ -434,6 +470,23 @@ pub extern "C-unwind" fn _PG_init() {
             c"Expected JWT audience (the configured client id)",
             c"The token `aud` MUST include this. Empty = tokens not verified (anonymous).",
             &PGCK_OIDC_AUDIENCE,
+            pgrx::GucContext::Sighup,
+            pgrx::GucFlags::default(),
+        );
+        pgrx::GucRegistry::define_string_guc(
+            c"pgck.local_jwks",
+            c"Public keys of users' own machines (JWKS document) — never a URL",
+            c"A token signed by one of these keys is verified like a realm token. Needs \
+              pgck.local_audience. Empty = local tokens are refused.",
+            &PGCK_LOCAL_JWKS,
+            pgrx::GucContext::Sighup,
+            pgrx::GucFlags::default(),
+        );
+        pgrx::GucRegistry::define_string_guc(
+            c"pgck.local_audience",
+            c"This door's host name, with the port on loopback: the `aud` of local tokens",
+            c"Keeps a token made for one door from working at another.",
+            &PGCK_LOCAL_AUDIENCE,
             pgrx::GucContext::Sighup,
             pgrx::GucFlags::default(),
         );

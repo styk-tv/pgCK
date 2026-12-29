@@ -1,0 +1,64 @@
+# The test door: a complete, throwaway pgCK door on http://127.0.0.1:8787.
+#
+#   web    /cklib/ (the client) and /wss (the wire), like a real door
+#   nats   the broker; every login is decided by pgCK (auth callout)
+#   db     PostgreSQL with this repo's pgCK, and no kernel in it
+#
+# Started by tools/test-door.sh, which makes the keys. Project and container names start
+# with pgck-door. Nothing here is used by any other door.
+name: pgck-door
+
+services:
+  web:
+    image: docker.io/library/node:22-slim
+    container_name: pgck-door-web
+    command: [node, /door/web.mjs]
+    ports: ["127.0.0.1:8787:8787"]
+    volumes:
+      - ./web.mjs:/door/web.mjs:ro
+      - ${CKLIB_DIR:?set by tools/test-door.sh}:/cklib:ro
+    depends_on: [nats]
+    init: true
+
+  nats:
+    image: docker.io/library/nats:2.12-alpine
+    container_name: pgck-door-nats
+    command: [--config, /etc/nats/door.conf]
+    environment:
+      DOOR_ACCOUNT: ${DOOR_ACCOUNT:?set by tools/test-door.sh}
+      DOOR_WORKER_PASSWORD: ${DOOR_WORKER_PASSWORD:?set by tools/test-door.sh}
+    volumes:
+      - ./nats.conf:/etc/nats/door.conf:ro
+
+  db:
+    image: docker.io/library/postgres:18-trixie
+    container_name: pgck-door-db
+    environment: { POSTGRES_USER: pgck, POSTGRES_PASSWORD: pgck, POSTGRES_DB: pgck }
+    command:
+      - postgres
+      - -cshared_preload_libraries=pgrdf,pgck
+      - -cdynamic_library_path=/ext/lib:$$libdir
+      - -cextension_control_path=/ext/share:$$system
+      - -cpgck.worker_database=pgck
+      - -cpgck.nats_url=nats://pgck_worker:${DOOR_WORKER_PASSWORD}@nats:4222
+      - -cpgck.nats_account_seed=${DOOR_ACCOUNT_SEED:?set by tools/test-door.sh}
+      - -cpgck.admit_anonymous=off
+      - -cpgck.local_jwks=${DOOR_LOCAL_JWKS:?set by tools/test-door.sh}
+      - -cpgck.local_audience=127.0.0.1:8787
+      - -cpgck.oidc_jwks=${DOOR_REALM_JWKS:?set by tools/test-door.sh}
+      - -cpgck.oidc_issuer=https://realm.test
+      - -cpgck.oidc_audience=pgck
+    volumes:
+      - data:/var/lib/postgresql
+      - ${DOOR_EXT_DIR:?set by tools/test-door.sh}:/ext:ro
+      - ../../ontology:/ontology:ro
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, pgck, -d, pgck]
+      interval: 1s
+      timeout: 3s
+      retries: 90
+    depends_on: [nats]
+
+volumes:
+  data:

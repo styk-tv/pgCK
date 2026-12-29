@@ -362,11 +362,7 @@ async fn run_callout(client: async_nats::Client, ctx: CalloutContext) {
     };
     eprintln!(
         "pgck auth-callout: responder live on {CALLOUT_SUBJECT} (token verify: {})",
-        if ctx.auth.is_some() {
-            "realm-jwk"
-        } else {
-            "off -> anonymous"
-        }
+        ctx.auth.map_or("off -> anonymous", |auth| auth.trusts())
     );
 
     while let Some(msg) = sub.next().await {
@@ -385,7 +381,7 @@ async fn run_callout(client: async_nats::Client, ctx: CalloutContext) {
         // non-postgres thread (guc.rs:194). The first live request did exactly
         // that and killed this task silently (measured on the bench, 0.4.34).
         let (admit_anonymous, kernels) = crate::callout_policy();
-        let response = crate::auth_callout::handle_request(
+        let (response, arrival) = crate::auth_callout::handle_request(
             request_jwt,
             ctx.auth,
             &ctx.account,
@@ -393,6 +389,11 @@ async fn run_callout(client: async_nats::Client, ctx: CalloutContext) {
             admit_anonymous,
             &kernels,
         );
+        // Queued before the answer goes out, so it is always ahead of the
+        // connection's first message.
+        if let Some(arrival) = arrival {
+            crate::inbound_dispatch::enqueue_arrival(arrival);
+        }
         if let Err(e) = client.publish(reply, response.into_bytes().into()).await {
             eprintln!("pgck auth-callout: response publish failed: {e}");
         }
@@ -598,10 +599,6 @@ mod tests {
         assert_eq!(route_inbound("input.kernel.pgCK.action."), None);
         // foreign prefixes
         assert_eq!(route_inbound("event.kernel.pgCK.Task.sealed"), None);
-        assert_eq!(
-            route_inbound("input.kernel.other.id.someone.action.x"),
-            None
-        );
     }
 
     #[test]

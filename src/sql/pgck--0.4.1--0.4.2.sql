@@ -111,6 +111,7 @@ ALTER TABLE ckp.ledger        OWNER TO ck_substrate;
 ALTER TABLE ckp.proof         OWNER TO ck_substrate;
 ALTER TABLE ckp.outbox        OWNER TO ck_substrate;
 ALTER TABLE ckp.adoption_pins OWNER TO ck_substrate;
+ALTER TABLE ckp.arrivals      OWNER TO ck_substrate;  -- 0.5.2, created in the baseline
 
 -- Extension-created tables are excluded from pg_dump unless flagged: seal data is USER
 -- data and must survive a dump/restore. Guarded (best-effort) — on a tree where the
@@ -141,6 +142,7 @@ BEGIN
   PERFORM pg_catalog.pg_extension_config_dump('ckp.outbox', '');
   PERFORM pg_catalog.pg_extension_config_dump('ckp.outbox_seq_seq', '');
   PERFORM pg_catalog.pg_extension_config_dump('ckp.adoption_pins', '');
+  PERFORM pg_catalog.pg_extension_config_dump('ckp.arrivals', '');
   -- 0.4.80 — ckp.config CARRIES THE SIGNING KEY, so it must survive a
   -- dump/restore or a restore brings back every sealed fact and loses the key
   -- that signs them: history restored, proofs unverifiable. (Until 0.4.80 this
