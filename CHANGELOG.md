@@ -19,6 +19,8 @@ All notable changes to `pgCK` are logged here.
 - What a call costs no longer grows with the door. A record is found by an index instead of reading all of them, and
   a question about one graph no longer opens every graph there is. On a door with 2,000 graphs a claim takes less than
   half the time it took once the worker had been running for a while, and `wave.status` a tenth.
+- A record takes two checks instead of three or more: one by its kernel's rules, and one by the law for its ledger entry
+  and all its proofs together. A refusal still names the one that failed.
 
 **Smaller**
 

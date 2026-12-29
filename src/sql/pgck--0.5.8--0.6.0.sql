@@ -932,6 +932,404 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp.seal(p_instance_id text, p_body jsonb)
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_core   INT := (SELECT v::int FROM ckp.config WHERE k='core_graph_id');
+  v_kgraph INT := (SELECT v::int FROM ckp.config WHERE k='kernel_graph_id');
+  v_identity_key TEXT := COALESCE(
+    NULLIF(current_setting('ckp.identity_key', true), ''),
+    (SELECT v FROM ckp.config WHERE k='identity_key')
+  );
+  v_project TEXT := ckp._project();
+  v_type   TEXT := p_body->>'type';
+  v_missing TEXT;
+  v_sha    TEXT;
+  v_sig    TEXT;
+  v_prev   BIGINT;
+  v_now    TIMESTAMPTZ := now();
+  v_ops    TEXT[];   -- the ledger entry and the proofs as Turtle
+  v_says   TEXT[];   -- what is said when one of them fails
+  v_proofs JSONB;
+  v_proof  JSONB;
+  v_sub    TEXT;
+  v_req    TEXT;
+  v_display TEXT;
+  v_email  TEXT;
+  v_participant TEXT;
+  N        TEXT := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_stamps JSONB := '{}'::jsonb;
+  v_oblig  JSONB := '{}'::jsonb;
+  v_ob     TEXT;
+  v_res    TEXT;
+  v_gref   TEXT;
+BEGIN
+  IF v_type IS NULL THEN
+    RAISE EXCEPTION 'ckp.seal: body has no "type"';
+  END IF;
+  IF v_identity_key IS NULL OR v_identity_key = '' THEN
+    RAISE EXCEPTION 'ckp.seal: no identity key configured';
+  END IF;
+
+  -- 0. RESOLVE participant identity (CKF-3). Map an optional "participant"
+  -- claims object {sub, preferred_username, email} to the canonical IRI
+  -- urn:ckp:participant:<normalised-sub>; mint urn:ckp:participant:anon:<nonce>
+  -- when absent or sub is empty. Display claims (preferred_username, email)
+  -- are carried as non-authoritative attributes per NOTIFIES.pgCK §D.
+  -- This MUST run before the body SHA (step 2) so the stored body, the ledger
+  -- digest, and ckp.verify()'s recompute all hash the same canonical body.
+  --
+  -- IDENTITY HAS ONE SOURCE. `ckp.requester` is set transaction-locally by the
+  -- relay from the callout-verified connection; the payload's participant.sub
+  -- is whatever the client typed. Reading the payload here while germination
+  -- read the GUC gave one seal two identities: a Project ownedBy a verified
+  -- participant and createdBy anon:<nonce> -- "owned by someone, created by
+  -- nobody" -- and it made createdBy client-assertable, which is the whole
+  -- thing the four stamps exist to prevent. The verified connection WINS; a
+  -- conflicting payload sub is ignored, not merged. The payload arm survives
+  -- only for callers with no verified connection at all (direct SQL, tests).
+  v_req     := NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), '');
+  v_sub     := p_body->'participant'->>'sub';
+  v_display := NULLIF(trim(COALESCE(p_body->'participant'->>'preferred_username','')), '');
+  v_email   := NULLIF(trim(COALESCE(p_body->'participant'->>'email','')), '');
+  IF v_req IS NOT NULL THEN
+    v_participant := 'urn:ckp:participant:' || ckp.urn_normalise(v_req);
+  ELSIF p_body ? 'participant' AND v_sub IS NOT NULL AND length(trim(v_sub)) > 0 THEN
+    v_participant := 'urn:ckp:participant:' || ckp.urn_normalise(v_sub);
+  ELSE
+    -- 0.4.64 — REFUSE, do not mint. This minted anon:<fresh-uuid> per call, so
+    -- every unattributed write became a permanent fact belonging to nobody and
+    -- N naked-path seals presented as N distinct participants (quorum
+    -- was closed at 0.4.62, and THIS closes
+    -- unattributability itself). The door is unaffected: its anonymous tier is
+    -- subscribe-only and never reaches seal; a verified connection always sets
+    -- ckp.requester. Only the naked path (psql / pgRDF-side SPI) lands here,
+    -- and the naked path must NAME an identity — a declared service identity
+    -- is acceptable, an absent one is not. The 39 historical anon seals stand
+    -- as fenced history; no new one can be created.
+    RAISE EXCEPTION 'ckp.seal: unattributed write refused — no verified identity on this call. Name one explicitly: SELECT set_config(''ckp.requester'', ''<your declared identity, e.g. svc:smoke-suite>'', true) before sealing. The substrate no longer mints anon:<uuid> participants: a fact belonging to nobody is permanent, and fresh uuids let one caller impersonate many distinct parties.';
+    v_display := NULL;
+    v_email := NULL;
+  END IF;
+  -- Replace the raw claims object with the resolved canonical IRI; carry the
+  -- display fields only when they were supplied alongside an identified sub.
+  p_body := (p_body - 'participant')
+    || jsonb_build_object(
+      'https://conceptkernel.org/ontology/v3.11/core#participant', v_participant);
+  IF v_display IS NOT NULL THEN
+    p_body := jsonb_set(p_body, '{participant_display_name}', to_jsonb(v_display), true);
+  END IF;
+  IF v_email IS NOT NULL THEN
+    p_body := jsonb_set(p_body, '{participant_email}', to_jsonb(v_email), true);
+  END IF;
+
+  -- 0b. #59: STRIP any caller-asserted substrate stamp. All four are maxCount 1
+  -- in ckp:InstanceShape, so a body carrying its own createdBy was projected
+  -- alongside the derived one and refused on MaxCountConstraintComponent — a
+  -- denial any client could trigger, reading as a shape defect rather than as a
+  -- rejected claim. §4.3 says these are server-derived and claim-ignoring;
+  -- removing them here is what makes that structural instead of conventional.
+  p_body := p_body - ARRAY[
+    N||'producedBy', N||'createdBy', N||'sealedAtEpoch', N||'conformsToShape',
+    -- 0.4.107 (C-7): onBehalfOf joins the strip — it is the FIFTH server-derived
+    -- stamp, and a client that could assert it would forge the agent/direct
+    -- distinction the property exists to carry. Absence is the signal, so a
+    -- stripped claim leaves exactly the honest state: acted directly.
+    N||'onBehalfOf',
+    N||'session',
+    N||'changedBy'
+  ];
+
+  -- 0.4.107 (C-6) — MEMBERSHIPS ARE OWNER-SETTABLE. A Membership is the
+  -- binding that makes a Role bite (Role and Grant instances bind nothing by
+  -- themselves), so whoever can seal one legislates who may act in the
+  -- project. That is the owner's pen: where the target project declares an
+  -- owner, only the owner writes Memberships — the E-4 rule at the authority
+  -- layer. An unowned project imposes nothing, as everywhere else.
+  IF p_body->>'type' = N||'Membership' THEN
+    DECLARE
+      v_mo    text := p_body->>(N||'memberOf');
+      v_mown  text;
+    BEGIN
+      IF v_mo IS NOT NULL THEN
+        SELECT i.body->>(N||'ownedBy') INTO v_mown FROM ckp.instances i
+         WHERE i.body->>'@id' = v_mo AND i.body->>'type' = N||'Project'
+         ORDER BY i.ts_created DESC LIMIT 1;
+        IF v_mown IS NOT NULL AND NOT ckp._acts_for_owner(v_participant, substring(v_mo from '^urn:ckp:project:(.*)$'))
+           AND v_mown IS DISTINCT FROM v_participant THEN
+          RAISE EXCEPTION USING ERRCODE = '42501',
+            MESSAGE = format('ckp.seal: not_owner — a Membership in %s is the owner''s to seal (owner: %s). Roles narrow a project on its owner''s declaration; a stranger who could bind roles could bind themselves in.', v_mo, v_mown);
+        END IF;
+      END IF;
+    END;
+  END IF;
+
+  -- 0.5.2 — what governs a kernel is written only by the verbs that govern it.
+  PERFORM ckp._protect_governed(p_instance_id, p_body);
+  -- 0.5.6 — and a record only by the workspace that made it, or by everybody when its type says
+  -- so. It stays in the kernel it was made in, and that kernel's shapes judge it.
+  IF current_setting('ckp.governed_act', true) IS DISTINCT FROM 'on' THEN
+    DECLARE v_old jsonb; v_no jsonb;
+    BEGIN
+      SELECT i.body INTO v_old FROM ckp.instances i WHERE i.id = p_instance_id;
+      IF v_old IS NOT NULL THEN
+        v_no := ckp._record_refusal(p_instance_id, v_old, v_participant);
+        IF v_no IS NOT NULL THEN
+          RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'ckp.seal: not_your_record — '||(v_no->>'hint'); END IF;
+        v_project := COALESCE(ckp._record_kernel(v_old), v_project);
+      END IF;
+    END;
+  END IF;
+
+  -- 1. VALIDATE the payload against the COMPOSED shapes graph (P0-B, pgCK#25).
+  --
+  -- Was: a hand-rolled SPARQL scan for sh:minCount against the KERNEL graph only.
+  -- That saw no core shape (the kernel graph holds only the kernel's own), and it
+  -- read past every other SHACL component the engine enforces. Measured on the
+  -- bench, same malformed body, two shapes graphs: kernel -> conforms TRUE,
+  -- composed -> conforms FALSE. Twelve Core components are measured enforcing.
+  --
+  -- Now: project the body to RDF, stamp the declared type's ancestors so
+  -- InstanceShape and friends target it (pgrdf.validate does NOT entail, and
+  -- entailment is per-graph — either gap silently returns conforms=true), and
+  -- validate against core UNION kernel.
+  DECLARE
+    v_comp    int;
+    v_cand    text;
+    v_report  jsonb;
+    v_excl    text := NULL;
+  BEGIN
+    -- 0.4.73 — deadlock escape, derived never claimed: when the candidate IS a
+    -- core#Supersession, the graph named by its target Adoption's adopts value
+    -- is excluded from the fail-closed composition — the cure must not be
+    -- gated by the poison it removes. Derived from the SEALED target, so a
+    -- caller cannot exclude arbitrary graphs by asserting supersedes at random:
+    -- a supersedes that names no sealed Adoption excludes nothing.
+    IF v_type = 'https://conceptkernel.org/ontology/v3.11/core#Supersession' THEN
+      SELECT a.body->>'https://conceptkernel.org/ontology/v3.11/core#adopts' INTO v_excl
+        FROM ckp.instances a
+       WHERE a.body->>'@id' = p_body->>'https://conceptkernel.org/ontology/v3.11/core#supersedes'
+         AND a.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Adoption';
+    END IF;
+    v_comp := ckp._composed_shapes(v_project, v_excl);
+    -- P0-D mechanism 2 (pgCK#27): fail closed on the UNDECLARED TYPE, BEFORE
+    -- validation runs. This is the half that produced the live defect — an
+    -- invented type URN is targeted by no shape, so SHACL never runs and the
+    -- body seals verified:true. The lookup refuses it; a declared type (class
+    -- or shape target) passes on to the measured-enforcing gate below.
+    IF NOT ckp._type_admitted(v_type, v_project, v_comp) THEN
+      RAISE EXCEPTION 'ckp.seal: type % is not admitted — no shape targets it and it is declared by no class in the composed surface (undeclared types cannot seal; SHACL would validate them vacuously)', COALESCE(v_type, '<null>');
+    END IF;
+    -- pgCK#41: the four substrate-derived properties (producedBy, createdBy,
+    -- sealedAtEpoch, conformsToShape) are demanded by ckp:InstanceShape with
+    -- minCount 1, but were derived AFTER this gate — so on the v3.11 root every
+    -- Instance-classed seal failed by construction. Derive them INTO the
+    -- candidate the gate validates: what is checked is what will be stamped.
+    --
+    -- #59: derive ONCE, here, and keep the jsonb. The Turtle below and the
+    -- stored body in step 2 are two renderings of this single value, so the
+    -- gate and the store cannot disagree about what was stamped.
+    v_stamps := ckp._derived_stamps(p_instance_id, v_type, v_project, v_participant, v_comp);
+    -- 0.5.6: A RECORD KEEPS ITS CREATOR. Neither the verbs that govern a record nor anyone who
+    -- updates it become its author. `changedBy` names who wrote it last when that is somebody
+    -- else: an update, or a retirement. An answer that moves a proposal or a decision is no
+    -- change by that person, the votes say who answered.
+    DECLARE
+      v_old jsonb;
+      v_by  text;
+    BEGIN
+      SELECT body INTO v_old FROM ckp.instances WHERE id = p_instance_id AND body->>'type' = v_type;
+      IF v_old ? (N||'createdBy') THEN
+        v_by := CASE WHEN COALESCE(current_setting('ckp.governed_act', true), '') = 'on'
+                      AND v_old->(N||'retiredAtEpoch') IS NOT DISTINCT FROM p_body->(N||'retiredAtEpoch')
+                     THEN v_old->>(N||'changedBy') ELSE NULLIF(v_participant, v_old->>(N||'createdBy')) END;
+        v_stamps := (v_stamps - ARRAY[N||'onBehalfOf', N||'session']) || jsonb_strip_nulls(jsonb_build_object(
+          N||'createdBy', v_old->(N||'createdBy'), N||'onBehalfOf', v_old->(N||'onBehalfOf'),
+          N||'session', v_old->(N||'session'), N||'changedBy', v_by));
+        p_body := p_body || jsonb_strip_nulls(jsonb_build_object(N||'participant', v_old->(N||'participant')));
+      END IF;
+    END;
+    -- 0.5.6: what retiring writes is pgCK's own. A type that is closed does not list it, and
+    -- none of its records could be retired.
+    v_cand := ckp._body_to_ttl(CASE WHEN p_body ? (N||'retiredAtEpoch') AND left(v_type, length(N)) <> N
+                                 THEN p_body - (N||'retiredAtEpoch') - CASE WHEN ckp._propmap(v_type, v_project) ? 'reason' THEN '' ELSE N||'reason' END
+                                 ELSE p_body END, p_instance_id, v_comp)
+              || ckp._parent_closure_ttl(v_type, p_instance_id, v_comp)
+              || ckp._stamps_to_ttl(p_instance_id, v_stamps);
+    v_report := ckp.validate_report(v_cand, v_comp);
+    -- 0.4.72 — THE GATE LEARNS SEVERITY (guidance-as-validation, vision §2.0).
+    -- Results at sh:Violation — or with no severity, SHACL's default — REFUSE
+    -- exactly as before: every pre-existing shape carries no explicit severity,
+    -- so nothing weakens (the negative control). Results a shape deliberately
+    -- authored at sh:Warning/sh:Info SEAL AND SURFACE: they ride a txn-local
+    -- GUC to the reply's `warnings`, so guidance reaches the caller at zero
+    -- marginal cost — the validation already ran. "Valid core looks like this;
+    -- you get warnings" — and the no-warnings obligation (§2.0a) is the
+    -- governed ratchet that turns them into refusals for kernels that adopt it.
+    PERFORM set_config('ckp.last_warnings', '', true);
+    DECLARE
+      v_viol jsonb; v_warn jsonb;
+    BEGIN
+      SELECT COALESCE(jsonb_agg(r) FILTER (WHERE r->>'resultSeverity' IS DISTINCT FROM 'sh:Warning'
+                                             AND r->>'resultSeverity' IS DISTINCT FROM 'sh:Info'), '[]'::jsonb),
+             COALESCE(jsonb_agg(r) FILTER (WHERE r->>'resultSeverity' IN ('sh:Warning','sh:Info')), '[]'::jsonb)
+        INTO v_viol, v_warn
+        FROM jsonb_array_elements(COALESCE(v_report->'violations', '[]'::jsonb)) r;
+      IF jsonb_array_length(v_viol) > 0 THEN
+        RAISE EXCEPTION 'ckp.seal: payload fails the composed shape gate: %',
+          COALESCE(ckp._report_summary(jsonb_build_object('conforms','false','violations',v_viol)), v_viol::text);
+      END IF;
+      IF jsonb_array_length(v_warn) > 0 THEN
+        PERFORM set_config('ckp.last_warnings', v_warn::text, true);
+      END IF;
+    END;
+  END;
+
+  -- 1b. PROOF OBLIGATIONS (0.4.65, §5b) — the seal's exit, extensible by
+  -- agreement. The shape gate above judges FORM; obligations judge whatever the
+  -- registered check judges (the debut, digest-match, judges REFERENCE: a cited
+  -- surfaceDigest must be one an Epoch sealed). Every ACTIVE obligation this
+  -- kernel registered for this exact type runs; one refusal refuses the seal.
+  -- Satisfactions become proof rows at step 4b — the agreement leaves a mark on
+  -- every fact it guarded, so "which checks did this seal pass" is a read.
+  v_oblig := ckp._run_proof_obligations(p_instance_id, v_type, p_body, v_project);
+  IF v_oblig ? 'refused' THEN
+    RAISE EXCEPTION 'ckp.seal: proof obligation % refused this candidate — %',
+      v_oblig->>'refused', v_oblig->>'reason';
+  END IF;
+
+  -- 2. MATERIALIZE durable instance.
+  --
+  -- #59: the stamps join the body BEFORE the digest. Merged last so they win
+  -- over anything of the same name (nothing can, after 0b) and so v_sha — and
+  -- therefore the HMAC, the ledger, the proof and ckp.verify()'s recompute —
+  -- covers the provenance. Before this the attestation said "this body was
+  -- sealed"; it now says "by this participant, under this shape, at this epoch".
+  p_body := p_body || v_stamps;
+  v_sha := encode(digest(convert_to(p_body::text,'UTF8'),'sha256'),'hex');
+  v_sig := encode(hmac(v_sha, v_identity_key, 'sha256'),'hex');
+  SELECT max(seq) INTO v_prev FROM ckp.ledger;
+  INSERT INTO ckp.instances(id, body) VALUES (p_instance_id, p_body)
+  ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, ts_updated = v_now;
+
+  -- 3. THE PROTOCOL'S OWN LEDGER ENTRY AND PROOFS, judged by the core, then written.
+  --
+  -- 0.6.0: judged in one go. The law is read anew for each check, so one entry cost as much as
+  -- all of them together. When the answer is no they are judged one by one, in this order, and
+  -- the refusal names the one that failed.
+  v_ops := ARRAY[format($t$
+    @prefix ckp: <https://conceptkernel.org/ontology/v3.11/core#> .
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+    <urn:ckp:led:%s> a ckp:LedgerEntry ;
+      ckp:about <%s> ; ckp:bodySha "%s" ; ckp:sig "%s" ;
+      ckp:prev %s ;
+      ckp:ts "%s"^^xsd:dateTime .$t$,
+    p_instance_id, p_instance_id, v_sha, v_sig,
+    -- v3.11 LedgerEntryShape demands ckp:prev (minCount 1, xsd:integer) — the
+    -- chain position, which v3.8 left implicit in the relational prev_seq.
+    -- Genesis encodes as 0: the column stays NULL (no referent), the protocol
+    -- statement is "nothing precedes me", and a bare Turtle integer is
+    -- xsd:integer, matching the declared datatype.
+    COALESCE(v_prev, 0)::text, to_char(v_now,'YYYY-MM-DD"T"HH24:MI:SS"Z"'))];
+  v_says := ARRAY['ledger entry fails ckp:LedgerEntryShape'];
+
+  -- 4. THE PROOFS. The first one proves the bytes.
+  v_proofs := jsonb_build_array(jsonb_build_object('at', '', 'method', 'hmac+sha256', 'digest', v_sha, 'says', 'proof'));
+
+  -- 4b. One proof per SATISFIED obligation (0.4.65, §5b) — same digest,
+  -- method naming the agreement ('obligation:<name>'). ckp.proof's absent
+  -- uniqueness is the placed joint this stands on: the hmac row proves the
+  -- bytes, each obligation row proves one agreed check held when they sealed.
+  FOR v_ob IN SELECT jsonb_array_elements_text(COALESCE(v_oblig->'satisfied','[]'::jsonb))
+  LOOP
+    v_proofs := v_proofs || jsonb_build_object('at', ':'||v_ob, 'method', 'obligation:'||v_ob, 'digest', v_sha, 'says', 'obligation proof '||v_ob);
+  END LOOP;
+
+  -- 4c. IDENTITY EVIDENCE (0.4.70) — the sealed half of the identity
+  -- contract with pgRDF. Two GUCs, relay-set on the channel clients
+  -- cannot write, land as proof rows so verified-at-time becomes SEALABLE
+  -- EVIDENCE riding the ledger into every future epoch, instead of the
+  -- substrate's unrecorded word. The attach list is CLOSED at these two:
+  -- anything beyond them is argued for on the wire, never slipped in.
+  --
+  --   token-residue   digest = the claims fingerprint itself (iss/kid/sub/exp
+  --                   hash, 64-hex). NEVER the token: a raw JWT (eyJ…) fails
+  --                   the pattern and REFUSES the seal — the never-the-token
+  --                   rule is structural, not conventional. Absent GUC = no
+  --                   row = honestly unattested (tests, raw plane).
+  --   grant-ref       the acting voted Grant's URN rides in the METHOD
+  --                   ('grant-ref:<urn>'), readable for resolve-never-believe
+  --                   custody (pgRDF#122); digest = v_sha, consistent with
+  --                   obligation rows (evidence about THIS sealed body).
+  v_res := NULLIF(trim(COALESCE(current_setting('ckp.token_residue', true), '')), '');
+  IF v_res IS NOT NULL THEN
+    IF v_res !~ '^[0-9a-f]{64}$' THEN
+      RAISE EXCEPTION 'ckp.seal: ckp.token_residue must be a 64-hex claims fingerprint (sha256 over iss/kid/sub/exp), NEVER the token itself — bearer tokens replay, and a raw credential in the evidence plane is permanent. Got a value of length %.', length(v_res);
+    END IF;
+    v_proofs := v_proofs || jsonb_build_object('at', ':tr', 'method', 'token-residue', 'digest', v_res, 'says', 'token-residue proof');
+  END IF;
+  v_gref := NULLIF(trim(COALESCE(current_setting('ckp.grant_ref', true), '')), '');
+  IF v_gref IS NOT NULL THEN
+    IF v_gref !~ '^[A-Za-z][A-Za-z0-9+.:#/_-]*$' THEN
+      RAISE EXCEPTION 'ckp.seal: ckp.grant_ref must be the acting Grant''s URN/IRI, got %', v_gref;
+    END IF;
+    -- the URN character gate above makes this string build injection-safe.
+    v_proofs := v_proofs || jsonb_build_object('at', ':gr', 'method', 'grant-ref:'||v_gref, 'digest', v_sha, 'says', 'grant-ref proof');
+  END IF;
+
+  FOR v_proof IN SELECT * FROM jsonb_array_elements(v_proofs) LOOP
+    v_ops := v_ops || format($t$
+    @prefix ckp: <https://conceptkernel.org/ontology/v3.11/core#> .
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+    <urn:ckp:prf:%s%s> a ckp:Proof ;
+      ckp:about <%s> ; ckp:method "%s" ; ckp:digest "%s" ;
+      ckp:verifiedAt "%s"^^xsd:dateTime .$t$,
+      p_instance_id, v_proof->>'at', p_instance_id, v_proof->>'method', v_proof->>'digest', to_char(v_now,'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
+    v_says := v_says || ((v_proof->>'says')||' fails ckp:ProofShape');
+  END LOOP;
+
+  IF NOT ckp.validate(array_to_string(v_ops, E'\n'), v_core) THEN
+    FOR i IN 1..cardinality(v_ops) LOOP
+      IF NOT ckp.validate(v_ops[i], v_core) THEN
+        RAISE EXCEPTION 'ckp.seal: % (core governance)', v_says[i];
+      END IF;
+    END LOOP;
+    RAISE EXCEPTION 'ckp.seal: ledger entry and proofs fail the core''s shapes together (core governance)';
+  END IF;
+  INSERT INTO ckp.ledger(instance_id, body_sha256, sig, prev_seq)
+  VALUES (p_instance_id, v_sha, v_sig, v_prev);
+  FOR v_proof IN SELECT * FROM jsonb_array_elements(v_proofs) LOOP
+    INSERT INTO ckp.proof(about, method, digest) VALUES (p_instance_id, v_proof->>'method', v_proof->>'digest');
+  END LOOP;
+
+  -- 5. PROJECT link triples for Task/Goal instances into the project board graph (CKB-5).
+  PERFORM ckp.project_links(v_project, p_instance_id, p_body);
+
+  -- 6. PROJECT THE SPINE (0.4.59, pgRDF §4.4): the sealed body — stamps included,
+  -- since they merged at step 2 — becomes quads in <project>/instances, so the
+  -- fence census and every oracle signal are SPARQL, adoptable by any kernel.
+  PERFORM ckp._project_instance_spine(p_instance_id, p_body, v_project);
+
+  -- 7. 0.5.3 — AN ADOPTION TAKES EFFECT AT ONCE. The surface in step 1 was composed before
+  -- this record existed, so the new terms were missing from the stored copy. A create that
+  -- used them failed and rolled its own recomposition back, so it stayed that way until some
+  -- other seal went through. A module that is absent is left for the next seal to refuse.
+  IF v_type = N||'Supersession'
+     OR (v_type = N||'Adoption' AND p_body->>(N||'intoProject') = 'urn:ckp:project:'||v_project
+         AND EXISTS (SELECT 1 FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } } LIMIT 1',
+                                                       p_body->>(N||'adopts'))))) THEN
+    PERFORM ckp._composed_shapes(v_project);
+  END IF;
+
+  RETURN v_sha;
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.validate(ttl text, shapes_graph_id integer)
  RETURNS boolean
  LANGUAGE plpgsql

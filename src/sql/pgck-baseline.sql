@@ -11049,8 +11049,10 @@ DECLARE
   v_sig    TEXT;
   v_prev   BIGINT;
   v_now    TIMESTAMPTZ := now();
-  v_led_ttl TEXT;
-  v_prf_ttl TEXT;
+  v_ops    TEXT[];   -- the ledger entry and the proofs as Turtle
+  v_says   TEXT[];   -- what is said when one of them fails
+  v_proofs JSONB;
+  v_proof  JSONB;
   v_sub    TEXT;
   v_req    TEXT;
   v_display TEXT;
@@ -11311,8 +11313,12 @@ BEGIN
   INSERT INTO ckp.instances(id, body) VALUES (p_instance_id, p_body)
   ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, ts_updated = v_now;
 
-  -- 3. VALIDATE the protocol's OWN ledger op, then write it.
-  v_led_ttl := format($t$
+  -- 3. THE PROTOCOL'S OWN LEDGER ENTRY AND PROOFS, judged by the core, then written.
+  --
+  -- 0.6.0: judged in one go. The law is read anew for each check, so one entry cost as much as
+  -- all of them together. When the answer is no they are judged one by one, in this order, and
+  -- the refusal names the one that failed.
+  v_ops := ARRAY[format($t$
     @prefix ckp: <https://conceptkernel.org/ontology/v3.11/core#> .
     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
     <urn:ckp:led:%s> a ckp:LedgerEntry ;
@@ -11325,45 +11331,19 @@ BEGIN
     -- Genesis encodes as 0: the column stays NULL (no referent), the protocol
     -- statement is "nothing precedes me", and a bare Turtle integer is
     -- xsd:integer, matching the declared datatype.
-    COALESCE(v_prev, 0)::text, to_char(v_now,'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
-  IF NOT ckp.validate(v_led_ttl, v_core) THEN
-    RAISE EXCEPTION 'ckp.seal: ledger entry fails ckp:LedgerEntryShape (core governance)';
-  END IF;
-  INSERT INTO ckp.ledger(instance_id, body_sha256, sig, prev_seq)
-  VALUES (p_instance_id, v_sha, v_sig, v_prev);
+    COALESCE(v_prev, 0)::text, to_char(v_now,'YYYY-MM-DD"T"HH24:MI:SS"Z"'))];
+  v_says := ARRAY['ledger entry fails ckp:LedgerEntryShape'];
 
-  -- 4. VALIDATE the protocol's OWN proof op, then write it.
-  v_prf_ttl := format($t$
-    @prefix ckp: <https://conceptkernel.org/ontology/v3.11/core#> .
-    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-    <urn:ckp:prf:%s> a ckp:Proof ;
-      ckp:about <%s> ; ckp:method "hmac+sha256" ; ckp:digest "%s" ;
-      ckp:verifiedAt "%s"^^xsd:dateTime .$t$,
-    p_instance_id, p_instance_id, v_sha, to_char(v_now,'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
-  IF NOT ckp.validate(v_prf_ttl, v_core) THEN
-    RAISE EXCEPTION 'ckp.seal: proof fails ckp:ProofShape (core governance)';
-  END IF;
-  INSERT INTO ckp.proof(about, method, digest) VALUES (p_instance_id,'hmac+sha256',v_sha);
+  -- 4. THE PROOFS. The first one proves the bytes.
+  v_proofs := jsonb_build_array(jsonb_build_object('at', '', 'method', 'hmac+sha256', 'digest', v_sha, 'says', 'proof'));
 
-  -- 4b. APPEND one proof per SATISFIED obligation (0.4.65, §5b) — same digest,
+  -- 4b. One proof per SATISFIED obligation (0.4.65, §5b) — same digest,
   -- method naming the agreement ('obligation:<name>'). ckp.proof's absent
   -- uniqueness is the placed joint this stands on: the hmac row proves the
   -- bytes, each obligation row proves one agreed check held when they sealed.
-  -- Validated against ckp:ProofShape like the hmac row — the protocol's own
-  -- ops pass their own gate or nothing does.
   FOR v_ob IN SELECT jsonb_array_elements_text(COALESCE(v_oblig->'satisfied','[]'::jsonb))
   LOOP
-    v_prf_ttl := format($t$
-      @prefix ckp: <https://conceptkernel.org/ontology/v3.11/core#> .
-      @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-      <urn:ckp:prf:%s:%s> a ckp:Proof ;
-        ckp:about <%s> ; ckp:method "obligation:%s" ; ckp:digest "%s" ;
-        ckp:verifiedAt "%s"^^xsd:dateTime .$t$,
-      p_instance_id, v_ob, p_instance_id, v_ob, v_sha, to_char(v_now,'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
-    IF NOT ckp.validate(v_prf_ttl, v_core) THEN
-      RAISE EXCEPTION 'ckp.seal: obligation proof % fails ckp:ProofShape (core governance)', v_ob;
-    END IF;
-    INSERT INTO ckp.proof(about, method, digest) VALUES (p_instance_id, 'obligation:'||v_ob, v_sha);
+    v_proofs := v_proofs || jsonb_build_object('at', ':'||v_ob, 'method', 'obligation:'||v_ob, 'digest', v_sha, 'says', 'obligation proof '||v_ob);
   END LOOP;
 
   -- 4c. IDENTITY EVIDENCE (0.4.70) — the sealed half of the identity
@@ -11387,17 +11367,7 @@ BEGIN
     IF v_res !~ '^[0-9a-f]{64}$' THEN
       RAISE EXCEPTION 'ckp.seal: ckp.token_residue must be a 64-hex claims fingerprint (sha256 over iss/kid/sub/exp), NEVER the token itself — bearer tokens replay, and a raw credential in the evidence plane is permanent. Got a value of length %.', length(v_res);
     END IF;
-    v_prf_ttl := format($t$
-      @prefix ckp: <https://conceptkernel.org/ontology/v3.11/core#> .
-      @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-      <urn:ckp:prf:%s:tr> a ckp:Proof ;
-        ckp:about <%s> ; ckp:method "token-residue" ; ckp:digest "%s" ;
-        ckp:verifiedAt "%s"^^xsd:dateTime .$t$,
-      p_instance_id, p_instance_id, v_res, to_char(v_now,'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
-    IF NOT ckp.validate(v_prf_ttl, v_core) THEN
-      RAISE EXCEPTION 'ckp.seal: token-residue proof fails ckp:ProofShape (core governance)';
-    END IF;
-    INSERT INTO ckp.proof(about, method, digest) VALUES (p_instance_id, 'token-residue', v_res);
+    v_proofs := v_proofs || jsonb_build_object('at', ':tr', 'method', 'token-residue', 'digest', v_res, 'says', 'token-residue proof');
   END IF;
   v_gref := NULLIF(trim(COALESCE(current_setting('ckp.grant_ref', true), '')), '');
   IF v_gref IS NOT NULL THEN
@@ -11405,18 +11375,33 @@ BEGIN
       RAISE EXCEPTION 'ckp.seal: ckp.grant_ref must be the acting Grant''s URN/IRI, got %', v_gref;
     END IF;
     -- the URN character gate above makes this string build injection-safe.
-    v_prf_ttl := format($t$
-      @prefix ckp: <https://conceptkernel.org/ontology/v3.11/core#> .
-      @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-      <urn:ckp:prf:%s:gr> a ckp:Proof ;
-        ckp:about <%s> ; ckp:method "grant-ref:%s" ; ckp:digest "%s" ;
-        ckp:verifiedAt "%s"^^xsd:dateTime .$t$,
-      p_instance_id, p_instance_id, v_gref, v_sha, to_char(v_now,'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
-    IF NOT ckp.validate(v_prf_ttl, v_core) THEN
-      RAISE EXCEPTION 'ckp.seal: grant-ref proof fails ckp:ProofShape (core governance)';
-    END IF;
-    INSERT INTO ckp.proof(about, method, digest) VALUES (p_instance_id, 'grant-ref:'||v_gref, v_sha);
+    v_proofs := v_proofs || jsonb_build_object('at', ':gr', 'method', 'grant-ref:'||v_gref, 'digest', v_sha, 'says', 'grant-ref proof');
   END IF;
+
+  FOR v_proof IN SELECT * FROM jsonb_array_elements(v_proofs) LOOP
+    v_ops := v_ops || format($t$
+    @prefix ckp: <https://conceptkernel.org/ontology/v3.11/core#> .
+    @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+    <urn:ckp:prf:%s%s> a ckp:Proof ;
+      ckp:about <%s> ; ckp:method "%s" ; ckp:digest "%s" ;
+      ckp:verifiedAt "%s"^^xsd:dateTime .$t$,
+      p_instance_id, v_proof->>'at', p_instance_id, v_proof->>'method', v_proof->>'digest', to_char(v_now,'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
+    v_says := v_says || ((v_proof->>'says')||' fails ckp:ProofShape');
+  END LOOP;
+
+  IF NOT ckp.validate(array_to_string(v_ops, E'\n'), v_core) THEN
+    FOR i IN 1..cardinality(v_ops) LOOP
+      IF NOT ckp.validate(v_ops[i], v_core) THEN
+        RAISE EXCEPTION 'ckp.seal: % (core governance)', v_says[i];
+      END IF;
+    END LOOP;
+    RAISE EXCEPTION 'ckp.seal: ledger entry and proofs fail the core''s shapes together (core governance)';
+  END IF;
+  INSERT INTO ckp.ledger(instance_id, body_sha256, sig, prev_seq)
+  VALUES (p_instance_id, v_sha, v_sig, v_prev);
+  FOR v_proof IN SELECT * FROM jsonb_array_elements(v_proofs) LOOP
+    INSERT INTO ckp.proof(about, method, digest) VALUES (p_instance_id, v_proof->>'method', v_proof->>'digest');
+  END LOOP;
 
   -- 5. PROJECT link triples for Task/Goal instances into the project board graph (CKB-5).
   PERFORM ckp.project_links(v_project, p_instance_id, p_body);

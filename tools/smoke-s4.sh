@@ -113,6 +113,7 @@ SUITE=(
   s105_reads_go_first.sql
   s106_the_joined_graph.sql
   s107_a_full_door.sql
+  s108_one_check_for_the_proofs.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }
