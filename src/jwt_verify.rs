@@ -18,6 +18,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use std::collections::HashMap;
+use std::fmt;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -27,7 +28,7 @@ pub struct VerifiedIdentity {
     pub sub: String,
     pub preferred_username: Option<String>,
     /// The token's `exp` (unix seconds). Mandatory at verification (an absent exp is
-    /// refused as Expired), carried so admission can be bounded by it: the minted NATS
+    /// refused), carried so admission can be bounded by it: the minted NATS
     /// user-JWT inherits this expiry, and the broker terminates the connection when it
     /// passes. Without it, admission outlives the credential (IDENTITY-PATH §5.3).
     pub exp: i64,
@@ -144,16 +145,44 @@ fn local_holder(claims: &serde_json::Value, sub: &str, kid: &str) -> Result<Hold
 /// Why a token was rejected. Every variant means: do NOT admit this identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyError {
-    Malformed,      // not three base64url segments / undecodable / bad JSON
-    UnsupportedAlg, // header `alg` is not EdDSA
-    BadSignature,   // Ed25519 verification failed (wrong key / tampered content)
-    Expired,        // `exp` <= now (or `exp` absent — never accept unbounded)
-    NotYetValid,    // `nbf` > now
-    WrongIssuer,    // `iss` != expected realm issuer
-    WrongAudience,  // `aud` does not include the expected client
-    MissingSub,     // no `sub` claim
-    BadHolder,      // the token does not say clearly who holds it
-    TooLong,        // a local token that outlives its limit
+    Malformed,        // not three base64url segments / undecodable / bad JSON
+    UnsupportedAlg,   // header `alg` is not EdDSA
+    UnknownKey,       // `kid` names a key this door does not have
+    BadSignature,     // Ed25519 verification failed (wrong key / tampered content)
+    Expired(i64),     // `exp` <= now, by so many seconds
+    NoExpiry,         // no `exp` at all — never accept an unbounded token
+    NotYetValid(i64), // `nbf` or `iat` > now, by so many seconds
+    WrongIssuer,      // `iss` != expected realm issuer
+    WrongAudience,    // `aud` does not include the expected client
+    MissingSub,       // no `sub` claim
+    BadHolder,        // the token does not say clearly who holds it
+    TooLong,          // a local token that outlives its limit
+}
+
+/// For the log. It never repeats what the token says: nothing of it can be trusted.
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            VerifyError::NotYetValid(ahead) => {
+                return write!(
+                    f,
+                    "the token is {ahead} s ahead of the clock of this door, so one of the two \
+                     clocks is wrong"
+                )
+            }
+            VerifyError::Malformed => "the token cannot be read",
+            VerifyError::UnsupportedAlg => "the token is not signed with EdDSA",
+            VerifyError::UnknownKey => "the token is signed with a key this door does not know",
+            VerifyError::BadSignature => "the signature does not fit the key",
+            VerifyError::Expired(ago) => return write!(f, "the token expired {ago} s ago"),
+            VerifyError::NoExpiry => "the token does not say when it expires",
+            VerifyError::WrongIssuer => "the token is from an issuer this door does not trust",
+            VerifyError::WrongAudience => "the token is made for another door",
+            VerifyError::MissingSub => "the token names nobody",
+            VerifyError::BadHolder => "the token does not say clearly who holds it",
+            VerifyError::TooLong => "the token is valid for longer than a local one may be",
+        })
+    }
 }
 
 /// What the verifier requires the token to assert. `now_unix` is injected (no ambient clock).
@@ -208,14 +237,17 @@ pub fn verify_eddsa(
     if !aud_contains(claims.get("aud"), expected.audience) {
         return Err(VerifyError::WrongAudience);
     }
-    // `exp` is mandatory — an absent exp is treated as expired (never admit an unbounded token).
-    let exp = match claims.get("exp").and_then(|v| v.as_i64()) {
-        Some(exp) if exp + expected.leeway_secs > expected.now_unix => exp,
-        _ => return Err(VerifyError::Expired),
-    };
+    // `exp` is mandatory — an unbounded token is never admitted.
+    let exp = claims
+        .get("exp")
+        .and_then(|v| v.as_i64())
+        .ok_or(VerifyError::NoExpiry)?;
+    if exp + expected.leeway_secs <= expected.now_unix {
+        return Err(VerifyError::Expired(expected.now_unix - exp));
+    }
     if let Some(nbf) = claims.get("nbf").and_then(|v| v.as_i64()) {
         if nbf - expected.leeway_secs > expected.now_unix {
-            return Err(VerifyError::NotYetValid);
+            return Err(VerifyError::NotYetValid(nbf - expected.now_unix));
         }
     }
 
@@ -229,12 +261,10 @@ pub fn verify_eddsa(
     let holder = match expected.local_key {
         Some(kid) => {
             let latest = expected.now_unix + expected.leeway_secs;
-            if claims
-                .get("iat")
-                .and_then(|v| v.as_i64())
-                .is_some_and(|iat| iat > latest)
-            {
-                return Err(VerifyError::NotYetValid);
+            if let Some(iat) = claims.get("iat").and_then(|v| v.as_i64()) {
+                if iat > latest {
+                    return Err(VerifyError::NotYetValid(iat - expected.now_unix));
+                }
             }
             if exp > latest + LOCAL_MAX_LIFETIME_SECS {
                 return Err(VerifyError::TooLong);
@@ -372,7 +402,7 @@ pub fn verify_jwt(
 ) -> Result<VerifiedIdentity, VerifyError> {
     let kid = &key_id(token)?;
     // Unknown kid: no key to verify against → reject.
-    let key = jwks.get(kid).ok_or(VerifyError::BadSignature)?;
+    let key = jwks.get(kid).ok_or(VerifyError::UnknownKey)?;
     let expected = Expected {
         local_key: (expected.issuer == LOCAL_ISSUER).then_some(kid),
         ..*expected
@@ -533,7 +563,8 @@ pub enum Admission {
         exp: i64,
         holder: Holder,
     },
-    Anonymous,
+    /// With why the token was not accepted, if there was one and the door could judge it.
+    Anonymous(Option<VerifyError>),
 }
 
 /// Decide the admission identity for a CONNECT token — the security core of the auth-callout
@@ -550,10 +581,10 @@ pub fn callout_identity(token: Option<&str>, cfg: Option<&AuthConfig>, now_unix:
             },
             // A present-but-invalid/forged token drops to anonymous — it is NEVER admitted as the
             // identity it claims. This is the un-forgeable property at the admission boundary.
-            Err(_) => Admission::Anonymous,
+            Err(why) => Admission::Anonymous(Some(why)),
         },
         // No token, or verification not configured → anonymous (broker stays open, unchanged).
-        _ => Admission::Anonymous,
+        _ => Admission::Anonymous(None),
     }
 }
 
@@ -666,7 +697,7 @@ mod tests {
         let t = mint_kid(&k1, "unknown", &claims(ISS, AUD, "alice", 10_000));
         assert_eq!(
             verify_jwt(&t, &jwks, &expected(ISS, AUD, 9_000)),
-            Err(VerifyError::BadSignature)
+            Err(VerifyError::UnknownKey)
         );
     }
 
@@ -689,7 +720,7 @@ mod tests {
         let cfg = AuthConfig::from_parts(&jwks_doc(vec![jwk(&realm, "k1")]), ISS, AUD).unwrap();
         assert_eq!(
             callout_identity(None, Some(&cfg), 9_000),
-            Admission::Anonymous
+            Admission::Anonymous(None)
         );
     }
 
@@ -700,7 +731,7 @@ mod tests {
         let t = mint_kid(&realm, "k1", &claims(ISS, AUD, "alice", 10_000));
         assert_eq!(
             callout_identity(Some(&t), None, 9_000),
-            Admission::Anonymous
+            Admission::Anonymous(None)
         );
     }
 
@@ -771,7 +802,7 @@ mod tests {
         let forged = mint_kid(&foreign, "k1", &claims(ISS, AUD, "mallory", 10_000));
         assert_eq!(
             callout_identity(Some(&forged), Some(&cfg), 9_000),
-            Admission::Anonymous
+            Admission::Anonymous(Some(VerifyError::BadSignature))
         );
     }
 
@@ -817,7 +848,7 @@ mod tests {
         let t = mint(&sk, &claims(ISS, AUD, "alice", 1_000));
         assert_eq!(
             verify_eddsa(&t, &sk.verifying_key(), &expected(ISS, AUD, 9_000)),
-            Err(VerifyError::Expired)
+            Err(VerifyError::Expired(8_000))
         );
     }
 
@@ -999,16 +1030,20 @@ mod tests {
         );
         assert_eq!(
             refused(with(ok(), "exp", json!(8_000))),
-            VerifyError::Expired
+            VerifyError::Expired(1_000)
+        );
+        assert_eq!(
+            refused(with(ok(), "exp", json!(null))),
+            VerifyError::NoExpiry
         );
         assert_eq!(
             refused(with(ok(), "iat", json!(9_100))),
-            VerifyError::NotYetValid
+            VerifyError::NotYetValid(100)
         );
         // the two signers cannot stand in for each other
         assert_eq!(
             cfg.verify(&mint_kid(&realm, "k1", &ok()), 9_000),
-            Err(VerifyError::BadSignature)
+            Err(VerifyError::UnknownKey)
         );
         let as_realm = with(realm_claims("alice", "web"), "sub", json!("local-aa11"));
         assert_eq!(

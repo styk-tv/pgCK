@@ -3,6 +3,12 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.6.1 — in progress
+
+- The log says why a login was not accepted, for example `the token is 90 s ahead of the clock of this door`, `the token
+  expired 12 s ago` or `the token is signed with a key this door does not know`. It said the same for all of them. Whoever was
+  refused is told no more than before.
+
 ## 0.6.0 — 2026-12-29
 
 **Nobody waits for what others are writing**

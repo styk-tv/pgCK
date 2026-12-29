@@ -101,7 +101,7 @@ pub fn permissions_for(admission: &Admission, kernels: &[String]) -> UserPermiss
                 sub_allow,
             }
         }
-        Admission::Anonymous => UserPermissions {
+        Admission::Anonymous(_) => UserPermissions {
             pub_allow: vec![], // deny all publish
             sub_allow: kernels.iter().map(|k| event_subject(k)).collect(),
         },
@@ -267,6 +267,43 @@ pub fn build_response(
     encode_and_sign(claims, account)
 }
 
+/// What the log says about one connection. It goes to the log only: whoever was refused is not
+/// known, so they are not told more than that.
+fn log_line(
+    admission: &Admission,
+    presented: bool,
+    has_keys: bool,
+    admit_anonymous: bool,
+) -> String {
+    let why = match admission {
+        Admission::Verified { sub, .. } => {
+            return format!("ADMIT verified sub={sub} (token presented: {presented})")
+        }
+        Admission::Anonymous(Some(why)) => format!(": {why}"),
+        Admission::Anonymous(None) => String::new(),
+    };
+    if admit_anonymous {
+        return format!(
+            "ADMIT anonymous (token presented: {presented}){why}; subscribe-only, no publish"
+        );
+    }
+    if has_keys {
+        return format!(
+            "REFUSE unverified (token presented: {presented}){why}; pgck.admit_anonymous=false"
+        );
+    }
+    // The worst reachable state, named as loudly as a log can: strict admittance with NO
+    // verifier means nobody can EVER verify, so every connection — every user, every bot,
+    // every kernel client — is refused. Anonymous-but-alive beats deny-all; an operator
+    // seeing this either restores the JWKS delivery or lifts strict mode.
+    format!(
+        "REFUSE unverified (token presented: {presented}); pgck.admit_anonymous=false AND NO \
+         JWKS is loaded — no connection can verify, so EVERY connection is being refused. \
+         Identity delivery is broken or unconfigured: restore pgck.oidc_jwks (the document, not \
+         a URL) or set pgck.admit_anonymous=on to restore the anonymous tier."
+    )
+}
+
 /// Full responder pipeline: a `$SYS.REQ.USER.AUTH` request JWT + the realm verifier
 /// config + the account signing key + the current time → a signed
 /// AuthorizationResponse JWT to publish on the request's reply subject, and who arrived
@@ -300,44 +337,19 @@ pub fn handle_request(
     // at startup and never again, so an operator could not distinguish "verified and
     // admitted" from "forged, dropped to anonymous, admitted" — the two look identical
     // from outside, and that ambiguity is what made this defect expensive to trace.
-    // The token itself is NEVER logged; only the outcome and whether one was presented.
+    // The token itself is NEVER logged, nor anything it claims; only the outcome, whether one
+    // was presented, and why it was not accepted.
     let presented = req.auth_token.is_some();
-    match &admission {
-        Admission::Verified { sub, .. } => {
-            eprintln!("pgck auth-callout: ADMIT verified sub={sub} (token presented: {presented})")
-        }
-        Admission::Anonymous if !admit_anonymous => {
-            if cfg.is_none() {
-                // The worst reachable state, named as loudly as a log can: strict
-                // admittance with NO verifier means nobody can EVER verify, so every
-                // connection — every user, every bot, every kernel client — is
-                // refused. Anonymous-but-alive beats deny-all; an operator seeing
-                // this either restores the JWKS delivery or lifts strict mode.
-                eprintln!(
-                    "pgck auth-callout: REFUSE unverified (token presented: {presented}); \
-                     pgck.admit_anonymous=false AND NO JWKS is loaded — no connection can \
-                     verify, so EVERY connection is being refused. Identity delivery is \
-                     broken or unconfigured: restore pgck.oidc_jwks (the document, not a \
-                     URL) or set pgck.admit_anonymous=on to restore the anonymous tier."
-                );
-            } else {
-                eprintln!(
-                    "pgck auth-callout: REFUSE unverified (token presented: {presented}); \
-                     pgck.admit_anonymous=false"
-                );
-            }
-        }
-        Admission::Anonymous => eprintln!(
-            "pgck auth-callout: ADMIT anonymous (token presented: {presented}); \
-             subscribe-only, no publish"
-        ),
-    }
+    eprintln!(
+        "pgck auth-callout: {}",
+        log_line(&admission, presented, cfg.is_some(), admit_anonymous)
+    );
 
     // Fail-closed option. The default preserves the documented fail-open-to-anonymous
     // tier, because flipping it silently would disconnect every current consumer. An
     // operator who wants unverified connections refused outright sets
     // pgck.admit_anonymous=false and gets a refusal instead of a downgrade.
-    if !admit_anonymous && matches!(admission, Admission::Anonymous) {
+    if !admit_anonymous && matches!(admission, Admission::Anonymous(_)) {
         let refusal = build_response(
             &req.user_nkey,
             &req.server_id,
@@ -352,7 +364,7 @@ pub fn handle_request(
     let perms = permissions_for(&admission, kernels);
     let name = match &admission {
         Admission::Verified { sub, .. } => format!("urn:ckp:participant:{sub}"),
-        Admission::Anonymous => "urn:ckp:participant:anon".to_string(),
+        Admission::Anonymous(_) => "urn:ckp:participant:anon".to_string(),
     };
     // Admission is bounded by the credential that earned it (IDENTITY-PATH §5.3): a
     // verified connection's user-JWT inherits the token's exp, so the broker itself
@@ -361,7 +373,7 @@ pub fn handle_request(
     // exp: there is no credential to outlive, and the tier holds no publish grants.
     let exp = match &admission {
         Admission::Verified { exp, .. } => Some(*exp),
-        Admission::Anonymous => None,
+        Admission::Anonymous(_) => None,
     };
     let user_jwt = build_user_jwt(&req.user_nkey, &name, &perms, account, now_unix, exp);
     let response = build_response(&req.user_nkey, &req.server_id, account, user_jwt, now_unix)
@@ -372,7 +384,7 @@ pub fn handle_request(
             sub: subject_token(&sub),
             holder,
         }),
-        Admission::Anonymous => None,
+        Admission::Anonymous(_) => None,
     };
     (response, arrival)
 }
@@ -430,6 +442,46 @@ mod tests {
             !strict.is_empty(),
             "a refusal must still be a signed response"
         );
+    }
+
+    // Every refusal says why, in the log and nowhere else. Before 0.6.1 all of them read the
+    // same, and a clock that was behind looked like a forged token.
+    #[test]
+    fn the_log_says_why_a_token_was_not_accepted() {
+        use crate::jwt_verify::VerifyError::*;
+        let line = |why, admit| log_line(&Admission::Anonymous(why), true, true, admit);
+        for (why, words) in [
+            (NotYetValid(90), "90 s ahead of the clock of this door"),
+            (Expired(12), "expired 12 s ago"),
+            (NoExpiry, "does not say when it expires"),
+            (UnknownKey, "a key this door does not know"),
+            (BadSignature, "signature"),
+            (WrongIssuer, "issuer"),
+            (WrongAudience, "another door"),
+            (UnsupportedAlg, "EdDSA"),
+            (Malformed, "cannot be read"),
+            (MissingSub, "nobody"),
+            (BadHolder, "who holds it"),
+            (TooLong, "longer than"),
+        ] {
+            let refused = line(Some(why.clone()), false);
+            assert!(
+                refused.starts_with("REFUSE unverified (token presented: true): "),
+                "{refused}"
+            );
+            assert!(refused.contains(words), "{why:?} reads: {refused}");
+            let admitted = line(Some(why), true);
+            assert!(admitted.starts_with("ADMIT anonymous"), "{admitted}");
+            assert!(admitted.contains(words), "{admitted}");
+        }
+        // nobody presented one: there is nothing to explain
+        let none = log_line(&Admission::Anonymous(None), false, true, false);
+        assert!(none.starts_with("REFUSE unverified (token presented: false);"));
+        // a door without keys says that, since it is the reason for all of them
+        let no_keys = log_line(&Admission::Anonymous(None), true, false, false);
+        assert!(no_keys.contains("NO JWKS is loaded"), "{no_keys}");
+        let ok = log_line(&verified("u-1", None), true, true, false);
+        assert_eq!(ok, "ADMIT verified sub=u-1 (token presented: true)");
     }
 
     // A verified admission → dispatch (publish) + read (subscribe) perms, with the
@@ -500,7 +552,7 @@ mod tests {
     #[test]
     fn anonymous_reads_every_configured_kernel_event_stream() {
         let kernels = vec!["demo".to_string(), "Dictionary".to_string()];
-        let p = permissions_for(&Admission::Anonymous, &kernels);
+        let p = permissions_for(&Admission::Anonymous(None), &kernels);
         assert!(p.pub_allow.is_empty());
         assert_eq!(
             p.sub_allow,
@@ -551,7 +603,7 @@ mod tests {
     // An anonymous admission → subscribe-only; NO publish.
     #[test]
     fn anonymous_is_subscribe_only() {
-        let p = permissions_for(&Admission::Anonymous, &kv());
+        let p = permissions_for(&Admission::Anonymous(None), &kv());
         assert!(p.pub_allow.is_empty(), "anonymous must not publish");
         assert!(p.sub_allow.iter().any(|s| s == &event_subject("pgck")));
     }
@@ -635,7 +687,7 @@ mod tests {
     #[test]
     fn anonymous_user_jwt_denies_publish() {
         let account = KeyPair::new_account();
-        let perms = permissions_for(&Admission::Anonymous, &kv());
+        let perms = permissions_for(&Admission::Anonymous(None), &kv());
         let jwt = build_user_jwt(
             "UXYZ",
             "urn:ckp:participant:anon",
@@ -674,7 +726,7 @@ mod tests {
     #[test]
     fn user_jwt_audience_is_the_global_account() {
         let account = KeyPair::new_account();
-        let perms = permissions_for(&Admission::Anonymous, &kv());
+        let perms = permissions_for(&Admission::Anonymous(None), &kv());
         let jwt = build_user_jwt(
             "UXYZ",
             "urn:ckp:participant:anon",
@@ -695,7 +747,7 @@ mod tests {
     #[test]
     fn user_jwt_carries_no_issuer_account_in_config_mode() {
         let account = KeyPair::new_account();
-        let perms = permissions_for(&Admission::Anonymous, &kv());
+        let perms = permissions_for(&Admission::Anonymous(None), &kv());
         let jwt = build_user_jwt(
             "UXYZ",
             "urn:ckp:participant:anon",
@@ -839,7 +891,7 @@ mod tests {
         ));
         assert!(matches!(
             callout_identity(Some(&forged), Some(&cfg), now),
-            Admission::Anonymous
+            Admission::Anonymous(Some(_))
         ));
 
         std::fs::write(dir.join("token.valid"), &valid).expect("write token.valid");
