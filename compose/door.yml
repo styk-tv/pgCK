@@ -11,6 +11,9 @@
 #   law     brings the database to the version of the parts and loads the law, then exits
 #   web     /cklib/ (the client) and /wss (the wire). The only address, and only on this computer
 #
+# Whose it is: the door and every kernel on it belong to one person, the user of the account it
+# runs on, who types in the chats. Each workspace is one kernel with its own agent.
+#
 # Who may sign in: whoever holds a key named in ~/.config/CKDEV/public/local-jwks.json. An
 # agent's MCP server writes its public key there. The file may change at any time, and nothing
 # has to be restarted. No private key ever leaves the user's own folder.

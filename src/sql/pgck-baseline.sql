@@ -335,6 +335,9 @@ CREATE INDEX IF NOT EXISTS instances_shared_idx ON ckp.instances
   USING gin ((body->'https://conceptkernel.org/ontology/v3.11/core#sharedWith'))
   WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision';
 
+-- 0.5.7 — a person's claims, from every workspace they were recorded in.
+CREATE INDEX IF NOT EXISTS instances_way_idx ON ckp.instances ((body->>'https://conceptkernel.org/ontology/v3.11/core#wayOf')) WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision';
+
 -- 0.5.6 — the ledger is asked which record came first, and by whom a record was proved.
 CREATE INDEX IF NOT EXISTS ledger_instance_idx ON ckp.ledger (instance_id, seq);
 CREATE INDEX IF NOT EXISTS proof_about_idx ON ckp.proof (about);
@@ -6439,6 +6442,8 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('invalid_agreement',          '22023', 'ckp:agreement is one of bot, bot+bot, bot+human, human'),
   ('topic_decided',              '55000', 'this topic already has a decision, in the reply''s `current`. Agree with it, or replace it by naming its id in `replaces`'),
   ('rules_too_long',             '22023', 'the working rules that bind one workspace may have 1000 characters together, because every new chat reads all of them'),
+  ('invalid_for',                '22023', 'a claim is for the person, the workspace or the kernel. The reply''s `hint` says why this one cannot be what was asked'),
+  ('no_person',                  '55000', 'a claim for the person needs a kernel that names its person. The reply''s `hint` says how to name one'),
   ('decision_required',          '22004', 'decision.record needs `decision`: what was decided, in one sentence'),
   ('topic_required',             '22004', 'decision.record needs `topic`: a short name for what is decided, such as sequence-owner'),
   ('invalid_topic',              '22023', 'a topic is lowercase words joined with -, at most 60 characters'),
@@ -7310,6 +7315,7 @@ BEGIN
     v_project := substring(v_prop->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/');
     -- a kernel from before the rules still remembers; its own bot is enough
     v_rule    := COALESCE(ckp._agreement_rule(v_project), 'bot');
+    IF v_prop->>(C||'wayOf') LIKE 'urn:ckp:participant:%' THEN v_rule := ckp._person_rule(v_rule); END IF;
     v_ask     := COALESCE((v_prop->>(C||'needsPerson'))::boolean, false);
     v_closed  := CASE v_prop->>(C||'decisionState')
                    WHEN 'settled' THEN 'settled' WHEN 'replaced' THEN 'settled'
@@ -7616,7 +7622,7 @@ BEGIN
   RETURN EXISTS (SELECT 1 FROM pgrdf.sparql(
     'PREFIX sh: <http://www.w3.org/ns/shacl#>
      PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#>
-     SELECT ?b WHERE { GRAPH <urn:ckp:core> { ckp:DecisionShape sh:property ?b . ?b sh:path ckp:client } } LIMIT 1'));
+     SELECT ?b WHERE { GRAPH <urn:ckp:core> { ckp:DecisionShape sh:property ?b . ?b sh:path ckp:wayOf } } LIMIT 1'));
 EXCEPTION WHEN OTHERS THEN
   RETURN false;
 END;
@@ -7684,29 +7690,162 @@ AS $function$
 $function$
 ;
 
--- Every decision that concerns a workspace: its own, and those of others that name it.
+-- 0.5.7 — WHOSE WAY A CLAIM IS. wayOf names a person, or a kernel; without it the claim is the
+-- workspace's. The person's holds in all their workspaces, the workspace's for every chat in
+-- that project, the kernel's for everybody, for what they do in that kernel.
+CREATE OR REPLACE FUNCTION ckp._way(p_iri text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN p_iri IS NULL THEN 'workspace' WHEN p_iri LIKE 'urn:ckp:participant:%' THEN 'person' ELSE 'kernel' END;
+$function$
+;
+
+-- Only the person has a say in their own way, so no second bot is asked for it. A kernel that
+-- lets nothing pass without the person keeps to that.
+CREATE OR REPLACE FUNCTION ckp._person_rule(p_rule text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN p_rule IN ('human', 'bot+human') THEN 'human' ELSE 'bot' END;
+$function$
+;
+
+-- Is the caller this person, or an agent signed in with a key of theirs? A kernel can name
+-- somebody as its person without asking them, so what a kernel says is not enough here.
+CREATE OR REPLACE FUNCTION ckp._acts_for(p_person text)
+ RETURNS boolean
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE(ckp._me() = p_person OR (SELECT a.person = p_person AND a.conflict IS NULL FROM ckp._arrival() a), false);
+$function$
+;
+
+-- The workspaces of a person, by name.
+CREATE OR REPLACE FUNCTION ckp._workspaces_of(p_person text)
+ RETURNS text[]
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE(array_agg(k.name ORDER BY k.name), ARRAY[]::text[])
+    FROM (SELECT DISTINCT substring(i.body->>'@id' from '^urn:ckp:([a-z0-9-]+)/kernel$') AS name
+            FROM ckp.instances i
+           WHERE i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Kernel'
+             AND NOT i.body ? 'https://conceptkernel.org/ontology/v3.11/core#retiredAtEpoch') k
+   WHERE k.name IS NOT NULL AND ckp._kernel_person(k.name) = p_person;
+$function$
+;
+
+-- Every decision that concerns a workspace: its own, those of others that name it, and those
+-- of its person from wherever they were recorded.
 -- "held" says whether it speaks for the workspace: its own while it is open or in force, and
--- another one's only once it is settled.
+-- another one's only once it is settled. "way" is whose it is, seen from this workspace: one
+-- about another kernel that it agreed to is something this workspace holds to.
 CREATE OR REPLACE FUNCTION ckp._claims_of(p_project text)
  RETURNS TABLE(iri text, id text, ts timestamp with time zone, state text, topic text, words text,
-               basis text, kernel text, circle text[], held boolean, body jsonb, nth bigint)
+               basis text, kernel text, circle text[], held boolean, body jsonb, nth bigint, way text)
  LANGUAGE sql
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
   SELECT i.body->>'@id', i.id, i.ts_created, i.body->>(C||'decisionState'), i.body->>(C||'topic'),
          i.body->>'http://www.w3.org/2000/01/rdf-schema#label', i.body->>(C||'basis'), o.kernel, ckp._circle(i.body),
-         i.body->>(C||'decisionState') = 'settled' OR (o.kernel = p_project AND i.body->>(C||'decisionState') = 'waiting'),
-         i.body, ckp._nth(i.id)
-    FROM (SELECT x.id, x.body, x.ts_created FROM ckp.instances x
+         i.body->>(C||'decisionState') = 'settled'
+           OR ((o.kernel = p_project OR o.way = 'person') AND i.body->>(C||'decisionState') = 'waiting'),
+         i.body, ckp._nth(i.id), o.way
+    FROM (SELECT ckp._kernel_person(p_project) AS iri) me
+         CROSS JOIN LATERAL (
+          SELECT x.id, x.body, x.ts_created FROM ckp.instances x
            WHERE x.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision'
              AND x.body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' = 'urn:ckp:'||p_project||'/kernel/ck'
           UNION ALL
           SELECT x.id, x.body, x.ts_created FROM ckp.instances x
            WHERE x.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision'
-             AND x.body->'https://conceptkernel.org/ontology/v3.11/core#sharedWith' ? ('urn:ckp:'||p_project||'/kernel')) i
+             AND x.body->'https://conceptkernel.org/ontology/v3.11/core#sharedWith' ? ('urn:ckp:'||p_project||'/kernel')
+          UNION ALL
+          SELECT x.id, x.body, x.ts_created FROM ckp.instances x
+           WHERE x.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision'
+             AND x.body->>'https://conceptkernel.org/ontology/v3.11/core#wayOf' = me.iri
+             AND x.body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' <> 'urn:ckp:'||p_project||'/kernel/ck') i
          CROSS JOIN (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
-         CROSS JOIN LATERAL (SELECT substring(i.body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/') AS kernel) o;
+         CROSS JOIN LATERAL (SELECT substring(i.body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/') AS kernel,
+                                    CASE WHEN ckp._way(i.body->>(C||'wayOf')) = 'kernel'
+                                          AND i.body->>(C||'wayOf') <> 'urn:ckp:'||p_project||'/kernel' THEN 'workspace'
+                                         ELSE ckp._way(i.body->>(C||'wayOf')) END AS way) o
+   -- after a handover the former person's way is not that of the new one
+   WHERE o.way <> 'person' OR i.body->>(C||'wayOf') = me.iri;
+$function$
+;
+
+-- The same as the caller may see it: a person's claims only for whoever works for that person.
+-- Nobody else needs them. They are not a secret, each can be read by its id.
+CREATE OR REPLACE FUNCTION ckp._claims_seen(p_project text)
+ RETURNS TABLE(iri text, id text, ts timestamp with time zone, state text, topic text, words text,
+               basis text, kernel text, circle text[], held boolean, body jsonb, nth bigint, way text)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT c.* FROM ckp._claims_of(p_project) c
+         CROSS JOIN (SELECT COALESCE((SELECT w.role IN ('own-bot', 'person') FROM ckp._voice(ckp._me(), p_project) w), false)
+                         OR ckp._acts_for(ckp._kernel_person(p_project)) AS theirs OFFSET 0) v
+   WHERE c.way <> 'person' OR v.theirs;
+$function$
+;
+
+-- Which of the three holds here, for every topic that more than one of them speaks about. The
+-- kernel's comes before the workspace's, and that before the person's. What agents settled on
+-- their own never stands above the person's words. p_all: also what the caller may not see.
+CREATE OR REPLACE FUNCTION ckp._layers(p_project text, p_all boolean DEFAULT false)
+ RETURNS TABLE(iri text, holds boolean, shown jsonb)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  WITH c AS MATERIALIZED (
+    SELECT x.iri, x.topic, x.words, x.basis, x.way, x.nth, x.body FROM ckp._claims_seen(p_project) x WHERE NOT p_all AND x.state = 'settled'
+    UNION ALL
+    SELECT x.iri, x.topic, x.words, x.basis, x.way, x.nth, x.body FROM ckp._claims_of(p_project) x WHERE p_all AND x.state = 'settled'),
+  r AS (
+    SELECT c.iri, c.topic, c.words, c.way, count(*) OVER t AS n,
+           ckp._way(c.body->>'https://conceptkernel.org/ontology/v3.11/core#wayOf') AS says,
+           row_number() OVER (PARTITION BY c.topic ORDER BY c.basis = 'self-agreed',
+                              array_position(ARRAY['kernel', 'workspace', 'person'], c.way), c.nth DESC) AS place
+      FROM c WINDOW t AS (PARTITION BY c.topic)),
+  first AS (SELECT * FROM r WHERE r.n > 1 AND r.place = 1)
+  SELECT r.iri, r.place = 1 OR r.way = f.way,
+         CASE WHEN r.place = 1
+              THEN COALESCE((SELECT jsonb_build_object('over', jsonb_agg(jsonb_build_object('for', o.says, 'id', o.iri, 'decision', o.words) ORDER BY o.place))
+                               FROM r o WHERE o.topic = r.topic AND o.way <> r.way AND o.words <> r.words HAVING count(*) > 0), '{}'::jsonb)
+              WHEN r.way <> f.way AND r.words <> f.words
+              THEN jsonb_build_object('under', jsonb_build_object('for', f.says, 'id', f.iri, 'decision', f.words))
+              ELSE '{}'::jsonb END
+    FROM r JOIN first f ON f.topic = r.topic;
+$function$
+;
+
+-- Would this text go over something that was agreed more strongly: the one it replaces, or one
+-- of the three that it would stand above here?
+CREATE OR REPLACE FUNCTION ckp._outranked(p_project text, p_topic text, p_words text, p_way text, p_basis text, p_replaces text)
+ RETURNS boolean
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT EXISTS (
+    SELECT 1 FROM ckp._claims_of(p_project) d
+           CROSS JOIN (SELECT ARRAY['self-agreed', 'user-reported', 'user-confirmed'] AS strength,
+                              ARRAY['person', 'workspace', 'kernel'] AS close) a
+     WHERE d.state = 'settled' AND array_position(a.strength, d.basis) > array_position(a.strength, p_basis)
+       AND (d.iri IS NOT DISTINCT FROM p_replaces
+            OR (d.topic = p_topic AND d.words <> p_words AND array_position(a.close, d.way) < array_position(a.close, p_way))));
 $function$
 ;
 
@@ -7809,6 +7948,7 @@ AS $function$
       'reason',     i.body->>(C||'reason'),
       'from',       CASE WHEN o.kernel IS DISTINCT FROM COALESCE(p_for, ckp._project()) THEN o.kernel END,
       'with',       CASE WHEN i.body ? (C||'sharedWith') THEN to_jsonb(ckp._circle(i.body)) END,
+      'for',        ckp._way(i.body->>(C||'wayOf')),
       'rule',       CASE WHEN i.body->>(C||'workingRule') = 'true' THEN true END,
       'basis',      i.body->>(C||'basis'),
       'state',      i.body->>(C||'decisionState'),
@@ -7824,7 +7964,9 @@ AS $function$
       'at',         to_char(i.ts_created AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')))
     FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
          JOIN ckp.instances i ON i.body->>'@id' = p_iri AND i.body->>'type' = C||'Decision'
-         CROSS JOIN LATERAL (SELECT p.kernel, ckp._reads_quotes(p.kernel) AS reads
+         CROSS JOIN LATERAL (SELECT p.kernel, ckp._reads_quotes(p.kernel)
+                                 -- what a person said about their own way, all who work for them may check
+                                 OR (ckp._way(i.body->>(C||'wayOf')) = 'person' AND ckp._acts_for(i.body->>(C||'wayOf'))) AS reads
            FROM (SELECT substring(i.body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/') AS kernel) p) o
          -- the second is a 0.5.3 record before boot() has moved its words
          CROSS JOIN LATERAL (SELECT COALESCE((SELECT x.quote FROM ckp.quotes x WHERE x.decision = i.id),
@@ -7858,7 +8000,8 @@ END;
 $function$
 ;
 
--- Tell the workspaces a shared decision names. An answer goes to its proposer as well.
+-- Tell the workspaces a shared decision names. An answer goes to its proposer as well. 0.5.7:
+-- what a person holds to reaches all their workspaces, once it is more than a question.
 CREATE OR REPLACE FUNCTION ckp._tell_workspaces(p_iri text, p_vote jsonb DEFAULT NULL, p_rewords text DEFAULT NULL)
  RETURNS void
  LANGUAGE sql
@@ -7870,6 +8013,7 @@ AS $function$
          convert_to(jsonb_strip_nulls(jsonb_build_object(
            'id', p_iri, 'from', d.kernel, 'topic', d.body->>(C||'topic'), 'state', d.body->>(C||'decisionState'),
            'decision', d.body->>'http://www.w3.org/2000/01/rdf-schema#label', 'vote', p_vote,
+           'for', ckp._way(d.body->>(C||'wayOf')),
            'rewords', p_rewords, 'rule', CASE WHEN d.body->>(C||'workingRule') = 'true' THEN true END))::text, 'UTF8'),
          jsonb_build_object('Ck-Seq', l.seq::text, 'Content-Type', 'application/json',
            -- the stream drops a second message with the same id, and the record's own event has the ledger's
@@ -7878,9 +8022,14 @@ AS $function$
     FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
          CROSS JOIN LATERAL (SELECT i.body, substring(i.body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/') AS kernel
                                FROM ckp.instances i WHERE i.body->>'@id' = p_iri AND i.body->>'type' = C||'Decision') d
-         CROSS JOIN LATERAL unnest(ckp._circle(d.body) || CASE WHEN p_vote IS NOT NULL THEN d.kernel END) t(workspace)
+         CROSS JOIN LATERAL (SELECT ckp._way(d.body->>(C||'wayOf')) = 'person' AS person) y
+         CROSS JOIN LATERAL (
+           SELECT DISTINCT u.name FROM unnest(ckp._circle(d.body)
+               || CASE WHEN p_vote IS NOT NULL THEN d.kernel END
+               || CASE WHEN y.person AND d.body->>(C||'decisionState') <> 'waiting'
+                       THEN array_remove(ckp._workspaces_of(d.body->>(C||'wayOf')), d.kernel) END) u(name)) t(workspace)
          CROSS JOIN (SELECT max(seq) AS seq FROM ckp.ledger) l
-   WHERE d.body ? (C||'sharedWith') AND t.workspace IS NOT NULL;
+   WHERE (d.body ? (C||'sharedWith') OR y.person) AND t.workspace IS NOT NULL;
 $function$
 ;
 
@@ -7901,9 +8050,10 @@ AS $function$
                           n.name, u.used, COALESCE(array_to_string(u.topics, ', '), 'none'), length(p_text)))
     FROM unnest(p_names) WITH ORDINALITY n(name, ord)
          CROSS JOIN LATERAL (SELECT COALESCE(sum(length(d.words)), 0) AS used, array_agg(d.topic ORDER BY d.ts) AS topics
-                               FROM ckp._claims_of(n.name) d
-                              WHERE d.state = 'settled' AND d.iri <> ALL (p_except)
-                                AND NOT (d.kernel = n.name AND d.topic = p_topic)
+                               FROM ckp._claims_of(n.name) d LEFT JOIN ckp._layers(n.name, true) y ON y.iri = d.iri
+                              WHERE d.state = 'settled' AND d.iri <> ALL (p_except) AND y.holds IS NOT FALSE
+                                -- of two that differ on one topic, only the one that holds is read
+                                AND NOT (d.topic = p_topic AND (d.kernel = n.name OR d.way = 'person'))
                                 AND d.body->>'https://conceptkernel.org/ontology/v3.11/core#workingRule' = 'true') u
    WHERE u.used + length(p_text) > 1000
    ORDER BY n.ord LIMIT 1;
@@ -7927,8 +8077,14 @@ BEGIN
     SELECT w.role INTO v_role FROM ckp._voice(ckp._me(), v_name) w;
     CONTINUE WHEN v_role IS NULL OR v_role NOT IN ('own-bot', 'person');
     FOR r IN SELECT * FROM ckp._claims_of(v_name) c
-              WHERE c.topic = p_topic AND c.iri <> ALL (p_except) AND c.state IN ('settled', 'waiting') LOOP
-      IF (r.state = 'settled' AND cardinality(r.circle) > 0)
+              WHERE c.topic = p_topic AND c.iri <> ALL (p_except) AND c.state IN ('settled', 'waiting') AND c.way <> 'kernel' LOOP
+      IF r.way = 'person' THEN
+        -- it would stand above what the person said for all their workspaces
+        IF v_role = 'own-bot' AND r.state = 'settled' AND array_position(STRENGTH, r.basis) > array_position(STRENGTH, p_basis) THEN
+          RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'your_user_decides',
+            'topic', p_topic, 'workspace', v_name, 'current', ckp._decision(r.iri));
+        END IF;
+      ELSIF (r.state = 'settled' AND cardinality(r.circle) > 0)
          OR (r.kernel <> v_name AND ckp._answer_of(r.iri, v_name)) THEN
         -- others hold to that one too, so it changes only with them
         RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'topic_decided',
@@ -7964,6 +8120,8 @@ BEGIN
     UNION
     SELECT d.iri FROM unnest(ckp._circle(v_body)) w(name) CROSS JOIN LATERAL ckp._claims_of(w.name) d
      WHERE d.kernel = w.name AND d.topic = v_body->>(C||'topic') AND d.state IN ('settled', 'waiting') AND d.iri <> p_iri
+       -- only the one of the three that it is itself in that workspace
+       AND d.way = CASE WHEN v_body->>(C||'wayOf') = 'urn:ckp:'||w.name||'/kernel' THEN 'kernel' ELSE 'workspace' END
   LOOP
     PERFORM ckp._move_decision(v_iri, jsonb_build_object(C||'decisionState', 'replaced'));
     PERFORM ckp._tell_workspaces(v_iri);
@@ -7981,14 +8139,16 @@ CREATE OR REPLACE FUNCTION ckp._differs(p_project text, p_iri text DEFAULT NULL)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
   WITH mine AS MATERIALIZED (
-    SELECT * FROM ckp._claims_of(p_project) c WHERE c.state IN ('settled', 'waiting')),
+    SELECT * FROM ckp._claims_of(p_project) c WHERE c.state IN ('settled', 'waiting') AND c.way <> 'person'),
   linked AS (
     SELECT DISTINCT n.name FROM mine m CROSS JOIN LATERAL unnest(m.circle || m.kernel) n(name)
      WHERE n.name <> p_project AND (m.kernel = p_project OR n.name = m.kernel))
   SELECT DISTINCT m.iri, t.iri, t.kernel
     FROM linked l CROSS JOIN LATERAL ckp._claims_of(l.name) t
          JOIN mine m ON m.topic = t.topic AND m.words <> t.words
-   WHERE m.held AND t.kernel <> p_project AND t.state IN ('settled', 'waiting')
+   WHERE m.held AND t.kernel <> p_project AND t.state IN ('settled', 'waiting') AND t.way <> 'person'
+     -- what a kernel asks of everybody there is no difference to how another workspace works
+     AND (m.way <> 'kernel' OR l.name = ANY (m.circle)) AND (t.way <> 'kernel' OR p_project = ANY (t.circle))
      AND t.iri IS DISTINCT FROM m.body->>'https://conceptkernel.org/ontology/v3.11/core#replaces'
      AND m.iri IS DISTINCT FROM t.body->>'https://conceptkernel.org/ontology/v3.11/core#replaces'
      AND CASE WHEN p_iri IS NOT NULL THEN m.iri = p_iri AND (t.held OR p_project = ANY (t.circle))
@@ -8025,6 +8185,10 @@ DECLARE
   v_basis    text;
   v_ask      boolean := lower(COALESCE(p_payload->>'ask', '')) = 'true';
   v_standing boolean := CASE lower(p_payload->>'rule') WHEN 'true' THEN true WHEN 'false' THEN false END;  -- NULL: not said
+  v_for      text   := NULLIF(lower(btrim(p_payload->>'for')), '');   -- 0.5.7: whose way it is. NULL: not said
+  v_way      text;      -- the person or the kernel it names, NULL for the workspace
+  v_person   text;
+  v_own_yes  boolean;   -- a quote is not enough
   v_settled  boolean;
   v_id       text;
   v_iri      text;
@@ -8045,6 +8209,17 @@ BEGIN
   IF v_role IS NULL OR v_role NOT IN ('own-bot', 'person') THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_workspace',
                               'kernel', v_proj, 'you', v_voice);
+  END IF;
+
+  IF v_for IS NOT NULL AND v_for NOT IN ('person', 'workspace', 'kernel') THEN
+    RETURN jsonb_build_object('ok', false, 'sqlstate', '22023', 'error', 'invalid_for', 'for', v_for,
+      'hint', 'for is person (how this person wants it, in all their workspaces), workspace (how this project works) '
+              'or kernel (what holds for everybody, for what they do in this kernel)');
+  END IF;
+  v_person := ckp._kernel_person(v_proj);
+  IF v_for = 'person' AND v_person IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'no_person', 'kernel', v_proj,
+                              'hint', ckp._name_a_person(v_proj));
   END IF;
 
   -- 0.5.4: the workspaces to settle it with.
@@ -8078,8 +8253,10 @@ BEGIN
           -- or the same words, now with others or as a working rule
           OR (v_replaces IS NULL AND d.topic = v_topic AND d.words = v_text
               AND ((p_payload ? 'with' AND NOT (d.circle @> v_with AND d.circle <@ v_with))
+                   OR v_for <> d.way
                    OR v_standing <> (COALESCE(d.body->>(C||'workingRule'), 'false') = 'true'))));
-  IF v_draft.iri IS NOT NULL AND v_draft.words = v_text THEN
+  -- 0.5.7: what was said about one project does not make it the person's way everywhere
+  IF v_draft.iri IS NOT NULL AND v_draft.words = v_text AND NOT (COALESCE(v_for, v_draft.way) = 'person' AND v_draft.way <> 'person') THEN
     v_quote := COALESCE(v_quote, (SELECT q.quote FROM ckp.quotes q WHERE q.decision = v_draft.id));
     IF array_position(STRENGTH, v_basis) < array_position(STRENGTH, v_draft.basis) THEN v_basis := v_draft.basis; END IF;
   END IF;
@@ -8088,6 +8265,8 @@ BEGIN
     v_replaces := (SELECT d.iri FROM ckp._claims_of(v_proj) d
                     WHERE d.iri = v_draft.body->>(C||'replaces') AND d.state = 'settled');
     IF NOT p_payload ? 'with' THEN v_with := v_draft.circle; END IF;
+    v_way := CASE WHEN v_for IS NULL THEN v_draft.body->>(C||'wayOf') END;
+    v_for := COALESCE(v_for, v_draft.way);
     v_standing := COALESCE(v_standing, v_draft.body->>(C||'workingRule') = 'true');
     -- a question to the person stays one until they have answered, here or in the chat
     v_ask := v_ask OR ((p_payload->>'quote') IS NULL AND COALESCE((v_draft.body->>(C||'needsPerson'))::boolean, false))
@@ -8100,25 +8279,32 @@ BEGIN
   SELECT * INTO v_same FROM ckp._claims_of(v_proj) d
    WHERE d.topic = v_topic AND d.state IN ('settled', 'waiting') AND d.words = v_text
      AND NOT (d.iri IS NOT DISTINCT FROM v_draft.iri
-              AND NOT (d.circle @> v_with AND d.circle <@ v_with
+              AND NOT (d.circle @> v_with AND d.circle <@ v_with AND COALESCE(v_for, d.way) = d.way
                        AND COALESCE(v_standing, false) = (COALESCE(d.body->>(C||'workingRule'), 'false') = 'true')))
-   ORDER BY d.state DESC, d.kernel = v_proj DESC, d.nth DESC LIMIT 1;
+   ORDER BY d.way = v_for DESC NULLS LAST, d.state DESC, d.kernel = v_proj DESC, d.nth DESC LIMIT 1;
   IF v_same.iri IS NOT NULL THEN
-    IF v_same.kernel = v_proj AND v_same.state = 'settled'
-       AND (NOT v_with <@ v_same.circle OR v_standing <> (COALESCE(v_same.body->>(C||'workingRule'), 'false') = 'true')) THEN
-      -- the same words, now with others or as a working rule: a new decision takes over, and
-      -- whoever stood behind these words still does
+    -- 0.5.7: a person's claim belongs to all their workspaces alike
+    IF v_same.state = 'settled' AND ((v_for = 'person' AND v_same.way <> 'person')
+         OR ((v_same.kernel = v_proj OR v_same.way = 'person')
+             AND (NOT v_with <@ v_same.circle OR v_standing <> (COALESCE(v_same.body->>(C||'workingRule'), 'false') = 'true')
+                  OR (v_for <> v_same.way AND (v_same.way <> 'person' OR v_replaces IN (v_same.iri, v_same.id)))))) THEN
+      -- the same words, now with others, as a working rule or for another of the three: a new
+      -- decision takes over, and whoever stood behind these words still does. Only what was said
+      -- about one project does not make it the person's way everywhere.
       v_replaces := v_same.iri;
-      IF array_position(STRENGTH, v_basis) < array_position(STRENGTH, v_same.basis) THEN
-        v_basis := v_same.basis;
+      IF NOT (COALESCE(v_for, v_same.way) = 'person' AND v_same.way <> 'person') THEN
+        IF array_position(STRENGTH, v_basis) < array_position(STRENGTH, v_same.basis) THEN
+          v_basis := v_same.basis;
+        END IF;
+        v_quote := COALESCE(v_quote, (SELECT q.quote FROM ckp.quotes q WHERE q.decision = v_same.id));
       END IF;
-      v_quote := COALESCE(v_quote, (SELECT q.quote FROM ckp.quotes q WHERE q.decision = v_same.id));
-    ELSIF v_same.kernel <> v_proj AND v_role = 'own-bot'
+    ELSIF v_same.kernel <> v_proj AND v_same.way <> 'person' AND v_role = 'own-bot'
           AND (v_same.state = 'settled' OR ckp._answer_of(v_same.iri, v_proj)) THEN
       RETURN jsonb_build_object('ok', true, 'already', true, 'id', v_same.iri,
                                 'decision', ckp._decision(v_same.iri), 'agreement', ckp._agreement(v_same.iri));
-    ELSIF v_same.kernel <> v_proj
-          OR (SELECT w.voice FROM ckp._voice(v_same.body->>(C||'createdBy'), v_proj) w) IS DISTINCT FROM v_voice THEN
+    ELSIF (v_same.kernel <> v_proj AND v_same.way <> 'person')
+          OR ((SELECT w.voice FROM ckp._voice(v_same.body->>(C||'createdBy'), v_proj) w) IS DISTINCT FROM v_voice
+              AND NOT (v_same.way = 'person' AND v_role = 'own-bot')) THEN
       v_res := ckp._answer_decision(v_same.iri, 'approve', NULL, NULLIF(btrim(p_payload->>'client'), ''));
       RETURN v_res || jsonb_build_object('id', v_same.iri)
              || CASE WHEN v_res->>'ok' = 'true' THEN '{"already": true}'::jsonb ELSE '{}'::jsonb END;
@@ -8141,8 +8327,9 @@ BEGIN
       PERFORM ckp._keep_quote(v_same.id, v_quote);
       PERFORM ckp._move_decision(v_same.iri, jsonb_build_object(C||'quoted', true,
         C||'basis', STRENGTH[GREATEST(array_position(STRENGTH, v_basis), array_position(STRENGTH, v_same.basis))],
-        C||'needsPerson', (v_ask AND v_role <> 'person') OR EXISTS (SELECT 1 FROM ckp._claims_of(v_proj) d
-                                   WHERE d.iri = v_same.body->>(C||'replaces') AND d.basis = 'user-confirmed')));
+        C||'needsPerson', (v_ask AND v_role <> 'person')
+          OR ckp._outranked(v_proj, v_topic, v_text, v_same.way, v_basis, v_same.body->>(C||'replaces'))
+          OR (v_same.way = 'person' AND (v_same.body->>(C||'workingRule') = 'true' OR NOT ckp._acts_for(v_person)))));
       IF ckp._agreement(v_same.iri)->>'state' = 'settled' THEN
         PERFORM ckp._move_decision(v_same.iri, jsonb_build_object(C||'decisionState', 'settled'));
         PERFORM ckp._takes_over(v_same.iri);
@@ -8160,8 +8347,28 @@ BEGIN
   IF v_old.iri IS NULL AND v_replaces IS NOT NULL THEN
     RETURN jsonb_build_object('ok', false, 'sqlstate', '42704', 'error', 'unknown_decision', 'replaces', v_replaces);
   END IF;
-  -- Whoever shares the old one has to agree to the new one.
-  IF v_old.iri IS NOT NULL THEN
+  -- 0.5.7: a new text for a claim is whose the claim was, unless it is said
+  IF v_old.iri IS NOT NULL AND v_for IS NULL THEN
+    v_way := v_old.body->>(C||'wayOf');
+    v_for := v_old.way;
+  END IF;
+  v_way := COALESCE(v_way, CASE v_for WHEN 'person' THEN v_person WHEN 'kernel' THEN 'urn:ckp:'||v_proj||'/kernel' END);
+  IF v_for = 'person' AND cardinality(v_with) > 0 THEN
+    RETURN jsonb_build_object('ok', false, 'sqlstate', '22023', 'error', 'invalid_for', 'for', v_for,
+      'hint', 'a claim for the person holds in all workspaces of the person as it is, so it names none: leave `with` out');
+  END IF;
+  -- Whoever shares the old one has to agree to the new one. The person's own workspaces do not
+  -- have to agree to what their person wants, and other people's have a say of their own.
+  IF v_old.iri IS NOT NULL AND v_for = 'person' THEN
+    SELECT array_agg(n.name) INTO v_with FROM unnest(v_old.circle || v_old.kernel) n(name)
+     WHERE ckp._kernel_person(n.name) IS DISTINCT FROM v_person;
+    IF cardinality(v_with) > 0 THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'error', 'invalid_for', 'for', v_for,
+        'hint', format('%s holds to this claim too and does not belong to the same person, so it stays as it is. '
+                       'Record what the person wants under a topic of its own', array_to_string(v_with, ', ')));
+    END IF;
+    v_with := ARRAY[]::text[];
+  ELSIF v_old.iri IS NOT NULL AND v_old.way <> 'person' THEN
     SELECT array_agg(n.name ORDER BY n.ord) INTO v_with FROM (
       SELECT name, min(ord) AS ord FROM unnest(v_with || v_old.kernel || v_old.circle) WITH ORDINALITY u(name, ord)
        WHERE name <> v_proj GROUP BY name) n;
@@ -8176,6 +8383,7 @@ BEGIN
   SELECT d.iri INTO v_current FROM ckp._claims_of(v_proj) d
    WHERE d.topic = v_topic AND d.iri IS DISTINCT FROM v_old.iri AND d.iri IS DISTINCT FROM v_draft.iri
      AND (d.held OR (d.state = 'waiting' AND ckp._answer_of(d.iri, v_proj)))
+     AND d.way = COALESCE(v_for, d.way)   -- 0.5.7: one for each of the three, and beside another only when that is said
    ORDER BY d.state DESC, d.nth DESC LIMIT 1;   -- a waiting one first: that is the open question
   IF v_current IS NOT NULL THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'topic_decided',
@@ -8183,19 +8391,29 @@ BEGIN
       || CASE WHEN EXISTS (SELECT 1 FROM ckp._claims_of(v_proj) d
                             WHERE d.iri = v_current AND d.kernel = v_proj AND d.state = 'waiting')
               THEN jsonb_build_object('hint', format('this workspace already proposed one on this topic, and it still waits. '
-                     'To change its text, record the new one with replaces: %s', v_current)) ELSE '{}'::jsonb END;
+                     'To change its text, record the new one with replaces: %s', v_current))
+              ELSE (SELECT CASE WHEN d.way <> 'workspace' AND v_for IS NULL THEN jsonb_build_object('hint',
+                      CASE d.way WHEN 'person' THEN 'this is how the person wants it, in all their workspaces. '
+                                 ELSE 'this holds for everybody who works in this kernel. ' END
+                      ||'To do it differently in this workspace only, send for: workspace. To change it, name it in `replaces`')
+                    ELSE '{}'::jsonb END FROM ckp._claims_of(v_proj) d WHERE d.iri = v_current) END;
   END IF;
+  v_for := COALESCE(v_for, 'workspace');
 
   -- a working rule stays one when its text changes, unless told otherwise
   v_standing := COALESCE(v_standing, v_old.body->>(C||'workingRule') = 'true', false);
   IF v_standing THEN
-    v_res := ckp._rules_full(v_proj || v_with, v_topic, v_text, ARRAY[COALESCE(v_old.iri, ''), COALESCE(v_draft.iri, '')]);
+    v_res := ckp._rules_full(CASE WHEN v_for = 'person' THEN ckp._workspaces_of(v_person) ELSE v_proj || v_with END, v_topic, v_text, ARRAY[COALESCE(v_old.iri, ''), COALESCE(v_draft.iri, '')]);
     IF v_res IS NOT NULL THEN RETURN v_res; END IF;
   END IF;
 
-  v_ask := v_role <> 'person' AND (v_ask OR COALESCE(
-             array_position(STRENGTH, v_basis) < array_position(STRENGTH, v_old.basis), false));
+  -- 0.5.7: a person's claim holds in all their workspaces without a vote of those, so an agent
+  -- needs the person's words for it. For a rule, which every chat of theirs follows, and from a
+  -- login that has no key of theirs behind it, only their own yes counts (rules-for-everywhere).
+  v_own_yes := v_for = 'person' AND (v_basis = 'self-agreed' OR v_standing OR NOT ckp._acts_for(v_person));
+  v_ask  := v_role <> 'person' AND (v_ask OR v_own_yes OR ckp._outranked(v_proj, v_topic, v_text, v_for, v_basis, v_old.iri));
   v_rule := COALESCE(ckp._agreement_rule(v_proj), 'bot');
+  IF v_for = 'person' THEN v_rule := ckp._person_rule(v_rule); END IF;
   -- The usual case needs nobody else, so it is sealed once, already settled. A person speaks
   -- for every workspace that is theirs.
   v_settled := CASE v_role
@@ -8220,6 +8438,7 @@ BEGIN
     C||'sharedWith', CASE WHEN cardinality(v_with) > 0
       THEN (SELECT jsonb_agg('urn:ckp:'||u.name||'/kernel' ORDER BY u.ord) FROM unnest(v_with) WITH ORDINALITY u(name, ord)) END,
     C||'needsPerson', CASE WHEN v_ask THEN true END,
+    C||'wayOf',       v_way,
     C||'workingRule', CASE WHEN v_standing THEN true END,
     C||'threadId',   NULLIF(btrim(p_payload->>'thread'), ''),
     C||'threadName', NULLIF(btrim(p_payload->>'threadName'), ''),
@@ -8235,7 +8454,8 @@ BEGIN
   PERFORM ckp._tell_workspaces(v_iri, NULL, v_draft.iri);
   -- a workspace that is not named any more still has the old one open in its chat
   IF v_draft.iri IS NOT NULL AND NOT v_draft.circle <@ v_with THEN PERFORM ckp._tell_workspaces(v_draft.iri); END IF;
-  RETURN jsonb_build_object('ok', true, 'id', v_iri, 'decision', ckp._decision(v_iri), 'agreement', ckp._agreement(v_iri))
+  RETURN jsonb_build_object('ok', true, 'id', v_iri, 'agreement', ckp._agreement(v_iri),
+      'decision', ckp._decision(v_iri) || COALESCE((SELECT y.shown FROM ckp._layers(v_proj) y WHERE y.iri = v_iri), '{}'::jsonb))
       || COALESCE((SELECT jsonb_build_object('differs', jsonb_agg(jsonb_build_object('from', x.workspace, 'id', t.d->>'id',
                      'topic', t.d->>'topic', 'decision', t.d->>'decision', 'state', t.d->>'state') ORDER BY t.d->>'id' DESC))
                      FROM ckp._differs(v_proj, v_iri) x CROSS JOIN LATERAL (SELECT ckp._decision(x.there) AS d) t
@@ -8288,7 +8508,8 @@ BEGIN
     v_a := ckp._cannot_agree(v_circle, v_body->>(C||'topic'), v_body->>(C||'basis'),
                              ARRAY[p_iri, COALESCE(v_body->>(C||'replaces'), '')]);
     IF v_a IS NULL AND v_body->>(C||'workingRule') = 'true' THEN
-      v_a := ckp._rules_full(v_proj || v_circle, v_body->>(C||'topic'), v_body->>'http://www.w3.org/2000/01/rdf-schema#label',
+      v_a := ckp._rules_full(CASE WHEN ckp._way(v_body->>(C||'wayOf')) = 'person' THEN ckp._workspaces_of(v_body->>(C||'wayOf'))
+                                  ELSE v_proj || v_circle END, v_body->>(C||'topic'), v_body->>'http://www.w3.org/2000/01/rdf-schema#label',
                              ARRAY[p_iri, COALESCE(v_body->>(C||'replaces'), '')]);
     END IF;
     IF v_a IS NOT NULL THEN RETURN v_a; END IF;
@@ -8349,7 +8570,7 @@ BEGIN
   END IF;
   -- Both are always there, so that nothing decided yet reads as an answer.
   SELECT '{"settled": 0, "waiting": 0}' || COALESCE(jsonb_object_agg(state, n), '{}'::jsonb) INTO v_counts
-    FROM (SELECT d.state, count(*) AS n FROM ckp._claims_of(v_proj) d GROUP BY 1) x;
+    FROM (SELECT d.state, count(*) AS n FROM ckp._claims_seen(v_proj) d GROUP BY 1) x;
   IF v_id IS NOT NULL THEN
     SELECT body->>'@id' INTO v_iri FROM ckp.instances WHERE (body->>'@id' = v_id OR id = v_id) AND body->>'type' = C||'Decision';
     IF v_iri IS NULL THEN
@@ -8357,22 +8578,25 @@ BEGIN
         'hint', 'no decision has this id. decision.recall without `id` lists them, and `topic` or `find` narrows it');
     END IF;
     RETURN jsonb_build_object('ok', true, 'kernel', v_proj, 'counts', v_counts, 'more', 0,
-      'decisions', jsonb_build_array(ckp._decision(v_iri, v_proj)), 'agreement', ckp._agreement(v_iri));
+      'decisions', jsonb_build_array(ckp._decision(v_iri, v_proj)
+        || COALESCE((SELECT y.shown FROM ckp._layers(v_proj) y WHERE y.iri = v_iri), '{}'::jsonb)), 'agreement', ckp._agreement(v_iri));
   END IF;
-  WITH reads AS MATERIALIZED (SELECT DISTINCT d.kernel, ckp._reads_quotes(d.kernel) AS ok FROM ckp._claims_of(v_proj) d WHERE v_words IS NOT NULL),
+  WITH d AS MATERIALIZED (SELECT * FROM ckp._claims_seen(v_proj)),
+  reads AS MATERIALIZED (SELECT x.kernel, x.way, ckp._reads_quotes(x.kernel) OR (x.way = 'person' AND ckp._acts_for(ckp._kernel_person(v_proj))) AS ok
+                           FROM (SELECT DISTINCT d.kernel, d.way FROM d WHERE v_words IS NOT NULL) x),
   hit AS (
-    SELECT d.iri, d.nth FROM ckp._claims_of(v_proj) d
+    SELECT d.iri, d.nth FROM d
      WHERE d.state = ANY (CASE WHEN v_state = 'all' THEN STATES
              WHEN v_state IS NULL THEN ARRAY['waiting', 'settled'] ELSE ARRAY[v_state] END)
        AND (v_topic IS NULL OR d.topic = v_topic)
        AND (v_words IS NULL OR NOT EXISTS (SELECT 1 FROM unnest(v_words) w WHERE position(w IN lower(concat_ws(' ',
              d.topic, d.words, d.body->>(C||'reason'),
-             CASE WHEN (SELECT r.ok FROM reads r WHERE r.kernel = d.kernel)
+             CASE WHEN (SELECT r.ok FROM reads r WHERE r.kernel = d.kernel AND r.way = d.way)
                   THEN COALESCE((SELECT q.quote FROM ckp.quotes q WHERE q.decision = d.id), d.body->>(C||'quote')) END))) = 0))),
   page AS (SELECT * FROM hit ORDER BY nth DESC LIMIT v_limit)
   SELECT (SELECT count(*) FROM hit),
-         COALESCE(jsonb_agg(ckp._decision(iri, v_proj) ORDER BY nth DESC), '[]'::jsonb)
-    INTO v_total, v_rows FROM page;
+         COALESCE(jsonb_agg(ckp._decision(p.iri, v_proj) || COALESCE(y.shown, '{}'::jsonb) ORDER BY p.nth DESC), '[]'::jsonb)
+    INTO v_total, v_rows FROM page p LEFT JOIN ckp._layers(v_proj) y ON y.iri = p.iri;
   RETURN jsonb_build_object('ok', true, 'kernel', v_proj, 'counts', v_counts, 'decisions', v_rows,
                             'more', v_total - jsonb_array_length(v_rows));
 END;
@@ -8386,19 +8610,25 @@ CREATE OR REPLACE FUNCTION ckp._memory(p_project text)
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-  WITH d AS MATERIALIZED (SELECT * FROM ckp._claims_of(p_project)),
+  WITH d AS MATERIALIZED (SELECT * FROM ckp._claims_seen(p_project)),
+  -- 0.5.7: of the person's, the workspace's and the kernel's only the one that holds here, with a
+  -- note where another one differs
+  y AS MATERIALIZED (SELECT * FROM ckp._layers(p_project)),
+  f AS MATERIALIZED (SELECT d.*, COALESCE(y.shown, '{}'::jsonb) AS shown FROM d LEFT JOIN y ON y.iri = d.iri
+                      WHERE d.state = 'settled' AND y.holds IS NOT FALSE),
   open AS MATERIALIZED (SELECT d.*, ckp._agreement(d.iri) AS a FROM d WHERE d.state = 'waiting'),
   -- An agent's no between workspaces is for the agents to settle. The person is asked when the
   -- rule or an agent says so.
   person AS (
     SELECT * FROM open WHERE a->'waitingFor' ?| ARRAY['person', 'named-person']
+       AND (way <> 'person' OR kernel = p_project)   -- asked in one chat, not in all of them
        AND (cardinality(circle) = 0 OR a->>'state' <> 'contested' OR a->>'rule' IN ('human', 'bot+human')
             OR COALESCE((body->>'https://conceptkernel.org/ontology/v3.11/core#needsPerson')::boolean, false))),
-  topics AS (SELECT topic, max(nth) AS nth FROM d WHERE state = 'settled' GROUP BY topic),
+  topics AS (SELECT topic, max(nth) AS nth FROM f GROUP BY topic),
   concern AS (
     SELECT 1 AS rank, o.nth, jsonb_build_object('kind', 'waits-for-you', 'from', o.kernel, 'id', o.iri, 'topic', o.topic,
              'decision', o.words, 'reason', o.body->>'https://conceptkernel.org/ontology/v3.11/core#reason') AS body
-      FROM open o WHERE o.kernel <> p_project AND ckp._answer_of(o.iri, p_project) IS NULL
+      FROM open o WHERE o.kernel <> p_project AND o.way <> 'person' AND ckp._answer_of(o.iri, p_project) IS NULL
     UNION ALL
     SELECT 2, o.nth, jsonb_strip_nulls(jsonb_build_object('kind', 'contested', 'id', o.iri, 'topic', o.topic, 'decision', o.words,
              'by', (SELECT jsonb_agg(regexp_replace(n->>'voice', '^kernel:', '')) FROM jsonb_array_elements(o.a->'rejectedBy') n),
@@ -8414,14 +8644,14 @@ AS $function$
            JOIN ckp.instances i ON i.body->>'@id' = x.there
             AND i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision')
   SELECT jsonb_build_object(
-    'settled', (SELECT count(*) FROM d WHERE state = 'settled'),
+    'settled', (SELECT count(*) FROM topics),
     'waiting', (SELECT count(*) FROM d WHERE state = 'waiting'),
     'rules', COALESCE((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('id', iri, 'topic', topic, 'decision', words,
-                'basis', basis, 'from', NULLIF(kernel, p_project))) ORDER BY nth)
-                FROM d WHERE state = 'settled'
-                 AND body->>'https://conceptkernel.org/ontology/v3.11/core#workingRule' = 'true'), '[]'::jsonb),
-    'latest', COALESCE((SELECT jsonb_agg(ckp._decision(iri, p_project) - 'reason' - 'quote' ORDER BY nth DESC)
-                FROM (SELECT * FROM d WHERE state = 'settled' ORDER BY nth DESC LIMIT 3) x), '[]'::jsonb),
+                'basis', basis, 'for', ckp._way(body->>'https://conceptkernel.org/ontology/v3.11/core#wayOf'),
+                'from', NULLIF(kernel, p_project))) || shown ORDER BY nth)
+                FROM f WHERE body->>'https://conceptkernel.org/ontology/v3.11/core#workingRule' = 'true'), '[]'::jsonb),
+    'latest', COALESCE((SELECT jsonb_agg(ckp._decision(iri, p_project) - 'reason' - 'quote' || shown ORDER BY nth DESC)
+                FROM (SELECT * FROM f ORDER BY nth DESC LIMIT 3) x), '[]'::jsonb),
     'needsYou', COALESCE((SELECT jsonb_agg(ckp._decision(iri, p_project) - 'quote' ORDER BY nth DESC)
                 FROM (SELECT * FROM person ORDER BY nth DESC LIMIT 3) x), '[]'::jsonb),
     'topics', COALESCE((SELECT jsonb_agg(topic ORDER BY nth DESC)

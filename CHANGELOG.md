@@ -12,6 +12,26 @@ All notable changes to `pgCK` are logged here.
   counts, however often it is sent. This happened under the rules `bot` and `bot+bot`; a rule that names the person
   was never passed over. Recording the user's answer afterwards, without `ask`, still settles the question.
 
+**A claim says whose way it is**
+
+- `decision.record` takes `for`: `person` (how this person wants it, in all their workspaces), `workspace` (how this
+  project works, the default) or `kernel` (what holds for everybody, for what they do in this kernel). Every decision
+  in a reply has `for`. Older ones are the workspace's.
+- Where they differ on one topic, the kernel's comes before the workspace's and that before the person's. What agents
+  settled on their own never stands above the person's words. The door works it out: the one that holds says what it
+  stands `over`, and one that does not says what it is `under`. A new chat reads only what holds.
+- To do something differently from what already holds, say so with `for`. Without it, `topic_decided` answers as before
+  and names the way.
+- A claim for the person needs their words in `quote`, or it asks them by itself. A working rule for the person counts
+  only with their own yes, because every chat of theirs follows it. The same goes for a login without a key of theirs.
+- Any workspace of that person can replace it with the person's words, and all of them hear of it (`claim` event with
+  `for`). The quote can be read in all of them. `with` does not go with it.
+- Other people do not get a person's claims in `decision.recall` or `authority.mine`. They are not a secret: each can be
+  read by its id, without the quote.
+- `authority.mine`: `memory.settled` counts the topics that hold here, each once.
+- New refusals: `invalid_for`, `no_person`.
+- **After an update** the law has to be loaded once, `CALL ckp.boot()`. The local door does that by itself.
+
 ## 0.5.6 — 2026-12-29
 
 **A record belongs to the workspace that made it**

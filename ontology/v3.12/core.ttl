@@ -363,6 +363,10 @@ ckp:workingRule a owl:DatatypeProperty ;
   rdfs:domain ckp:Decision ; rdfs:range xsd:boolean ;
   rdfs:comment "True when every new chat of the workspaces it binds must read the whole text before it acts. A decision without it is found by its topic." .
 
+ckp:wayOf a owl:ObjectProperty ;
+  rdfs:domain ckp:Decision ;
+  rdfs:comment "Whose way this is. A person: it holds in all their workspaces, and only their words change it. A kernel: it holds for everybody, for what they do there. Without it the decision is the workspace's. Where they differ, the kernel's comes before the workspace's and that before the person's, but what agents settled on their own never stands above the person's words." .
+
 ckp:replaces a owl:ObjectProperty ;
   rdfs:domain ckp:Decision ; rdfs:range ckp:Decision ;
   rdfs:comment "The decision this one takes over from once it is settled. Until then the earlier one stays in force." .
@@ -1010,6 +1014,8 @@ ckp:DecisionShape a sh:NodeShape ;
   sh:property [ sh:path ckp:quote       ; sh:maxCount 0 ] ;
   sh:property [ sh:path ckp:quoted      ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
   sh:property [ sh:path ckp:sharedWith  ; sh:maxCount 8 ; sh:nodeKind sh:IRI ] ;
+  sh:property [ sh:path ckp:wayOf       ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+                sh:pattern "^urn:ckp:(participant:.+|[a-z0-9-]+/kernel)$" ] ;
   sh:property [ sh:path ckp:workingRule ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
   sh:property [ sh:path ckp:replaces    ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:needsPerson ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;

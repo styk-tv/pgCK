@@ -136,7 +136,7 @@ SELECT pg_temp.want('C1 it waits for the workspace it names, though the rule is 
     AND r->'agreement' @> '{"rule":"bot","state":"waiting","waitingFor":["workspace:s99-two"]}' AND NOT r ? 'differs'$$);
 SELECT pg_temp.want('C1a which hears of it, with who is asking and never a quote', 'c',
   $$pg_temp.told('c') = 's99-two waiting' AND EXISTS (SELECT 1 FROM s99_event WHERE k = 'c'
-      AND body = jsonb_build_object('id', r->>'id', 'from', 's99-one', 'topic', 'wire', 'state', 'waiting', 'decision', 'JSON on the wire')
+      AND body = jsonb_build_object('id', r->>'id', 'from', 's99-one', 'topic', 'wire', 'state', 'waiting', 'decision', 'JSON on the wire', 'for', 'workspace')
       AND headers->>'by' = 'urn:ckp:participant:local-cat-s99-one_claude' AND headers->>'Nats-Msg-Id' LIKE 'claim-%')$$);
 SELECT pg_temp.act('c2', 'local-cat-s99-one_codex', 's99-one', 'kernel.vote', pg_temp.v('c', 'approve'));
 SELECT pg_temp.want('C2 its own agents cannot answer for the other', 'c2', $$r->'decision'->>'state' = 'waiting'$$);
