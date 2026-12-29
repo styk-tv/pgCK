@@ -6733,9 +6733,14 @@ BEGIN
     -- so after the 0.4.44 identity work the header was absent on virtually
     -- everything, and a subscriber could not tell who said what. Board form
     -- kept as the legacy fallback.
-    || CASE WHEN v_body ? 'https://conceptkernel.org/ontology/v3.11/core#createdBy'
+    -- 0.5.6: whoever wrote this version, which is not always who created the record. A chat
+    -- leaves out the events that carry its own name, so with the creator's it never heard that
+    -- somebody else had changed its record.
+    || CASE WHEN ckp._me() IS NOT NULL
             -- 0.5.3: with the session, so a chat can tell its own writes from those of the
             -- next chat in the same workspace. It is then the connection's full name.
+            THEN jsonb_build_object('by', concat_ws('_', ckp._me(), ckp._session()))
+            WHEN v_body ? 'https://conceptkernel.org/ontology/v3.11/core#createdBy'
             THEN jsonb_build_object('by', concat_ws('_', v_body->>'https://conceptkernel.org/ontology/v3.11/core#createdBy',
                                                          v_body->>'https://conceptkernel.org/ontology/v3.11/core#session'))
             WHEN v_body ? 'urn:ckp:board/created_by'

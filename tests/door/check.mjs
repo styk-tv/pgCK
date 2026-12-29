@@ -294,6 +294,24 @@ await check('two workspaces settle a decision, each from its own connection, and
   const no = await b.call(kb, 'decision.record', { topic: 'shared', decision: 'Another format', reason: 'x' });
   must(no.error === 'topic_decided' && no.current.id === d.id, no);
 });
+await check('another workspace may not change a record, unless its type is shared', async () => {
+  const [ka, kb] = [`with-a-${run}`, `with-b-${run}`];
+  const [a, b] = await Promise.all([ka, kb].map((k) => connect(bot(ann, k, 'claude', `check/${k}`))));
+  const type = (name) => `urn:ckp:${ka}/type/${name}`;
+  const declare = (name, more) => a.call(ka, 'kernel.propose_change', { about: `urn:ckp:${ka}/kernel/ck`, op: 'add_class',
+    detail: { class: type(name), properties: [{ path: type('title') }], ...more } });
+  for (const r of [await declare('Note'), await declare('Board', { shared: true })]) must(r.state === 'applied', r);
+  const note = await a.call(ka, 'instance.create', { type: type('Note'), title: 'mine' });
+  const board = await a.call(ka, 'instance.create', { type: type('Board'), title: 'ours' });
+  const no = await b.call(kb, 'instance.update', { id: note.id, patch: { title: 'taken' } });
+  must(no.error === 'not_your_record' && no.kernel === ka && no.type === type('Note') && no.hint, no);
+  a.listen(`event.kernel.${ka}.>`);
+  const yes = await b.call(kb, 'instance.update', { id: board.id, patch: { title: 'changed' } });
+  must(yes.ok && yes.createdBy === board.createdBy, yes);
+  for (let i = 0; i < 50 && !a.got.some((m) => m.by && JSON.stringify(m.data).includes('changed')); i++) await sleep(100);
+  const m = a.got.find((x) => x.by && JSON.stringify(x.data).includes('changed'));
+  must(m?.by === `urn:ckp:participant:${b.sub}`, m ?? 'no event');
+});
 await check('five new workspaces at once do not make anyone else wait', async () => {
   const t = Date.now(), took = (p) => p.then((r) => { must(r.kernel.exists, r); return Date.now() - t; });
   const five = Promise.all([1, 2, 3, 4, 5].map((n) => {

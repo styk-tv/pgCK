@@ -33,6 +33,10 @@ BEGIN
   IF v_ok IS NOT TRUE THEN RAISE EXCEPTION 's101 FAIL (%): wanted % — got %', p_step, p_cond, v_r; END IF;
   RAISE NOTICE 's101 PASS (%)', p_step;
 END $$;
+-- who the last event about the record of an act names
+CREATE FUNCTION pg_temp.told(p_k text) RETURNS text LANGUAGE sql AS $$
+  SELECT o.headers->>'by' FROM ckp.outbox o JOIN ckp.ledger l ON l.seq = o.ledger_seq
+   WHERE l.instance_id = ckp._resolve_id(pg_temp.id(p_k)) ORDER BY l.seq DESC LIMIT 1 $$;
 CREATE FUNCTION pg_temp.up(p_k text, p_title text) RETURNS jsonb LANGUAGE sql AS $$
   SELECT jsonb_build_object('id', pg_temp.id(p_k), 'patch', jsonb_build_object('title', p_title)) $$;
 
@@ -80,11 +84,14 @@ SELECT pg_temp.want('A8 after all that the record is as it was', 'note',
 SELECT pg_temp.act('b1', 'local-eva-s101-one_codex', 's101-one', 'instance.update', pg_temp.up('note', 'second'));
 SELECT pg_temp.want('B1 another chat of the workspace may, and the record names the chat that made it', 'b1',
   $$r->>'ok' = 'true' AND pg_temp.f('note', 'title') = 'second' AND pg_temp.f('note', 'changedBy') IS NULL AND pg_temp.f('note', 'session') = 'claude'$$);
+SELECT pg_temp.want('B1b the event names the chat that wrote, so the other chat hears of it', 'b1',
+  $$pg_temp.told('note') = 'urn:ckp:participant:local-eva-s101-one_codex'$$);
 SELECT pg_temp.act('b2', 'local-eva', 's101-one', 'instance.update', pg_temp.up('note', 'third'));
 SELECT pg_temp.want('B2 so may the kernel''s person, who does not become its creator', 'b2',
   $$r->>'ok' = 'true' AND pg_temp.f('note', 'title') = 'third' AND pg_temp.f('note', 'changedBy') = 'urn:ckp:participant:local-eva'
     AND pg_temp.f('note', 'createdBy') = 'urn:ckp:participant:local-eva-s101-one'
     AND ckp.verify(ckp._resolve_id(pg_temp.id('note')))$$);
+SELECT pg_temp.want('B2b and the event names the person', 'b2', $$pg_temp.told('note') = 'urn:ckp:participant:local-eva'$$);
 SELECT pg_temp.act('b3', 'local-eva-s101-one_claude', 's101-one', 'instance.create', jsonb_build_object(
   'type', 'urn:ckp:s101-one/type/Note', 'title', 'forged', 'https://conceptkernel.org/ontology/v3.11/core#changedBy', 'urn:ckp:participant:local-max'));
 SELECT pg_temp.want('B3 nobody can say themselves who changed a record', 'b3', $$r->>'ok' = 'true' AND pg_temp.f('b3', 'changedBy') IS NULL$$);
@@ -124,6 +131,7 @@ SELECT pg_temp.want('D1 every workspace updates a shared one', 'd1',
 SELECT pg_temp.want('D2 it keeps its creator and its kernel', 'd1',
   $$pg_temp.f('board', 'createdBy') = 'urn:ckp:participant:local-eva-s101-one' AND pg_temp.f('board', 'producedBy') = 'urn:ckp:s101-one/kernel/ck'
     AND ckp.verify(ckp._resolve_id(pg_temp.id('board')))$$);
+SELECT pg_temp.want('D2b the event names who changed it', 'd1', $$pg_temp.told('board') = 'urn:ckp:participant:local-max-s101-far_claude'$$);
 SELECT pg_temp.act('d3', 'local-max-s101-far_claude', 's101-far', 'instance.update',
   jsonb_build_object('id', pg_temp.id('board'), 'patch', '{"colour":"red"}'::jsonb));
 SELECT pg_temp.want('D3 the shapes of its own kernel judge the update', 'd3', $$r->>'error' = 'undeclared_patch_key'$$);

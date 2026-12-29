@@ -16,6 +16,8 @@ All notable changes to `pgCK` are logged here.
 - Fixed: whoever updated a record became its creator. `createdBy` stays now, and `changedBy` names who wrote it
   last when that is somebody else. Records that lost their creator before are left as they are: the ledger proves
   what was written, not by whom.
+- The event of a change names whoever made the change, with their chat. It named the creator of the record, so a
+  chat took changes by others for its own and left them out.
 - Fixed: a record of a closed type could not be retired.
 
 **What came first is counted, not timed**

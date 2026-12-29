@@ -1129,6 +1129,70 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp.ledger_to_outbox()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_body JSONB;
+  v_proj TEXT;
+BEGIN
+  SELECT body INTO v_body FROM ckp.instances WHERE id = NEW.instance_id;
+  IF v_body IS NULL THEN
+    -- ledger row without a matching instance row should not happen
+    -- (ckp.seal() inserts instance before ledger); skip rather than fail
+    RETURN NEW;
+  END IF;
+
+  -- The producing kernel comes from the SEALED producedBy stamp
+  -- (urn:ckp:<project>/kernel/ck) -- substrate-derived and unforgeable -- not
+  -- from session state, which by trigger time may belong to another caller.
+  v_proj := NULLIF(regexp_replace(
+              COALESCE(v_body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy',''),
+              '^urn:ckp:(.*)/kernel/ck$', '\1'), '');
+  IF v_proj IS NULL OR v_proj = v_body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' THEN
+    v_proj := ckp._project();
+  END IF;
+
+  INSERT INTO ckp.outbox(ledger_seq, subject, payload, headers)
+  VALUES (
+    NEW.seq,
+    ckp.compute_publish_subject(v_body->>'type', v_proj),
+    convert_to(v_body::text, 'UTF8'),
+    jsonb_build_object(
+      'Ck-Seq',        NEW.seq::text,
+      'Content-Type',  'application/json'
+    )
+    -- F4 (msg.by): stamp the server-attributed sender `by` so peers (kernels, web bots, users) see
+    -- who-said-what WITHOUT the client asserting it. `created_by` derives from the VERIFIED
+    -- ckp.requester (F-A), never a client field — so `by` is un-forgeable.
+    -- `by` reads the DERIVED core stamp first. It keyed only on the v3.8-era
+    -- board property, which 5 instances carry against 73 with core createdBy --
+    -- so after the 0.4.44 identity work the header was absent on virtually
+    -- everything, and a subscriber could not tell who said what. Board form
+    -- kept as the legacy fallback.
+    -- 0.5.6: whoever wrote this version, which is not always who created the record. A chat
+    -- leaves out the events that carry its own name, so with the creator's it never heard that
+    -- somebody else had changed its record.
+    || CASE WHEN ckp._me() IS NOT NULL
+            -- 0.5.3: with the session, so a chat can tell its own writes from those of the
+            -- next chat in the same workspace. It is then the connection's full name.
+            THEN jsonb_build_object('by', concat_ws('_', ckp._me(), ckp._session()))
+            WHEN v_body ? 'https://conceptkernel.org/ontology/v3.11/core#createdBy'
+            THEN jsonb_build_object('by', concat_ws('_', v_body->>'https://conceptkernel.org/ontology/v3.11/core#createdBy',
+                                                         v_body->>'https://conceptkernel.org/ontology/v3.11/core#session'))
+            WHEN v_body ? 'urn:ckp:board/created_by'
+            THEN jsonb_build_object('by', v_body->>'urn:ckp:board/created_by')
+            ELSE '{}'::jsonb END
+  );
+
+  RETURN NEW;
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._agreement(p_about text)
  RETURNS jsonb
  LANGUAGE plpgsql
