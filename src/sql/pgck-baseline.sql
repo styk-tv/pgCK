@@ -8110,7 +8110,7 @@ BEGIN
     RETURN jsonb_build_object('ok', true, 'kernel', v_proj, 'counts', v_counts, 'more', 0,
       'decisions', jsonb_build_array(ckp._decision(v_iri, v_proj)), 'agreement', ckp._agreement(v_iri));
   END IF;
-  WITH reads AS (SELECT DISTINCT d.kernel, ckp._reads_quotes(d.kernel) AS ok FROM ckp._claims_of(v_proj) d WHERE v_words IS NOT NULL),
+  WITH reads AS MATERIALIZED (SELECT DISTINCT d.kernel, ckp._reads_quotes(d.kernel) AS ok FROM ckp._claims_of(v_proj) d WHERE v_words IS NOT NULL),
   hit AS (
     SELECT d.iri, d.ts, d.id FROM ckp._claims_of(v_proj) d
      WHERE d.state = ANY (CASE WHEN v_state = 'all' THEN STATES
