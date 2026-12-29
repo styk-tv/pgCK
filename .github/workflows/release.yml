@@ -5,7 +5,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # pgrx version is NOT declared here. Cargo.lock is the single source of truth
+  # pgrx version is NOT declared here. src/Cargo.lock is the single source of truth
   # (0.19.2); setup-pgrx derives cargo-pgrx from it so the CLI always equals the
   # crate. A literal here can only drift (it was "0.16" while the lock held
   # 0.19.2, consumed by nothing) — #45/#20.
@@ -50,6 +50,7 @@ jobs:
         with: { pg: "${{ matrix.pg }}" }
 
       - name: Build extension package
+        working-directory: src
         # PGCK_BUILD_ID is collected HERE, from the tagged checkout, and
         # compiled in (option_env! + rerun-if-env-changed). Without it every
         # attested artifact answers build_id()='unknown' and the artifact
@@ -69,7 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           VER="${GITHUB_REF_NAME#v}"
-          PKG="target/release/pgck-pg${{ matrix.pg }}"
+          PKG="src/target/release/pgck-pg${{ matrix.pg }}"
           OUT="pgck-${VER}-pg${{ matrix.pg }}${{ matrix.variant.suffix }}-glibc-${{ matrix.arch }}"
           mkdir -p "${OUT}/lib" "${OUT}/share/extension" "${OUT}/ontology"
           cp "${PKG}/usr/lib/postgresql/${{ matrix.pg }}/lib/pgck.so"            "${OUT}/lib/"
@@ -184,5 +185,6 @@ jobs:
           files: |
             artifacts/pgck-*.tar.gz
             artifacts/SHA256SUMS
-          body_path: RELEASE_NOTES.md
+          body: |
+            What changed: [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md)
           generate_release_notes: true

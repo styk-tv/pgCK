@@ -1,5 +1,5 @@
-/target
-# Cargo.lock IS TRACKED (2026-08-07, SPEC.RUST-BUILDER.CK.v3.11 §3).
+/src/target
+# src/Cargo.lock IS TRACKED (2026-08-07, SPEC.RUST-BUILDER.CK.v3.11 §3).
 # The shared builder reads the resolved pgrx version out of the crate's
 # Cargo.lock and installs the exactly-matching cargo-pgrx. Untracked, a clean
 # CI clone (§11) carries no lock to resolve from, and locally the lock is
@@ -16,10 +16,6 @@ __pycache__/
 # reference symlinks (local-only, not part of the repo)
 /ref-*
 
-/compose/extensions/pgrdf/
-/compose/extensions/pgck/
-/compose/pg-data/
-/compose/dev-certs/
 /tools/fixtures/
 # local working docs/drafts; visible in the workspace, not tracked by git
 /_WIP/
@@ -45,7 +41,6 @@ SPEC*
 # pyenv local pin (the `pgck` virtualenv exists only on a machine that created it)
 /.python-version
 .venv-dispatcher/
-compose/extensions/pgck-natsclient/
 
 # local env
 .env

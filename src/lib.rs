@@ -200,7 +200,7 @@ pub(crate) fn oidc_auth_config() -> Option<&'static crate::jwt_verify::AuthConfi
 // The chain was never an upgrade path. pgck--0.3.1--0.3.2.sql and
 // pgck--0.4.0--0.4.1.sql are ABSENT FROM THE REPO, so it could not replay from any
 // earlier version and nothing reported that. Retained on disk as history.
-extension_sql_file!("../sql/pgck-baseline.sql", name = "pgck_baseline");
+extension_sql_file!("sql/pgck-baseline.sql", name = "pgck_baseline");
 
 // Install-from-zero completeness. MUST remain the LAST sql include — its closing
 // floor pass re-asserts the pgrdf floor and re-pins ck_participant to exactly the
@@ -211,7 +211,7 @@ extension_sql_file!("../sql/pgck-baseline.sql", name = "pgck_baseline");
 // upgrade scripts, so the pair must also ship in the matching sql/pgck--A--B.sql.
 // Nothing is included here for it: the install path already has it.
 extension_sql_file!(
-    "../sql/pgck--0.4.1--0.4.2.sql",
+    "sql/pgck--0.4.1--0.4.2.sql",
     name = "pgck_install_completeness",
     // ckp::version / ckp::build_id are listed so the identity pair is emitted
     // BEFORE this file. Without it pgrx placed the pair after the closing

@@ -6,6 +6,9 @@ description = "PostgreSQL Concept Kernel extension — NATS bridge + SHACL valid
 license = "MIT"
 
 [lib]
+# The crate root IS this folder: lib.rs sits beside Cargo.toml, so the repo root
+# carries no Rust files.
+path = "lib.rs"
 crate-type = ["cdylib", "lib"]
 
 # NO pgrx_embed bin target. pgrx 0.12–0.16 required one; 0.19 removed the
@@ -26,9 +29,9 @@ crate-type = ["cdylib", "lib"]
 # behind it, so a build without it has no security floor and nothing in the
 # artifact says so. The shared builder (ck-rust-builder) passes no --features,
 # which is exactly how a capability-less .so shipped: the default is what that
-# route builds. Explicit routes are unaffected — CI's two-variant matrix and
-# compose/builder.Containerfile both pass --no-default-features (the plain
-# variant remains buildable, now opt-in rather than opt-out).
+# route builds. CI's two-variant matrix is unaffected: it passes
+# --no-default-features (the plain variant remains buildable, now opt-in rather
+# than opt-out).
 default = ["nats-client"]
 pg14 = ["pgrx/pg14", "pgrx-tests/pg14"]
 pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]

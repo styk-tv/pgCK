@@ -157,7 +157,7 @@ Two publishable surfaces ship from this repo: the PostgreSQL **extension** (oras
 - Tagged versions are immutable on GHCR.
 - Every artifact ships with a verifiable **SLSA Build Provenance v1** attestation tying it to a specific GitHub Actions workflow run on this repo. Workstation pushes are not permitted; this file does not advance unless `gh attestation verify` accepts the new digest.
 
-See [`CHANGELOG.md`](./CHANGELOG.md) and [`RELEASE_NOTES.md`](./RELEASE_NOTES.md) for what changed per version.
+See [`CHANGELOG.md`](./CHANGELOG.md) for what changed per version.
 """
     sys.stdout.write(out)
 

@@ -7,15 +7,14 @@
 # direct table access are permission denied. "The bypass that voided the seal floor
 # now lands on the seal floor."
 #
-# Run (extension built/booted by the smoke harness): bash sql/test/s14_ci_a1_sidecar.sh
+# Run (extension built/booted by the smoke harness): bash src/sql/test/s14_ci_a1_sidecar.sh
 set -uo pipefail
 
 export DOCKER_CONTEXT="${DOCKER_CONTEXT:-colima}"
-COMPOSE_PROJECT="${PGCK_COMPOSE_PROJECT:-pgck}"
-cd "$(dirname "$0")/../../compose"
+CONTAINER="${PGCK_TEST_CONTAINER:-pgck-dev}"
 
 as_participant() {
-  docker compose -p "$COMPOSE_PROJECT" exec -T postgres \
+  docker exec -i "$CONTAINER" \
     psql -U ck_participant -d pgck -v ON_ERROR_STOP=1 -tAc "$1" 2>&1
 }
 

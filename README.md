@@ -155,18 +155,17 @@ Current tags, digests and the realm environment contract: [oci-germination `LATE
 
 ## Build & run
 
-The local loop is **Docker** (any context — set `DOCKER_CONTEXT` if you use a non-default one). `just` builds the Linux artifacts into `compose/extensions/` and runs the isolated stack.
+The local loop runs in Docker. On a Mac that is [Colima](https://github.com/abiosoft/colima); set `DOCKER_CONTEXT` for anything else. [`compose/compose.yml`](compose/compose.yml) has two services: a builder that compiles [`src/`](src/) into a shared folder, and a PostgreSQL that loads pgCK from it. The builder image is `ck-rust-builder:trixie-pg18` ([recipe](https://github.com/styk-tv/pgRDF/blob/main/compose/rust-builder.Containerfile)).
 
 ```bash
-just pgrdf-fetch     # fetch released pgRDF artifacts
-just build-ext       # build pgck.so + control + sql
-just compose-up      # bring up the stack
-just smoke-s4        # warm governed suite (s4…s89)
-just smoke-s34       # fresh-install gate (CREATE EXTENSION from zero)
-just psql            # psql into the compose postgres — operator/debug only
+just up          # start pgck-dev, building first if needed
+just build       # after a change: build, deliver, reload pgck-dev
+just psql        # psql into pgck-dev
+just smoke-s4    # governed suite (s4…s96), in its own throwaway stack
+just smoke-s34   # fresh-install gate (CREATE EXTENSION from zero)
 ```
 
-Both suites must be green before a release. Every gate under [`sql/test/`](sql/test/) ships with the **negative control** that proves it can fail — a check that cannot fail the thing it claims is not a check. A browser-facing NATS-WSS stack (`just nats-wss-up`, `just smoke-nats-wss`) is available for end-to-end WSS testing.
+Both suites must be green before a release. Every gate under [`src/sql/test/`](src/sql/test/) ships with the **negative control** that proves it can fail — a check that cannot fail the thing it claims is not a check.
 
 > **Operator/debug aside (not the adopter surface).** You *can* reach the door directly:
 > `SELECT ckp.dispatch('instance.create', '{"type":"urn:ckp:demo/type/Ship", …}'::jsonb)` as `ck_participant`.

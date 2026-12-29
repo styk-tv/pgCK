@@ -41,8 +41,9 @@ runs:
 
     - name: Install cargo-pgrx
       shell: bash
+      working-directory: src
       # cargo-pgrx MUST equal the crate's RESOLVED pgrx version — derived
-      # from Cargo.lock, the same rule as compose/builder.Containerfile:
+      # from src/Cargo.lock:
       # "cargo-pgrx and pgrx library versions must be identical". The old
       # hardcoded ^0.16 drifted against the crate's 0.19.2 (moved by #45)
       # and would have failed every tag build the way it failed build-ext
@@ -54,4 +55,5 @@ runs:
 
     - name: cargo pgrx init
       shell: bash
+      working-directory: src
       run: cargo pgrx init --pg${{ inputs.pg }} /usr/lib/postgresql/${{ inputs.pg }}/bin/pg_config

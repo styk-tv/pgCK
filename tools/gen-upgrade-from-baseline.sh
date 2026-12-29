@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# gen-upgrade-from-baseline.sh — build sql/pgck--<from>--<to>.sql by EXTRACTING
-# the changed definitions out of sql/pgck-baseline.sql.
+# gen-upgrade-from-baseline.sh — build src/sql/pgck--<from>--<to>.sql by EXTRACTING
+# the changed definitions out of src/sql/pgck-baseline.sql.
 #
 # WHY THIS EXISTS. The baseline is the fresh-install path; the upgrade script is
 # the ALTER EXTENSION path. Hand-writing both is how "a bench that enforces and a
@@ -29,7 +29,7 @@ fi
 
 out=$1; header=$2; shift 2
 here=$(cd "$(dirname "$0")/.." && pwd)
-baseline="$here/sql/pgck-baseline.sql"
+baseline="$here/src/sql/pgck-baseline.sql"
 [ -f "$baseline" ] || { echo "no baseline at $baseline" >&2; exit 1; }
 [ -f "$header" ]   || { echo "no header at $header" >&2; exit 1; }
 

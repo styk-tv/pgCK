@@ -6,7 +6,7 @@
 # the harness re-invokes the agent with this script's output when the chain
 # settles. No hooks, no temp files, no settings.json.
 #
-# Chain (per PROVENANCE.md): release.yml | publish-pgck-web.yml -> update-latest-md.yml.
+# Chain: release.yml | publish-pgck-web.yml -> update-latest-md.yml.
 # A release is "in" only when update-latest-md.yml has rewritten LATEST.md.
 # SHA-keyed so parallel pushes of different tags never cross.
 #

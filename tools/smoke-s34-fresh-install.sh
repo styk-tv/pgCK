@@ -12,15 +12,15 @@
 # keystone dispatch therefore runs AFTER boot; the pre-boot refusal is itself asserted.
 #
 # This reproduces the exact consumer journey of ociger-ck-allinone (fresh cluster, OCI
-# artifact mounts) instead of the warm compose volume the s4..s33 suite runs against.
+# artifact mounts) instead of the booted database the smoke-s4 suite runs against.
 #
-# Run: just smoke-s34   (needs `just build-ext` artifacts in compose/extensions/)
+# Run: just smoke-s34   (builds first)
 set -euo pipefail
 
 DC="${DOCKER_CONTEXT:-colima}"
-NAME=pgck-s34-fresh
+NAME=pgck-s34
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-EXT="$ROOT/compose/extensions"
+EXT="$ROOT/src/target/ext"
 # Mount the exact base-install script for each extension's declared default_version
 # (NOT `ls pgrdf--*.sql | head -1` — that picks the alphabetically-first file, which
 # for pgRDF >=0.6 is the `pgrdf--0.5.1--0.6.14.sql` UPGRADE script, not the install
@@ -28,23 +28,23 @@ EXT="$ROOT/compose/extensions"
 # script matching default_version). Deriving from the control file keeps this gate
 # correct across version bumps with zero edits here.
 ctl_default_version() { sed -n "s/^default_version = '\(.*\)'/\1/p" "$1"; }
-PGCK_SQL="pgck--$(ctl_default_version "$EXT"/pgck/share/extension/pgck.control).sql"
-PGRDF_SQL="pgrdf--$(ctl_default_version "$EXT"/pgrdf/share/extension/pgrdf.control).sql"
+PGCK_SQL="pgck--$(ctl_default_version "$EXT"/share/extension/pgck.control).sql"
+PGRDF_SQL="pgrdf--$(ctl_default_version "$EXT"/share/extension/pgrdf.control).sql"
 
 fail() { echo "s34 FAIL: $*" >&2; exit 1; }
-cleanup() { docker --context "$DC" rm -f "$NAME" >/dev/null 2>&1 || true; }
+cleanup() { docker --context "$DC" rm -fv "$NAME" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 cleanup
 
 echo "s34: virgin cluster (no volume) + $PGCK_SQL + $PGRDF_SQL"
 docker --context "$DC" run -d --name "$NAME" \
   -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=fresh -e POSTGRES_DB=fresh \
-  -v "$EXT/pgrdf/lib/pgrdf.so":/usr/lib/postgresql/18/lib/pgrdf.so:ro \
-  -v "$EXT/pgrdf/share/extension/pgrdf.control":/usr/share/postgresql/18/extension/pgrdf.control:ro \
-  -v "$EXT/pgrdf/share/extension/$PGRDF_SQL":"/usr/share/postgresql/18/extension/$PGRDF_SQL":ro \
-  -v "$EXT/pgck/lib/pgck.so":/usr/lib/postgresql/18/lib/pgck.so:ro \
-  -v "$EXT/pgck/share/extension/pgck.control":/usr/share/postgresql/18/extension/pgck.control:ro \
-  -v "$EXT/pgck/share/extension/$PGCK_SQL":"/usr/share/postgresql/18/extension/$PGCK_SQL":ro \
+  -v "$EXT/lib/pgrdf.so":/usr/lib/postgresql/18/lib/pgrdf.so:ro \
+  -v "$EXT/share/extension/pgrdf.control":/usr/share/postgresql/18/extension/pgrdf.control:ro \
+  -v "$EXT/share/extension/$PGRDF_SQL":"/usr/share/postgresql/18/extension/$PGRDF_SQL":ro \
+  -v "$EXT/lib/pgck.so":/usr/lib/postgresql/18/lib/pgck.so:ro \
+  -v "$EXT/share/extension/pgck.control":/usr/share/postgresql/18/extension/pgck.control:ro \
+  -v "$EXT/share/extension/$PGCK_SQL":"/usr/share/postgresql/18/extension/$PGCK_SQL":ro \
   -v "$ROOT/ontology":/ontology:ro \
   docker.io/library/postgres:18-trixie \
   postgres -c shared_preload_libraries=pgrdf,pgck >/dev/null
@@ -167,7 +167,7 @@ echo "s34: lexicon closed set gates live — bogus symptom refused on its path, 
 
 # (4) 0.4.42 — the board is DOMAIN vocabulary now, so a fresh install that has
 # booted but loaded NO KERNEL cannot create board tasks: urn:ckp:board/Task is
-# declared by examples/example.kernel.ttl, which ckp.load_kernel puts into
+# declared by tests/examples/example.kernel.ttl, which ckp.load_kernel puts into
 # urn:ckp:<project>/kernel/ck. No kernel, no shape, no admitted type — R2 refuses
 # it fail-closed. This is the assertion that flipped when the #46 transitional
 # allowance was deleted: it previously demanded ok:true, which only ever held

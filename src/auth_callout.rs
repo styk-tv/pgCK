@@ -745,7 +745,7 @@ mod tests {
         );
     }
 
-    // ── e2e fixture emitter (cycle-6 wire proof; tools/dev-callout-e2e.sh) ──
+    // ── e2e fixture emitter (cycle-6 wire proof; its driver script is retired) ──
     // Env-driven and #[ignore]d like the real-token verifier test: runs only when
     // the e2e script sets PGCK_E2E_DIR. It plays the realm locally — a fresh
     // Ed25519 signing key becomes the JWKS, a fresh account nkey the callout
@@ -776,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // e2e-only: needs PGCK_E2E_DIR; driven by tools/dev-callout-e2e.sh
+    #[ignore] // e2e-only: needs PGCK_E2E_DIR and a NATS broker
     fn e2e_emit_callout_fixtures() {
         let dir = std::env::var("PGCK_E2E_DIR").expect("set PGCK_E2E_DIR to a scratch dir");
         let dir = std::path::Path::new(&dir);

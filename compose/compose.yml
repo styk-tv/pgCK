@@ -1,152 +1,84 @@
-name: pgck
+# The local pgCK stack: one builder, one database, one shared folder.
+#
+#   builder  compiles src/ and writes pgCK into the shared folder, then exits
+#   pgck     PostgreSQL 18, loading pgCK and pgRDF from the shared folder
+#
+# Every name comes from the project name (-p). `just` uses:
+#   pgck-dev   your running copy      container pgck-dev, volume pgck-dev-data
+#   pgck-s4    the test suite's own   container pgck-s4,  volume pgck-s4-data
+#
+# The shared folder is CK_EXT_DIR, by default src/target/ext. It holds lib/ and
+# share/extension/ for both extensions, so a version bump changes nothing here.
+# No port is published: use `just psql`.
+
+name: pgck-dev
 
 services:
-  postgres:
-    container_name: pgck-postgres
-    # trixie (Debian 13, glibc 2.41), NOT bookworm. pgRDF v0.6.20 is pg18-only and
-    # its .so requires GLIBC_2.38 — bookworm ships 2.36, so the pg17-era bookworm
-    # pin can't load the pg18 pgrdf.so ("version `GLIBC_2.38' not found"). trixie is
-    # the natural pg18 base (plain postgres:18 == trixie) and clears the floor. The
-    # pg17-bookworm SONAME guardrail lifts for pg18: downstream ck-allinone pg18 must
-    # likewise be built on a glibc>=2.38 base (trixie/noble), never bookworm.
+  pgck:
     image: docker.io/library/postgres:18-trixie
-    restart: unless-stopped
+    container_name: ${COMPOSE_PROJECT_NAME}
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-pgck}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pgck}
-      POSTGRES_DB: ${POSTGRES_DB:-pgck}
-    # 0.4.79 — THE RIG NAMES ITS KERNEL, like every real deployment. Until now an
-    # unset ckp.project silently resolved to the project 'demo' — an example that
-    # entered on the repo's first day and became the jurisdiction of every
-    # unattributed write (finding-1787292096161920000). The name here is unchanged,
-    # because this volume's kernel graph and instances genuinely live under it; what
-    # changed is that it is now a DECLARED CHOICE rather than an invention nothing
-    # could refuse. The bundles pin the same pair in pgck.conf.
-    command: [postgres, -c, "shared_preload_libraries=pgrdf,pgck", -c, "ckp.project=demo"]
-    ports: ["${POSTGRES_PORT:-5432}:5432", "${NATS_PORT:-4222}:4222"]
+      POSTGRES_USER: pgck
+      POSTGRES_PASSWORD: pgck
+      POSTGRES_DB: pgck
+    # `$$` is a literal `$`. /ext comes first, so the shared folder wins.
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pgrdf,pgck
+      - -c
+      - dynamic_library_path=/ext/lib:$$libdir
+      - -c
+      - extension_control_path=/ext/share:$$system
+      - -c
+      - ckp.project=demo
     volumes:
-      # postgres:18+ images store data in a major-version subdir and REFUSE a
-      # volume mounted directly at /var/lib/postgresql/data (they error to guard
-      # against a silent cross-major reuse — docker-library/postgres#1259). The
-      # supported 18+ layout mounts the PARENT; data then lands in
-      # /var/lib/postgresql/18/docker inside the volume. This is the pg17→pg18
-      # switch's one compose gotcha (the .so/ABI moved cleanly).
-      - pgdata:/var/lib/postgresql
-      - ./extensions/pgrdf/lib/pgrdf.so:/usr/lib/postgresql/18/lib/pgrdf.so:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf.control:/usr/share/postgresql/18/extension/pgrdf.control:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.34.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.34.sql:ro,z
-      # Complete SQL set per oci-germination packaging (ship the whole share/extension,
-      # not just the base install). A stock postgres image is bind-mounted here, so the
-      # whole-dir COPY the bundles use would shadow built-in pgcrypto/plpgsql — instead
-      # mount every pgrdf--*.sql the 0.6.34 tarball ships. The upgrade script is inert for
-      # the warm fresh-install path but keeps ALTER EXTENSION UPDATE resolvable and the
-      # mount set == the published artifact's extension dir. Update both filenames on bump.
-      - ./extensions/pgrdf/share/extension/pgrdf--0.5.1--0.6.32.sql:/usr/share/postgresql/18/extension/pgrdf--0.5.1--0.6.32.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.22--0.6.25.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.22--0.6.25.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.25--0.6.26.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.25--0.6.26.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.26--0.6.27.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.26--0.6.27.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.27--0.6.28.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.27--0.6.28.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.28--0.6.29.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.28--0.6.29.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.29--0.6.30.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.29--0.6.30.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.30--0.6.31.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.30--0.6.31.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.31--0.6.32.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.31--0.6.32.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.32--0.6.33.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.32--0.6.33.sql:ro,z
-      - ./extensions/pgrdf/share/extension/pgrdf--0.6.33--0.6.34.sql:/usr/share/postgresql/18/extension/pgrdf--0.6.33--0.6.34.sql:ro,z
-      - ./extensions/pgck/lib/pgck.so:/usr/lib/postgresql/18/lib/pgck.so:ro,z
-      - ./extensions/pgck/share/extension/pgck.control:/usr/share/postgresql/18/extension/pgck.control:ro,z
-      - ./extensions/pgck/share/extension/pgck--0.4.113.sql:/usr/share/postgresql/18/extension/pgck--0.4.113.sql:ro,z
-      # The upgrade script is NOT in the builder export (pgrx emits only the
-      # per-version install) — mount it from the repo so ALTER EXTENSION
-      # pgck UPDATE resolves on this rig, same intent as the pgrdf line above.
-      - ../sql/pgck--0.4.31--0.4.32.sql:/usr/share/postgresql/18/extension/pgck--0.4.31--0.4.32.sql:ro,z
-      - ../sql/pgck--0.4.32--0.4.33.sql:/usr/share/postgresql/18/extension/pgck--0.4.32--0.4.33.sql:ro,z
-      - ../sql/pgck--0.4.33--0.4.34.sql:/usr/share/postgresql/18/extension/pgck--0.4.33--0.4.34.sql:ro,z
-      - ../sql/pgck--0.4.34--0.4.35.sql:/usr/share/postgresql/18/extension/pgck--0.4.34--0.4.35.sql:ro,z
-      - ../sql/pgck--0.4.35--0.4.36.sql:/usr/share/postgresql/18/extension/pgck--0.4.35--0.4.36.sql:ro,z
-      - ../sql/pgck--0.4.36--0.4.37.sql:/usr/share/postgresql/18/extension/pgck--0.4.36--0.4.37.sql:ro,z
-      - ../sql/pgck--0.4.37--0.4.38.sql:/usr/share/postgresql/18/extension/pgck--0.4.37--0.4.38.sql:ro,z
-      - ../sql/pgck--0.4.38--0.4.39.sql:/usr/share/postgresql/18/extension/pgck--0.4.38--0.4.39.sql:ro,z
-      - ../sql/pgck--0.4.39--0.4.40.sql:/usr/share/postgresql/18/extension/pgck--0.4.39--0.4.40.sql:ro,z
-      - ../sql/pgck--0.4.40--0.4.41.sql:/usr/share/postgresql/18/extension/pgck--0.4.40--0.4.41.sql:ro,z
-      - ../sql/pgck--0.4.41--0.4.42.sql:/usr/share/postgresql/18/extension/pgck--0.4.41--0.4.42.sql:ro,z
-      - ../sql/pgck--0.4.42--0.4.43.sql:/usr/share/postgresql/18/extension/pgck--0.4.42--0.4.43.sql:ro,z
-      - ../sql/pgck--0.4.50--0.4.51.sql:/usr/share/postgresql/18/extension/pgck--0.4.50--0.4.51.sql:ro,z
-      - ../sql/pgck--0.4.51--0.4.52.sql:/usr/share/postgresql/18/extension/pgck--0.4.51--0.4.52.sql:ro,z
-      - ../sql/pgck--0.4.52--0.4.53.sql:/usr/share/postgresql/18/extension/pgck--0.4.52--0.4.53.sql:ro,z
-      - ../sql/pgck--0.4.53--0.4.54.sql:/usr/share/postgresql/18/extension/pgck--0.4.53--0.4.54.sql:ro,z
-      - ../sql/pgck--0.4.54--0.4.55.sql:/usr/share/postgresql/18/extension/pgck--0.4.54--0.4.55.sql:ro,z
-      - ../sql/pgck--0.4.55--0.4.56.sql:/usr/share/postgresql/18/extension/pgck--0.4.55--0.4.56.sql:ro,z
-      - ../sql/pgck--0.4.56--0.4.57.sql:/usr/share/postgresql/18/extension/pgck--0.4.56--0.4.57.sql:ro,z
-      - ../sql/pgck--0.4.57--0.4.58.sql:/usr/share/postgresql/18/extension/pgck--0.4.57--0.4.58.sql:ro,z
-      - ../sql/pgck--0.4.58--0.4.59.sql:/usr/share/postgresql/18/extension/pgck--0.4.58--0.4.59.sql:ro,z
-      - ../sql/pgck--0.4.59--0.4.60.sql:/usr/share/postgresql/18/extension/pgck--0.4.59--0.4.60.sql:ro,z
-      - ../sql/pgck--0.4.60--0.4.61.sql:/usr/share/postgresql/18/extension/pgck--0.4.60--0.4.61.sql:ro,z
-      - ../sql/pgck--0.4.61--0.4.62.sql:/usr/share/postgresql/18/extension/pgck--0.4.61--0.4.62.sql:ro,z
-      - ../sql/pgck--0.4.62--0.4.63.sql:/usr/share/postgresql/18/extension/pgck--0.4.62--0.4.63.sql:ro,z
-      - ../sql/pgck--0.4.63--0.4.64.sql:/usr/share/postgresql/18/extension/pgck--0.4.63--0.4.64.sql:ro,z
-      - ../sql/pgck--0.4.64--0.4.65.sql:/usr/share/postgresql/18/extension/pgck--0.4.64--0.4.65.sql:ro,z
-      - ../sql/pgck--0.4.65--0.4.66.sql:/usr/share/postgresql/18/extension/pgck--0.4.65--0.4.66.sql:ro,z
-      - ../sql/pgck--0.4.66--0.4.67.sql:/usr/share/postgresql/18/extension/pgck--0.4.66--0.4.67.sql:ro,z
-      - ../sql/pgck--0.4.67--0.4.68.sql:/usr/share/postgresql/18/extension/pgck--0.4.67--0.4.68.sql:ro,z
-      - ../sql/pgck--0.4.68--0.4.69.sql:/usr/share/postgresql/18/extension/pgck--0.4.68--0.4.69.sql:ro,z
-      - ../sql/pgck--0.4.69--0.4.70.sql:/usr/share/postgresql/18/extension/pgck--0.4.69--0.4.70.sql:ro,z
-      - ../sql/pgck--0.4.70--0.4.71.sql:/usr/share/postgresql/18/extension/pgck--0.4.70--0.4.71.sql:ro,z
-      - ../sql/pgck--0.4.71--0.4.72.sql:/usr/share/postgresql/18/extension/pgck--0.4.71--0.4.72.sql:ro,z
-      - ../sql/pgck--0.4.72--0.4.73.sql:/usr/share/postgresql/18/extension/pgck--0.4.72--0.4.73.sql:ro,z
-      - ../sql/pgck--0.4.73--0.4.74.sql:/usr/share/postgresql/18/extension/pgck--0.4.73--0.4.74.sql:ro,z
-      - ../sql/pgck--0.4.74--0.4.75.sql:/usr/share/postgresql/18/extension/pgck--0.4.74--0.4.75.sql:ro,z
-      - ../sql/pgck--0.4.75--0.4.76.sql:/usr/share/postgresql/18/extension/pgck--0.4.75--0.4.76.sql:ro,z
-      - ../sql/pgck--0.4.76--0.4.77.sql:/usr/share/postgresql/18/extension/pgck--0.4.76--0.4.77.sql:ro,z
-      - ../sql/pgck--0.4.77--0.4.78.sql:/usr/share/postgresql/18/extension/pgck--0.4.77--0.4.78.sql:ro,z
-      - ../sql/pgck--0.4.78--0.4.79.sql:/usr/share/postgresql/18/extension/pgck--0.4.78--0.4.79.sql:ro,z
-      - ../sql/pgck--0.4.79--0.4.80.sql:/usr/share/postgresql/18/extension/pgck--0.4.79--0.4.80.sql:ro,z
-      - ../sql/pgck--0.4.80--0.4.81.sql:/usr/share/postgresql/18/extension/pgck--0.4.80--0.4.81.sql:ro,z
-      - ../sql/pgck--0.4.81--0.4.82.sql:/usr/share/postgresql/18/extension/pgck--0.4.81--0.4.82.sql:ro,z
-      - ../sql/pgck--0.4.82--0.4.83.sql:/usr/share/postgresql/18/extension/pgck--0.4.82--0.4.83.sql:ro,z
-      - ../sql/pgck--0.4.83--0.4.84.sql:/usr/share/postgresql/18/extension/pgck--0.4.83--0.4.84.sql:ro,z
-      - ../sql/pgck--0.4.84--0.4.85.sql:/usr/share/postgresql/18/extension/pgck--0.4.84--0.4.85.sql:ro,z
-      - ../sql/pgck--0.4.85--0.4.86.sql:/usr/share/postgresql/18/extension/pgck--0.4.85--0.4.86.sql:ro,z
-      - ../sql/pgck--0.4.86--0.4.87.sql:/usr/share/postgresql/18/extension/pgck--0.4.86--0.4.87.sql:ro,z
-      - ../sql/pgck--0.4.87--0.4.88.sql:/usr/share/postgresql/18/extension/pgck--0.4.87--0.4.88.sql:ro,z
-      - ../sql/pgck--0.4.88--0.4.89.sql:/usr/share/postgresql/18/extension/pgck--0.4.88--0.4.89.sql:ro,z
-      - ../sql/pgck--0.4.89--0.4.90.sql:/usr/share/postgresql/18/extension/pgck--0.4.89--0.4.90.sql:ro,z
-      - ../sql/pgck--0.4.90--0.4.91.sql:/usr/share/postgresql/18/extension/pgck--0.4.90--0.4.91.sql:ro,z
-      - ../sql/pgck--0.4.91--0.4.92.sql:/usr/share/postgresql/18/extension/pgck--0.4.91--0.4.92.sql:ro,z
-      - ../sql/pgck--0.4.92--0.4.93.sql:/usr/share/postgresql/18/extension/pgck--0.4.92--0.4.93.sql:ro,z
-      - ../sql/pgck--0.4.93--0.4.94.sql:/usr/share/postgresql/18/extension/pgck--0.4.93--0.4.94.sql:ro,z
-      - ../sql/pgck--0.4.94--0.4.95.sql:/usr/share/postgresql/18/extension/pgck--0.4.94--0.4.95.sql:ro,z
-      - ../sql/pgck--0.4.95--0.4.96.sql:/usr/share/postgresql/18/extension/pgck--0.4.95--0.4.96.sql:ro,z
-      - ../sql/pgck--0.4.96--0.4.97.sql:/usr/share/postgresql/18/extension/pgck--0.4.96--0.4.97.sql:ro,z
-      - ../sql/pgck--0.4.97--0.4.98.sql:/usr/share/postgresql/18/extension/pgck--0.4.97--0.4.98.sql:ro,z
-      - ../sql/pgck--0.4.98--0.4.99.sql:/usr/share/postgresql/18/extension/pgck--0.4.98--0.4.99.sql:ro,z
-      - ../sql/pgck--0.4.99--0.4.100.sql:/usr/share/postgresql/18/extension/pgck--0.4.99--0.4.100.sql:ro,z
-      - ../sql/pgck--0.4.100--0.4.101.sql:/usr/share/postgresql/18/extension/pgck--0.4.100--0.4.101.sql:ro,z
-      - ../sql/pgck--0.4.101--0.4.102.sql:/usr/share/postgresql/18/extension/pgck--0.4.101--0.4.102.sql:ro,z
-      - ../sql/pgck--0.4.102--0.4.103.sql:/usr/share/postgresql/18/extension/pgck--0.4.102--0.4.103.sql:ro,z
-      - ../sql/pgck--0.4.103--0.4.104.sql:/usr/share/postgresql/18/extension/pgck--0.4.103--0.4.104.sql:ro,z
-      - ../sql/pgck--0.4.104--0.4.105.sql:/usr/share/postgresql/18/extension/pgck--0.4.104--0.4.105.sql:ro,z
-      - ../sql/pgck--0.4.105--0.4.106.sql:/usr/share/postgresql/18/extension/pgck--0.4.105--0.4.106.sql:ro,z
-      - ../sql/pgck--0.4.106--0.4.107.sql:/usr/share/postgresql/18/extension/pgck--0.4.106--0.4.107.sql:ro,z
-      - ../sql/pgck--0.4.107--0.4.108.sql:/usr/share/postgresql/18/extension/pgck--0.4.107--0.4.108.sql:ro,z
-      - ../sql/pgck--0.4.108--0.4.109.sql:/usr/share/postgresql/18/extension/pgck--0.4.108--0.4.109.sql:ro,z
-      - ../sql/pgck--0.4.109--0.4.111.sql:/usr/share/postgresql/18/extension/pgck--0.4.109--0.4.111.sql:ro,z
-      - ../sql/pgck--0.4.111--0.4.112.sql:/usr/share/postgresql/18/extension/pgck--0.4.111--0.4.112.sql:ro,z
-      - ../sql/pgck--0.4.112--0.4.113.sql:/usr/share/postgresql/18/extension/pgck--0.4.112--0.4.113.sql:ro,z
-      # v3.11-ONLY ONTOLOGY DELIVERY (0.4.40). This was a v3.7 fixtures corpus
-      # (fixtures/ontologies) with three per-file overlays papering over it —
-      # core.ttl for the SHACL gate, task.ttl/goal.ttl for the board. All three
-      # are gone: boot() now reads /ontology/v3.11/core.ttl, and task/goal are
-      # RETIRED (they do not exist in the v3.11 root — measured against the
-      # loaded core, digest e5f7d1e5…). The mount is simply the repo's
-      # ontology/ — README.md plus v3.11/{core, modules/wave, modules/lexicon},
-      # mirrored byte-identically from the CK-org publication surface.
-      - ../ontology:/ontology:ro,z
-      - ../examples:/examples:ro,z
+      - data:/var/lib/postgresql
+      - ${CK_EXT_DIR:-../src/target/ext}:/ext:ro
+      - ../ontology:/ontology:ro
+      - ../tests/examples:/examples:ro
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    # Over TCP: the image's first-run setup server only listens on a socket.
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pgck} -d ${POSTGRES_DB:-pgck}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "pgck", "-d", "pgck"]
+      interval: 1s
+      timeout: 3s
+      retries: 90
+
+  builder:
+    image: ${CK_RUST_BUILDER:-ck-rust-builder:trixie-pg18}
+    profiles: [build]
+    # The crate is src/. The build ID comes from git, one level up, so the whole
+    # repo is mounted read-only beside it.
+    environment:
+      GIT_DIR: /repo/.git
+      GIT_WORK_TREE: /repo
+    volumes:
+      - ../src:/src:ro
+      - ..:/repo:ro
+      - ${CK_EXT_DIR:-../src/target/ext}:/out
+      - target:/target
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-git:/usr/local/cargo/git
+      - pgrx:/pgrx
+
+networks:
+  default:
+    name: ${COMPOSE_PROJECT_NAME}
 
 volumes:
-  pgdata:
+  data:
+    name: ${COMPOSE_PROJECT_NAME}-data
+  # Build caches. `target` is pgCK's own; the other three are shared with pgRDF.
+  target:
+    name: pgck-target-pg18
+    external: true
+  cargo-registry:
+    name: ck-build-cargo-registry
+    external: true
+  cargo-git:
+    name: ck-build-cargo-git
+    external: true
+  pgrx:
+    name: ck-build-pgrx
+    external: true

@@ -19,14 +19,14 @@ Ops logic lives in **`src/`** (the Rust `pgck` extension / bgworker) and runs **
 
 | File | What it does |
 |---|---|
+| `reload.sh` | Restarts `pgck-dev` on the new build and checks it (`just build`) |
+| `smoke-s4.sh` | The governed SQL suite in its own stack (`just smoke-s4`) |
 | `smoke-s34-fresh-install.sh` | Clean-install test in a throwaway container (`just smoke-s34`) |
-| `dev-callout-e2e.sh` | Login test against a real NATS broker |
-| `generate-dev-certs.sh` | Local TLS certificates (`just nats-wss-certs`) |
 | `gen-upgrade-from-baseline.sh` | Builds an upgrade SQL file from the baseline |
 | `gh-watch.sh` | Watches a release in CI, then exits |
 | `render-latest-md.py` | Rewrites `LATEST.md`. Run by CI only |
 | `gen_protocol_json.py` | Rewrites `web/static/protocol.json` |
-| `export_ck_ttls.py`, `import_ttls_into_pgck.py` | One-time copy and import of Turtle files |
+| `export_ck_ttls.py` | One-time copy of Turtle files |
 | `pgck-root-redirect.sh` | Points a local all-in-one's `/` at the web app |
 | `ck-pass-probe.v1.json` | Probe definition used in wave reviews |
 | `requirements.txt` | Python packages for the tools, the tests and the local web app |

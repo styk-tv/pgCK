@@ -17,9 +17,9 @@
       "problemMatcher": []
     },
     {
-      "label": "pgck: build-ext",
+      "label": "pgck: up",
       "type": "shell",
-      "command": "just build-ext",
+      "command": "just up",
       "presentation": {
         "reveal": "always",
         "panel": "dedicated",
@@ -29,9 +29,9 @@
       "problemMatcher": []
     },
     {
-      "label": "pgck: compose-up",
+      "label": "pgck: build",
       "type": "shell",
-      "command": "just compose-up-fg",
+      "command": "just build",
       "presentation": {
         "reveal": "always",
         "panel": "dedicated",
@@ -41,21 +41,9 @@
       "problemMatcher": []
     },
     {
-      "label": "pgck: compose-down",
+      "label": "pgck: down",
       "type": "shell",
-      "command": "just compose-down",
-      "presentation": {
-        "reveal": "always",
-        "panel": "dedicated",
-        "focus": true,
-        "clear": true
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "pgck: compose-recreate",
-      "type": "shell",
-      "command": "just compose-recreate-fg",
+      "command": "just down",
       "presentation": {
         "reveal": "always",
         "panel": "dedicated",
@@ -77,57 +65,9 @@
       "problemMatcher": []
     },
     {
-      "label": "pgck: smoke-s3",
-      "type": "shell",
-      "command": "just smoke-s3",
-      "presentation": {
-        "reveal": "always",
-        "panel": "dedicated",
-        "focus": true,
-        "clear": true
-      },
-      "problemMatcher": []
-    },
-    {
       "label": "pgck: psql",
       "type": "shell",
       "command": "just psql",
-      "presentation": {
-        "reveal": "always",
-        "panel": "dedicated",
-        "focus": true,
-        "clear": true
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "pgck: nats-wss-up",
-      "type": "shell",
-      "command": "just nats-wss-up-fg",
-      "presentation": {
-        "reveal": "always",
-        "panel": "dedicated",
-        "focus": true,
-        "clear": true
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "pgck: nats-wss-down",
-      "type": "shell",
-      "command": "just nats-wss-down",
-      "presentation": {
-        "reveal": "always",
-        "panel": "dedicated",
-        "focus": true,
-        "clear": true
-      },
-      "problemMatcher": []
-    },
-    {
-      "label": "pgck: smoke-nats-wss",
-      "type": "shell",
-      "command": "just smoke-nats-wss",
       "presentation": {
         "reveal": "always",
         "panel": "dedicated",
@@ -152,7 +92,7 @@
       "label": "pgck: web server",
       "detail": "Serve web/ (FastAPI: web/static + /api/* + /cklib) on the first free port from PGCK_BROWSER_PORT (default 8000). Prints the URL, then hot-reloads on edits to web/. Ctrl-C to stop.",
       "type": "shell",
-      "command": "export PGPORT=\"${PGPORT:-${POSTGRES_PORT:-$(docker port pgck-postgres 5432 2>/dev/null | head -1 | sed 's/.*://')}}\"; export PGPORT=\"${PGPORT:-5432}\"; export PGHOST=\"${PGHOST:-127.0.0.1}\"; PORT=\"${PGCK_BROWSER_PORT:-8000}\"; while lsof -iTCP:\"$PORT\" -sTCP:LISTEN -t >/dev/null 2>&1; do echo \"  port $PORT busy, trying $((PORT+1))\"; PORT=$((PORT+1)); done; nc -z -w 1 \"$PGHOST\" \"$PGPORT\" >/dev/null 2>&1 || printf '\\n  !! postgres %s:%s is DOWN. web/app.py queries it on startup and will exit.\\n     run the \"pgck: compose-up\" task first, or use \"pgck: web static\" instead.\\n' \"$PGHOST\" \"$PGPORT\"; printf '\\n  pgCK web server\\n  URL     http://127.0.0.1:%s\\n  db      %s:%s\\n  root    web/static  (index.html)\\n  api     /api/board  /api/goals  /api/kernels  /healthz\\n  reload  on edits under web/\\n  stop    Ctrl-C\\n\\n' \"$PORT\" \"$PGHOST\" \"$PGPORT\"; exec pyenv exec uvicorn web.app:app --host 0.0.0.0 --port \"$PORT\" --reload --reload-dir web",
+      "command": "export PGPORT=\"${PGPORT:-${POSTGRES_PORT:-}}\"; export PGPORT=\"${PGPORT:-5432}\"; export PGHOST=\"${PGHOST:-127.0.0.1}\"; PORT=\"${PGCK_BROWSER_PORT:-8000}\"; while lsof -iTCP:\"$PORT\" -sTCP:LISTEN -t >/dev/null 2>&1; do echo \"  port $PORT busy, trying $((PORT+1))\"; PORT=$((PORT+1)); done; nc -z -w 1 \"$PGHOST\" \"$PGPORT\" >/dev/null 2>&1 || printf '\\n  !! postgres %s:%s is DOWN. web/app.py queries it on startup and will exit.\\n     set PGHOST and PGPORT to a running database, or use \"pgck: web static\" instead.\\n' \"$PGHOST\" \"$PGPORT\"; printf '\\n  pgCK web server\\n  URL     http://127.0.0.1:%s\\n  db      %s:%s\\n  root    web/static  (index.html)\\n  api     /api/board  /api/goals  /api/kernels  /healthz\\n  reload  on edits under web/\\n  stop    Ctrl-C\\n\\n' \"$PORT\" \"$PGHOST\" \"$PGPORT\"; exec pyenv exec uvicorn web.app:app --host 0.0.0.0 --port \"$PORT\" --reload --reload-dir web",
       "isBackground": true,
       "presentation": {
         "reveal": "always",
