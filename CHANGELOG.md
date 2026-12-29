@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.5.3 — in progress
+## 0.5.3 — 2026-12-29
 
 **A workspace remembers what was decided**
 
@@ -38,9 +38,9 @@ All notable changes to `pgCK` are logged here.
 **A door on this computer in one command**
 
 - `door.yml` is part of the release: `curl -fsSL …/v0.5.3/door.yml | docker compose -f - up -d --wait` starts a
-  complete door on `http://127.0.0.1:8787`. It needs only Docker and the folder `~/.config/CKDEV/public`. It
-  fetches the released parts by digest and is not reachable from other computers. The same command with a
-  newer version updates it and keeps the data.
+  complete door on `http://127.0.0.1:8787`. It needs only Docker, with Compose 2.23.1 or newer, and the folder
+  `~/.config/CKDEV/public`. It fetches the released parts by digest and is not reachable from other computers.
+  The same command with a newer version updates it and keeps the data.
 - `just test-door` checks that same file with this repo's build in it. It moved to `127.0.0.1:8788`.
 - The GHCR package also holds the upgrade scripts that lead to this minor version. Before, only the tarball
   had them, and a database could not be upgraded from the package.

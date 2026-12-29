@@ -138,7 +138,7 @@ Per-version detail and the full capability boundary: [`CHANGELOG.md`](CHANGELOG.
 
 ## Quick install — a door on this computer
 
-One command, only Docker required. The door answers on `http://127.0.0.1:8787` and on no other address:
+One command. It needs only Docker, with Compose 2.23.1 or newer. The door answers on `http://127.0.0.1:8787` and on no other address:
 
 ```sh
 mkdir -p ~/.config/CKDEV/public

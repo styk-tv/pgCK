@@ -1,4 +1,5 @@
-# A pgCK door on this computer, at http://127.0.0.1:8787. Docker is all it needs.
+# A pgCK door on this computer, at http://127.0.0.1:8787. Docker is all it needs,
+# with Compose 2.23.1 or newer.
 #
 #   mkdir -p ~/.config/CKDEV/public
 #   docker compose -f door.yml up -d --wait     start it, or bring it to this file's version
