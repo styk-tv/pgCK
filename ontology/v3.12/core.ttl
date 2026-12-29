@@ -1,4 +1,5 @@
 @prefix ckp:  <https://conceptkernel.org/ontology/v3.11/core#> .
+@prefix wave: <https://conceptkernel.org/ontology/v3.11/wave#> .
 @prefix bfo:  <http://purl.obolibrary.org/obo/BFO_> .
 @prefix iao:  <http://purl.obolibrary.org/obo/IAO_> .
 @prefix prov: <http://www.w3.org/ns/prov#> .
@@ -336,7 +337,7 @@ ckp:topic a owl:DatatypeProperty ;
   rdfs:comment "The short name of what is decided. It is what makes two decisions about the same thing recognisable as such." .
 
 ckp:basis a owl:DatatypeProperty ;
-  rdfs:domain ckp:Decision ; rdfs:range xsd:string ;
+  rdfs:range xsd:string ;
   rdfs:comment "How it was agreed. user-confirmed — a verified person made or approved it; user-reported — an agent says so and quotes them; self-agreed — agents settled it. Derived by the substrate, never taken from the caller." .
 
 ckp:decisionState a owl:DatatypeProperty ;
@@ -352,7 +353,7 @@ ckp:quote a owl:DatatypeProperty ;
   rdfs:comment "The person's words, as the agent reports them. No record carries them: the substrate keeps them apart and gives them only to the workspace they were said in. The record says ckp:quoted." .
 
 ckp:quoted a owl:DatatypeProperty ;
-  rdfs:domain ckp:Decision ; rdfs:range xsd:boolean ;
+  rdfs:range xsd:boolean ;
   rdfs:comment "True when the agent quoted the person. Whoever may not read the words still learns that there are some. Derived by the substrate." .
 
 ckp:sharedWith a owl:ObjectProperty ;
@@ -388,7 +389,50 @@ ckp:threadTool a owl:DatatypeProperty ;
 
 ckp:client a owl:DatatypeProperty ;
   rdfs:range xsd:string ;
-  rdfs:comment "The client a decision or a vote was sent with and its version, as that client reports it. Not verified." .
+  rdfs:comment "The client a decision, a vote or a seat was sent with and its version, as that client reports it. Not verified." .
+
+# 0.5.8 — WAVES. A wave is the type the wave module already has. The core declares it too, so that
+# a chat can join one without its kernel adopting anything. An invitation is a seat that is offered.
+wave:Wave a rdfs:Class ;
+  rdfs:label "Wave" ;
+  rdfs:comment "Work that several chats do together, under one name. Its label is the name." .
+
+ckp:goal a owl:DatatypeProperty ;
+  rdfs:domain wave:Wave ; rdfs:range xsd:string ;
+  rdfs:comment "What the wave is for, in one sentence." .
+
+ckp:waveState a owl:DatatypeProperty ;
+  rdfs:domain wave:Wave ; rdfs:range xsd:string ;
+  rdfs:comment "open · closed. Written by the substrate. A wave without it is a note on a board: nobody joins it." .
+
+ckp:Seat a rdfs:Class ;
+  rdfs:subClassOf ckp:Instance ;
+  rdfs:label "Seat" ;
+  rdfs:comment "One chat in one wave. A chat holds at most one taken seat at a time." .
+
+ckp:inWave a owl:ObjectProperty ;
+  rdfs:range wave:Wave ;
+  rdfs:comment "The wave a seat is in, or the one a decision was made for." .
+
+ckp:seatOf a owl:ObjectProperty ;
+  rdfs:domain ckp:Seat ; rdfs:range ckp:Kernel ;
+  rdfs:comment "The workspace of the chat that has the seat." .
+
+ckp:seatChat a owl:DatatypeProperty ;
+  rdfs:domain ckp:Seat ; rdfs:range xsd:string ;
+  rdfs:comment "The chat that has the seat, by the whole name it signed in with." .
+
+ckp:seatState a owl:DatatypeProperty ;
+  rdfs:domain ckp:Seat ; rdfs:range xsd:string ;
+  rdfs:comment "offered · taken · left · ended. Offered is an invitation. Left: given up, or the invitation was declined or taken back. Ended: the wave was closed." .
+
+ckp:invitedBy a owl:DatatypeProperty ;
+  rdfs:domain ckp:Seat ; rdfs:range xsd:string ;
+  rdfs:comment "Who offered it, by the whole name they signed in with. Absent when the person said it in the chat itself." .
+
+ckp:endedBy a owl:DatatypeProperty ;
+  rdfs:domain ckp:Seat ; rdfs:range xsd:string ;
+  rdfs:comment "Who ended it, by the whole name they signed in with." .
 
 
 #######################################################################
@@ -1016,6 +1060,7 @@ ckp:DecisionShape a sh:NodeShape ;
   sh:property [ sh:path ckp:sharedWith  ; sh:maxCount 8 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:wayOf       ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
                 sh:pattern "^urn:ckp:(participant:.+|[a-z0-9-]+/kernel)$" ] ;
+  sh:property [ sh:path ckp:inWave      ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:workingRule ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
   sh:property [ sh:path ckp:replaces    ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:needsPerson ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
@@ -1023,6 +1068,28 @@ ckp:DecisionShape a sh:NodeShape ;
   sh:property [ sh:path ckp:threadName  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:threadTool  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:client      ; sh:maxCount 1 ; sh:datatype xsd:string ] .
+
+wave:WaveShape a sh:NodeShape ;
+  sh:targetClass wave:Wave ;
+  sh:property [ sh:path rdfs:label    ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] ;
+  sh:property [ sh:path ckp:goal      ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+  sh:property [ sh:path ckp:waveState ; sh:maxCount 1 ; sh:in ( "open" "closed" ) ] .
+
+ckp:SeatShape a sh:NodeShape ;
+  sh:targetClass ckp:Seat ;
+  sh:property [ sh:path ckp:inWave    ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+  sh:property [ sh:path ckp:seatOf    ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+                sh:pattern "^urn:ckp:[a-z0-9-]+/kernel$" ] ;
+  sh:property [ sh:path ckp:seatChat  ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] ;
+  sh:property [ sh:path ckp:seatState ; sh:minCount 1 ; sh:maxCount 1 ;
+                sh:in ( "offered" "taken" "left" "ended" ) ] ;
+  sh:property [ sh:path ckp:basis     ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "user-reported" "user-confirmed" ) ] ;
+  sh:property [ sh:path ckp:quote     ; sh:maxCount 0 ] ;
+  sh:property [ sh:path ckp:quoted    ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
+  sh:property [ sh:path ckp:invitedBy ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+  sh:property [ sh:path ckp:endedBy   ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+  sh:property [ sh:path ckp:reason    ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+  sh:property [ sh:path ckp:client    ; sh:maxCount 1 ; sh:datatype xsd:string ] .
 
 ckp:TransitionShape a sh:NodeShape ;
   sh:targetClass ckp:Transition ;

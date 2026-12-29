@@ -5,6 +5,31 @@ All notable changes to `pgCK` are logged here.
 
 ## 0.5.8 — in progress
 
+**A chat joins a wave by name**
+
+- A wave is work that several chats do together. `wave.open {name, goal}` opens it, `wave.join {wave, quote, task}` takes
+  a seat in it, `wave.leave {reason}` gives the seat up, `wave.close {wave, reason}` ends it, and `wave.status` shows who
+  works on what. A name is used once.
+- A chat joins on the user's word: said in that chat, or in another one with `wave.invite {wave, chat, task, quote}`. No
+  agent invites on its own. The person's own login needs no `quote`.
+- An invitation is a seat that is offered. The invited chat hears of it (`event.kernel.<workspace>.wave`) and finds it in
+  `authority.mine` under `invitations`. It joins, or declines with `wave.leave`, and the chat that invited it hears which.
+- A chat has one seat at a time. Joining another wave leaves the first one, and the reply says so in `left`.
+- `decision.record {wave: true}` is a claim of the wave: it asks every workspace that has a seat at that moment.
+  Whoever gives up their last seat is not asked any more, and what waited only for them is in force. A no they gave
+  stands. Closing a wave settles nothing.
+- `authority.mine` takes `threadName`, `tool` and `was`, so that a chat is found by the name of its window. It answers with
+  `wave`, the one this chat is in.
+- The user's words and the task are in no record and in no event. Every chat of the user can read the task; the words
+  go to the workspace that has the seat and the one that offered it, the others see `quoted: true`.
+- All chats of a wave belong to workspaces of one person. Other people's waves are not found.
+- A `claim` event has `left` when a workspace is no longer asked. That workspace and the proposer get it too.
+- New in the law: `ckp:Seat`, `ckp:inWave`, and `goal` and `waveState` on `wave:Wave`, which the core declares now. No
+  module has to be adopted for it. A `wave:Wave` record without a state stays what it was, a note on a board.
+- New refusals: `wave_exists`, `wave_unknown`, `wave_closed`, `wave_needs_word`, `chat_unknown`, `chat_ambiguous`,
+  `chat_unnamed`, `not_your_wave`, `not_your_seat`, `no_seat`, `invalid_wave`, `too_long`.
+- **After an update** the law has to be loaded once, `CALL ckp.boot()`. The local door does that by itself.
+
 **Smaller**
 
 - `agreement.approvedBy` has the reason of a yes, as `rejectedBy` has it for a no.
