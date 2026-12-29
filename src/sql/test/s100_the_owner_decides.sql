@@ -3,6 +3,7 @@
 -- Part A: whoever proposed a decision may word it again while it waits.
 -- Part B: a question an agent asked by itself is settled by the person's answer in the chat.
 -- Part C: a working rule is read in full by every new chat of the workspaces it binds.
+-- Part D: a kernel goes to a new owner when the present one says so, and only then.
 --
 -- Same method as s97 to s99: every act goes through the function the bridge calls, one per
 -- statement. The events of an act are read in its own transaction, before the worker sends them.
@@ -168,5 +169,64 @@ SELECT pg_temp.act('l1', 'local-eve-s100-three_claude', 's100-three', 'decision.
 SELECT pg_temp.act('l2', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('long', repeat('x', 971), '{"rule":true}'));
 SELECT pg_temp.act('l3', 'local-eve-s100-one_claude', 's100-one', 'kernel.vote', pg_temp.v('l1', 'approve'));
 SELECT pg_temp.want('C10 the space may be gone when the yes comes', 'l3', $$r->>'error' = 'rules_too_long' AND pg_temp.now_('l1') LIKE 'waiting/%'$$);
+
+-- ── D. a kernel changes hands ─────────────────────────────────────────────────
+-- s100-old belongs to a bot account of a realm. The same workspace also signs in with eve's key.
+INSERT INTO s100 SELECT 'old',   ckp.arrive('realm-old', 'bot', NULL, 's100-old', NULL);
+INSERT INTO s100 SELECT 'local', ckp.arrive('local-eve-s100-old_claude', 'bot', 'local-eve', 's100-old', 'x/s100-old');
+INSERT INTO s100 SELECT 'mal',   ckp.arrive('local-mal', 'human', NULL, NULL, NULL);
+CREATE FUNCTION pg_temp.to_(p_who text) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT jsonb_build_object('op', 'set_kernel_policy', 'detail',
+    jsonb_build_object('field', 'owner', 'value', 'urn:ckp:participant:'||p_who)) $$;
+CREATE FUNCTION pg_temp.owner() RETURNS text LANGUAGE sql AS $$
+  SELECT substring(ckp._kernel_owner('s100-old') from 'participant:(.*)$') $$;
+CREATE FUNCTION pg_temp.p(p_k text, p_value text DEFAULT 'approve') RETURNS jsonb LANGUAGE sql AS $$
+  SELECT jsonb_build_object('about', r->>'proposal_iri', 'value', p_value) FROM s100 WHERE k = p_k $$;
+CREATE FUNCTION pg_temp.project() RETURNS jsonb LANGUAGE sql AS $$
+  SELECT to_jsonb(i) FROM ckp.instances i WHERE body->>'@id' = 'urn:ckp:project:s100-old' $$;
+
+SELECT pg_temp.act('m1', 'realm-old', 's100-old', 'decision.record', pg_temp.d('old', 'From before'));
+SELECT pg_temp.act('m2', 'local-eve-s100-old_claude', 's100-old', 'kernel.propose_change', pg_temp.to_('local-eve'));
+SELECT pg_temp.want('D1 a new login cannot take the kernel, it can only ask', 'm2',
+  $$r->>'state' = 'pending' AND r->'agreement'->'waitingFor' = '["own-bot", "owner"]' AND pg_temp.owner() = 'realm-old'$$);
+SELECT pg_temp.act('m3', 'local-eve', 's100-old', 'kernel.vote', pg_temp.p('m2'));
+SELECT pg_temp.want('D2 nor can the person who would get it', 'm3',
+  $$r->'agreement'->'waitingFor' = '["owner"]' AND pg_temp.owner() = 'realm-old'$$);
+SELECT pg_temp.act('m4', 'realm-old', 's100-old', 'kernel.propose_change', pg_temp.to_('local-evee'));
+SELECT pg_temp.want('D3 a name nobody signs in with is refused, and nothing is recorded', 'm4',
+  $$r->>'error' = 'unknown_person' AND r->>'refused' = 'true' AND NOT r ? 'proposal' AND pg_temp.owner() = 'realm-old'$$);
+SELECT pg_temp.act('m5', 'realm-old', 's100-old', 'kernel.propose_change', pg_temp.to_('realm-old'));
+SELECT pg_temp.want('D4 nor is a bot a person', 'm5', $$r->>'error' = 'unknown_person'$$);
+SELECT pg_temp.act('m6', 'realm-old', 's100-old', 'kernel.vote', pg_temp.p('m2'));
+SELECT pg_temp.want('D5 with the owner''s yes it is theirs', 'm6',
+  $$r->>'state' = 'applied' AND pg_temp.owner() = 'local-eve' AND ckp._kernel_person('s100-old') = 'urn:ckp:participant:local-eve'$$);
+SELECT pg_temp.want('D6 the rule, the records and who created it stay', 'm6',
+  $$ckp._agreement_rule('s100-old') = 'bot' AND pg_temp.now_('m1') = 'settled/self-agreed' AND ckp.verify('urn:ckp:project:s100-old')
+    AND pg_temp.project()->'body'->>'https://conceptkernel.org/ontology/v3.11/core#createdBy' = 'urn:ckp:participant:realm-old'$$);
+SELECT pg_temp.act('m7', 'local-eve-s100-old_claude', 's100-old', 'authority.mine', '{}');
+SELECT pg_temp.want('D7 the workspace is told whose it is', 'm7',
+  $$r->'kernel' @> '{"owner":"urn:ckp:participant:local-eve","person":"urn:ckp:participant:local-eve"}' AND r->'you'->>'voice' = 'kernel:s100-old'$$);
+SELECT pg_temp.act('m8', 'realm-old', 's100-old', 'decision.record', pg_temp.d('later', 'From the old login'));
+SELECT pg_temp.want('D8 the old login is still the same workspace', 'm8', $$r->'decision' @> '{"state":"settled","by":"kernel:s100-old"}'$$);
+
+-- once a person owns it, only their own yes hands it on
+SELECT pg_temp.act('n1', 'realm-old', 's100-old', 'kernel.propose_change', pg_temp.to_('local-mal'));
+SELECT pg_temp.want('D9 the old login cannot hand it on', 'n1', $$r->'agreement'->'waitingFor' = '["person"]' AND pg_temp.owner() = 'local-eve'$$);
+SELECT pg_temp.act('n2', 'local-eve-s100-old_claude', 's100-old', 'kernel.vote', pg_temp.p('n1'));
+SELECT pg_temp.act('n3', 'local-mal', 's100-old', 'kernel.vote', pg_temp.p('n1'));
+SELECT pg_temp.want('D10 nor can their agent, nor whoever would get it', 'n3', $$r->'agreement'->'waitingFor' = '["person"]' AND pg_temp.owner() = 'local-eve'$$);
+SELECT pg_temp.act('n4', 'local-eve', 's100-old', 'kernel.vote', pg_temp.p('n1'));
+SELECT pg_temp.want('D11 they can', 'n4', $$r->>'state' = 'applied' AND pg_temp.owner() = 'local-mal'$$);
+SELECT pg_temp.act('n5', 'local-eve-s100-old_claude', 's100-old', 'authority.mine', '{}');
+SELECT pg_temp.want('D12 and their agent no longer speaks for it', 'n5', $$r->'you'->>'voice' = 'kernel:s100-old@local-eve'$$);
+
+-- the kernel's own rule applies as well
+SELECT pg_temp.act('p1', 'local-mal', 's100-old', 'kernel.propose_change', '{"op":"set_kernel_policy","detail":{"field":"agreement","value":"bot+human"}}');
+SELECT pg_temp.act('p2', 'local-mal', 's100-old', 'kernel.propose_change', pg_temp.to_('local-eve'));
+SELECT pg_temp.want('D13 the kernel''s rule is asked too', 'p2', $$r->'agreement'->'waitingFor' = '["own-bot"]' AND pg_temp.owner() = 'local-mal'$$);
+SELECT pg_temp.act('p3', 'local-mal', 's100-old', 'instance.update',
+  '{"id":"urn:ckp:project:s100-old","patch":{"ownedBy":"urn:ckp:participant:local-eve"}}');
+SELECT pg_temp.want('D14 a plain update is refused and names the way', 'p3',
+  $$r->>'error' = 'ownership_not_patchable' AND r->>'hint' LIKE '%set_kernel_policy%' AND pg_temp.owner() = 'local-mal'$$);
 
 SELECT 's100 PASS: the owner decides';

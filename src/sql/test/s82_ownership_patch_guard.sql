@@ -65,7 +65,7 @@ BEGIN
   IF r->>'error' IS DISTINCT FROM 'ownership_not_patchable' THEN
     RAISE EXCEPTION 's82 (b) FAIL — the OWNER patched ownedBy (got %): an ungoverned transfer path with no receipt', COALESCE(r->>'error','ok');
   END IF;
-  RAISE NOTICE 's82 (b) PASS — the owner is refused too: no transfer verb exists, and a patch is not one';
+  RAISE NOTICE 's82 (b) PASS — the owner is refused too: a patch is not a handover';
 
   -- (c) the guard is a gate, not a wall: an unrelated patch still lands.
   PERFORM set_config('ckp.requester','s82-attacker',true);

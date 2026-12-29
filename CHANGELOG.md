@@ -5,6 +5,15 @@ All notable changes to `pgCK` are logged here.
 
 ## 0.5.5 — in progress
 
+**A kernel has an owner who is a person**
+
+- A kernel can be handed to a new owner: `kernel.propose_change` with `op: set_kernel_policy` and `detail:
+  {field: owner, value: urn:ckp:participant:<id>}`. The present owner has to agree itself, on top of the kernel's
+  rule; once that is a person, only their own yes counts. `waitingFor` says `owner` or `person`.
+- The new owner is a person who has signed in at this door, otherwise `unknown_person`. The rule, the records,
+  their authors and who created the kernel stay as they are.
+- `authority.mine` names the kernel's `person` beside its `owner`.
+
 **A question gets its answer**
 
 - A decision that still waits can be worded again: `decision.record` with `replaces` naming it. The old text is

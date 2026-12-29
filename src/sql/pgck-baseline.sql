@@ -3421,6 +3421,8 @@ $function$
 --   update_typed is composed-aware, so an UNDECLARED field is refused by name
 --   (undeclared_patch_key) rather than minted, and ckp.seal runs the gate that
 --   enforces the bounds. Both halves come for free.
+--
+-- 0.5.5 — field `owner` is the one that is not on the Kernel: ckp._set_owner writes it.
 CREATE OR REPLACE FUNCTION ckp._set_kernel_policy(p_prop jsonb, p_project text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -3438,6 +3440,7 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'invalid_patch', 'sqlstate', '22023',
       'hint', 'set_kernel_policy needs {field, value}');
   END IF;
+  IF v_field = 'owner' THEN RETURN ckp._set_owner(p_project, v_val #>> '{}'); END IF;
   PERFORM set_config('ckp.governed_act', 'on', true);
   v_upd := ckp.update_typed(jsonb_build_object(
              'id', 'urn:ckp:'||p_project||'/kernel',
@@ -3450,6 +3453,42 @@ BEGIN
       'field', v_field, 'detail', v_upd);
   END IF;
   RETURN jsonb_build_object('ok', true, 'policy', jsonb_build_object('field', v_field, 'value', v_val));
+END;
+$function$
+;
+
+-- 0.5.5 — A KERNEL CHANGES HANDS. It is proposed and agreed like any other change, and
+-- ckp._agreement asks the present owner itself, whatever the rule. The new one has to be a
+-- person who has signed in here: a kernel owned by a misspelled name could never move again.
+-- Records keep their authors, and the project keeps who created it.
+CREATE OR REPLACE FUNCTION ckp._set_owner(p_project text, p_owner text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C      text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_id   text;
+  v_body jsonb;
+BEGIN
+  IF NOT ckp._is_person(p_owner) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'unknown_person', 'value', p_owner,
+      'hint', 'the new owner is a person who has signed in at this door, written as urn:ckp:participant:<id>. '
+              'One login from any of their workspaces is enough');
+  END IF;
+  SELECT id, body INTO v_id, v_body FROM ckp.instances
+   WHERE body->>'@id' = 'urn:ckp:project:'||p_project AND body->>'type' = C||'Project'
+   ORDER BY ts_created DESC LIMIT 1;
+  IF v_body->>(C||'ownedBy') IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_owner', 'kernel', p_project,
+      'hint', 'this kernel has no owner on record, so nobody can hand it on');
+  END IF;
+  PERFORM set_config('ckp.governed_act', 'on', true);
+  PERFORM ckp.seal(v_id, v_body || jsonb_build_object(C||'ownedBy', p_owner));
+  PERFORM set_config('ckp.governed_act', '', true);
+  RETURN jsonb_build_object('ok', true, 'policy', jsonb_build_object('field', 'owner', 'value', p_owner,
+                                                                     'was', v_body->>(C||'ownedBy')));
 END;
 $function$
 ;
@@ -6419,7 +6458,8 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   -- 0.4.102/0.4.99 and never registered — the exact defect class C-15 retires,
   -- committed by the same hands that then built the gate. The gate works.
   ('not_owner',                  '42501', 'the acting identity is not the declared owner of the target project; quorum answers whether enough parties AGREED, ownership answers whether THIS party may enact — ask the owner'),
-  ('ownership_not_patchable',    '42501', 'ckp:ownedBy is server-derived at germination and no transfer verb exists; both the germinate guard and the apply gate read it, so a patchable owner would void both'),
+  ('ownership_not_patchable',    '42501', 'who owns a kernel decides who may change it, so no plain update writes ckp:ownedBy; its owner hands it on with set_kernel_policy, field owner'),
+  ('unknown_person',             '42704', 'the new owner of a kernel is a person who has signed in at this door; a kernel owned by a misspelled name could never move again'),
   ('role_required',              '42501', 'this project seals Memberships (Tier-2 roles) and the acting participant holds no Role whose Grant carries the needed permAction; roles NARROW — a project with no Memberships imposes nothing, and the owner is never narrowed by roles they set'),
   ('no_orbit_declared',          '42704', 'the kernel declares no orbitPeriodSeconds/orbitAnchor — no orbit is a real answer, not a zero; declare the law through propose→vote→apply'),
   -- 0.4.113 — the two the delegate seam can answer, registered with the code that returns them.
@@ -7156,6 +7196,18 @@ AS $function$
 $function$
 ;
 
+-- Has this person signed in here, or an agent that acts for them?
+CREATE OR REPLACE FUNCTION ckp._is_person(p_participant text)
+ RETURNS boolean
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT EXISTS (SELECT 1 FROM ckp.arrivals a
+                  WHERE a.person = p_participant OR (a.participant = p_participant AND a.kind = 'human'));
+$function$
+;
+
 -- The kernel's person: its owner, when the owner is known to be a person.
 CREATE OR REPLACE FUNCTION ckp._kernel_person(p_project text)
  RETURNS text
@@ -7163,9 +7215,7 @@ CREATE OR REPLACE FUNCTION ckp._kernel_person(p_project text)
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-  SELECT o.owner FROM (SELECT ckp._kernel_owner(p_project) AS owner) o
-   WHERE EXISTS (SELECT 1 FROM ckp.arrivals a
-                  WHERE a.person = o.owner OR (a.participant = o.owner AND a.kind = 'human'));
+  SELECT o.owner FROM (SELECT ckp._kernel_owner(p_project) AS owner) o WHERE ckp._is_person(o.owner);
 $function$
 ;
 
@@ -7253,6 +7303,7 @@ DECLARE
   v_more    int;
   v_wait    text[] := ARRAY[]::text[];
   v_open    text[] := ARRAY[]::text[];   -- named workspaces that have not agreed
+  v_owner   text;      -- who owns the kernel now, when the change is about that
 BEGIN
   SELECT body INTO v_prop FROM ckp.instances
    WHERE body->>'@id' = p_about AND body->>'type' IN (C||'Proposal', C||'Decision');
@@ -7271,6 +7322,9 @@ BEGIN
     v_project := substring(v_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/');
     v_rule    := ckp._agreement_rule(v_project);
     v_closed  := CASE v_prop->>(C||'proposalState') WHEN 'applied' THEN 'settled' WHEN 'rejected' THEN 'rejected' END;
+    IF v_prop->>(C||'proposalOp') = 'set_kernel_policy' AND v_prop->'proposalDetail'->>'field' = 'owner' THEN
+      v_owner := ckp._kernel_owner(v_project);
+    END IF;
   END IF;
   IF v_rule IS NULL THEN RETURN NULL; END IF;
 
@@ -7298,6 +7352,12 @@ BEGIN
     IF v_rule = 'bot+bot' AND NOT v_other THEN v_wait := v_wait || 'other-bot'::text; END IF;
   END IF;
   v_wait := v_wait || v_open;   -- 0.5.4: whatever the kernel's own rule is
+  -- 0.5.5: a kernel leaves its owner only with that owner's own yes
+  IF v_owner IS NOT NULL
+     AND (SELECT s.yes FROM ckp._said(p_about) s WHERE s.by = v_owner ORDER BY s.ts DESC, s.id DESC LIMIT 1) IS NOT TRUE THEN
+    IF NOT ckp._is_person(v_owner) THEN v_wait := v_wait || 'owner'::text;
+    ELSIF NOT ('person' = ANY(v_wait)) THEN v_wait := v_wait || 'person'::text; END IF;
+  END IF;
 
   v_state := CASE
     WHEN v_closed IS NOT NULL THEN v_closed
@@ -7447,7 +7507,8 @@ BEGIN
       END IF;
     ELSIF v_type = C||'Project' THEN
       IF p_body->>(C||'ownedBy') IS DISTINCT FROM v_old->>(C||'ownedBy') THEN
-        v_what := format('%s is owned by %s, and no verb transfers ownership', v_old->>'@id', v_old->>(C||'ownedBy'));
+        v_what := format('%s is owned by %s. The owner of a kernel changes only through kernel.propose_change {op: set_kernel_policy, detail: {field: owner, value: …}}',
+                         v_old->>'@id', v_old->>(C||'ownedBy'));
       END IF;
     ELSIF v_type = C||'Vote' THEN
       v_what := 'a vote is never rewritten. Vote again: the latest vote counts';
@@ -8426,6 +8487,7 @@ BEGIN
       'name', p_project, 'exists', v_exists,
       'created', CASE WHEN NOT v_exists THEN NULL WHEN v_new THEN 'now' ELSE 'earlier' END,
       'agreement', ckp._agreement_rule(p_project), 'owner', ckp._kernel_owner(p_project),
+      'person', ckp._kernel_person(p_project),
       'error', CASE WHEN v_mine THEN v_a.error END,
       'conflict', CASE WHEN v_mine THEN v_a.conflict END));
 END;
@@ -10509,15 +10571,13 @@ BEGIN
     -- rewrite it through this verb and void both gates in one step — measured
     -- on a virgin 0.4.101: a non-owner moved a Project from tdd-e4-owner to
     -- tdd-e4-attacker with a plain instance.update. Ownership is server-derived
-    -- at germination and there is NO transfer verb; that absence is a filed
-    -- finding, not a licence to patch. The guard sits AFTER key resolution so
+    -- at germination and moves only by ckp._set_owner (0.5.5). The guard sits AFTER key resolution so
     -- every spelling — bare, CURIE, full IRI — meets it (the E-3 lesson).
     IF v_keyiri = 'https://conceptkernel.org/ontology/v3.11/core#ownedBy' THEN
       RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
         'error', 'ownership_not_patchable', 'key', v_keyiri, 'id', v_id,
-        'hint', 'ckp:ownedBy is server-derived at germination and no transfer verb exists — '
-                'both the germinate guard and the apply gate read this triple, so a patchable '
-                'owner voids both. Ownership moves only when a governed transfer verb ships.');
+        'hint', 'who owns a kernel decides who may change it, so no plain update writes it. Its owner hands it on with '
+                'kernel.propose_change {op: set_kernel_policy, detail: {field: owner, value: urn:ckp:participant:<id>}}');
     END IF;
     -- projectKind is the quorum floor (C-1/L-8): a stranger flipping a shared
     -- project to personal drops the floor to 1 and self-approves — the same
