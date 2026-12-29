@@ -2415,6 +2415,8 @@ BEGIN
   -- an explicit {iri} examines ONE graph (the brought-graph admission read);
   -- with no payload the kernel's whole ground is censused.
   IF COALESCE(btrim(p_payload->>'iri'),'') <> '' THEN
+    IF NOT ckp._is_iri(p_payload->>'iri') THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'error', 'not_an_iri', 'sqlstate', '22023', 'iri', p_payload->>'iri'); END IF;
     v_iris := ARRAY[p_payload->>'iri'];
   ELSE
     v_iris := ARRAY[format('urn:ckp:%s/shapes/composed', v_proj),
@@ -2422,7 +2424,10 @@ BEGIN
               || ckp._adopted_graphs(v_proj);
   END IF;
   FOREACH v_iri IN ARRAY v_iris LOOP
-    v_g := pgrdf.add_graph(v_iri);
+    -- 0.6.0: a question does not make the graph it asks about
+    v_g := pgrdf.graph_id(v_iri);
+    IF v_g IS NULL THEN
+      v_rows := v_rows || jsonb_build_object('iri', v_iri, 'exists', false, 'asserted', 0, 'inferred', 0); CONTINUE; END IF;
     v_rows := v_rows || (
       SELECT jsonb_build_object(
         'iri', v_iri,
@@ -4758,7 +4763,8 @@ $function$
 ;
 
 -- 0.6.0 — surface.check is the first thing a chat asks, and the names of all other workspaces, three
--- times, were nine tenths of its reply. They come when asked for: {"roster": true}.
+-- times, are nine tenths of its reply on a large door. {"roster": false} leaves them out. They stay
+-- in when nobody says so, because there are readers that would take a missing list for an empty one.
 CREATE OR REPLACE FUNCTION ckp._roster(p_names boolean)
  RETURNS jsonb
  LANGUAGE sql
@@ -4767,12 +4773,12 @@ CREATE OR REPLACE FUNCTION ckp._roster(p_names boolean)
 AS $function$
   SELECT CASE WHEN p_names THEN r
               ELSE jsonb_build_object('counts', (SELECT jsonb_object_agg(key, jsonb_array_length(value)) FROM jsonb_each(r) WHERE jsonb_typeof(value) = 'array'),
-                                      'note', '{"roster": true} adds the names.') END
+                                      'note', 'the names are left out, as asked') END
     FROM ckp.roster() r
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp.surface_check(p_project text DEFAULT NULL, p_per_kernel boolean DEFAULT false, p_roster boolean DEFAULT false)
+CREATE OR REPLACE FUNCTION ckp.surface_check(p_project text DEFAULT NULL, p_per_kernel boolean DEFAULT false, p_roster boolean DEFAULT true)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -6090,7 +6096,7 @@ BEGIN
   WHEN 'score.tick' THEN
     res := ckp.score_tick(COALESCE(p_payload->>'kernel', v_proj));
   WHEN 'surface.check' THEN
-    res := ckp.surface_check(v_proj, COALESCE(p_payload->'perKernel' = 'true', false), COALESCE(p_payload->'roster' = 'true', false));
+    res := ckp.surface_check(v_proj, COALESCE(p_payload->'perKernel' = 'true', false), COALESCE(p_payload->'roster' <> 'false', true));
 
   -- B3: the store-level G-1 audit — the cross-node integrity body locality puts
   -- beyond the instance gate (§4.5). B1a: authority resolved by traversal, with

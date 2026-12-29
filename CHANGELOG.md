@@ -25,8 +25,8 @@ All notable changes to `pgCK` are logged here.
 - `surface.check` no longer goes through the list of all graphs once for each graph, 0.3 s with 3,000 of them.
 - `surface.check` no longer measures what each kernel takes on disk, which was half of its time and most of its reply.
   `{"perKernel": true}` adds it, as `storage.perKernel`.
-- `surface.check` answers with the number of kernels on the door, `roster.counts`, not with all their names three times.
-  `{"roster": true}` gives the names. On a door with 500 workspaces that was nine tenths of what every chat reads first.
+- `surface.check {"roster": false}` answers with the number of kernels on the door, `roster.counts`, and leaves out all their
+  names, three times each. On a door with 500 workspaces those are nine tenths of what every chat reads first.
 
 **What is judged is what is kept**
 
@@ -52,6 +52,7 @@ All notable changes to `pgCK` are logged here.
 
 - `instance.verify` and `instance.explain` find a record by its `@id` as well. `instance.verify` answered `verified: false`
   for a sound record that was named that way.
+- `surface.grounding` no longer makes the graph it is asked about. A graph that is not there has `exists: false`.
 - `instance.create` says so when it was sent an `@id`: a new record is named by the door (`id_not_used` in `warnings`).
 - `concept.match` finds a record whose label has a line break.
 - `ckp.boot()` takes the store's lock before it empties the law, like every call that writes. After an update from an older

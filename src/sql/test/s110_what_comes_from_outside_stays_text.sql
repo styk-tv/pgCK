@@ -95,6 +95,10 @@ SELECT pg_temp.ok('refused by name: '||v, r->>'ok' = 'false' AND r->>'error' = '
   FROM (SELECT v, pg_temp.act(v, '{"source":"urn:a","predicate":"urn:p","target":"urn:b","from":"urn:a","to":"urn:b","body":{"x":"y"}}'::jsonb - CASE WHEN v ~ '^instance.(create|validate)' THEN 'body' ELSE '' END
                                   || jsonb_build_object('type', 'urn:none> a ?x } UNION { ?s ?p ?o . <urn:none')) r
           FROM unnest(ARRAY['surface.typecheck', 'surface.declared', 'surface.explain', 'instance.create', 'instance.validate', 'instance.query', 'instance.link', 'notify']) v) x;
+SELECT pg_temp.ok('nor is a graph asked about by another name', r->>'ok' = 'false' AND r->>'error' = 'not_an_iri', r::text)
+  FROM (SELECT pg_temp.act('surface.grounding', jsonb_build_object('iri', 'urn:ckp:core> { ?s ?p ?o } } #')) r) x;
+SELECT pg_temp.ok('and asking about a graph does not make it', r->>'ok' = 'true' AND r::text ~ '"exists": false' AND pgrdf.graph_id('urn:s110:none') IS NULL, r::text)
+  FROM (SELECT pg_temp.act('surface.grounding', '{"iri":"urn:s110:none"}') r) x;
 SELECT pg_temp.ok('a plain word is no type: '||v, r->>'ok' = 'false' AND r::text ~ 'IRI' AND r::text !~ 'parse error', r::text)
   FROM (SELECT 'instance.query' v, pg_temp.act('instance.query', '{"type":"Thing2"}') r
         UNION ALL SELECT o, pg_temp.act('kernel.propose_change', jsonb_build_object('op', o, 'detail', d)) FROM (VALUES
@@ -107,8 +111,8 @@ SELECT pg_temp.ok('and no such type is admitted', NOT ckp._type_admitted('urn:no
 SELECT pg_temp.ok('text: '||v, ckp._body_to_ttl(jsonb_build_object('type', 'urn:t', 'urn:p', v), 'urn:s', NULL) LIKE '%"'||v||'"%') FROM unnest(ARRAY['fooBar:x', 'Note:later', 'https://a b']) v;
 
 -- 8. The first question of a chat is answered in few words.
-SELECT pg_temp.ok('the names of other workspaces come when asked for', length(few::text) < 300 AND (few->'counts'->>'union')::int = jsonb_array_length(names->'union') AND NOT few ? 'union'
+SELECT pg_temp.ok('the names of all other workspaces can be left out', length(few::text) < 300 AND (few->'counts'->>'union')::int = jsonb_array_length(names->'union') AND NOT few ? 'union'
                   AND names->'union' ? 's110b', few::text)
-  FROM (SELECT pg_temp.act('surface.check', '{}')->'roster' few, pg_temp.act('surface.check', '{"roster":true}')->'roster' names) x;
+  FROM (SELECT pg_temp.act('surface.check', '{"roster":false}')->'roster' few, pg_temp.act('surface.check', '{}')->'roster' names) x;
 SELECT pg_temp.ok('an @id that is sent is not used, and the reply says so', r->>'ok' = 'true' AND r->>'id' <> 'mine' AND r->'warnings' @> '[{"code":"id_not_used","key":"@id"}]', r::text)
   FROM (SELECT pg_temp.act('instance.create', '{"type":"urn:ckp:s110/type/Ship","urn:s110:name":"n","@id":"urn:mine"}') r) x;
