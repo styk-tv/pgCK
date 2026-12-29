@@ -161,9 +161,13 @@ SELECT pg_temp.want('C7 the proposer reads who and why, and the person is not as
       'decision', 'JSON on the wire', 'by', '["s99-two"]'::jsonb, 'reason', 'we send binary')) AND r->'memory'->'needsYou' = '[]'$$);
 SELECT pg_temp.act('c8', 'local-cat-s99-two_claude', 's99-two', 'authority.mine', '{}');
 SELECT pg_temp.want('C8 it no longer waits for the one that answered', 'c8', $$r->'memory'->'concerns' = '[]'$$);
-SELECT pg_temp.act('c9', 'local-cat-s99-two_claude', 's99-two', 'kernel.vote', pg_temp.v('c', 'approve'));
+SELECT pg_temp.act('c9', 'local-cat-s99-two_claude', 's99-two', 'kernel.vote', pg_temp.v('c', 'approve', 'JSON it is, we measured'));
 SELECT pg_temp.want('C9 changing its mind settles it, as agents agreeing', 'c9',
   $$r->'decision' @> '{"state":"settled","basis":"self-agreed","from":"s99-one"}' AND pg_temp.told('c9') = 's99-one settled, s99-two settled'$$);
+SELECT pg_temp.act('c9a', 'local-cat-s99-one_claude', 's99-one', 'decision.recall', jsonb_build_object('id', pg_temp.id('c')));
+SELECT pg_temp.want('C9a a yes keeps its reason, and one without has none', 'c9a',
+  $$r->'agreement'->'approvedBy' @> '[{"voice":"kernel:s99-two","reason":"JSON it is, we measured"}]'
+    AND NOT jsonb_path_exists(r, '$.agreement.approvedBy[*] ? (@.voice == "kernel:s99-one").reason')$$);
 SELECT pg_temp.act('c10', 'local-cat-s99-two_claude', 's99-two', 'decision.recall', '{}');
 SELECT pg_temp.want('C10 and it is among the decisions of both', 'c10',
   $$r->'counts' = '{"settled":1,"waiting":0}' AND r->'decisions'->0 @> '{"topic":"wire","from":"s99-one","with":["s99-two"]}'$$);

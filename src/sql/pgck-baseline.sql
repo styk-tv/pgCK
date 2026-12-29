@@ -7340,7 +7340,7 @@ BEGIN
       FROM ckp._said(p_about) i
       CROSS JOIN LATERAL ckp._voice(i.by, v_project) w
      ORDER BY w.voice, i.nth DESC)
-  SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('voice', voice, 'by', by, 'client', client)) ORDER BY voice)
+  SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('voice', voice, 'by', by, 'client', client, 'reason', reason)) ORDER BY voice)
                   FILTER (WHERE yes), '[]'::jsonb),
          COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('voice', voice, 'by', by, 'client', client, 'reason', reason)) ORDER BY voice)
                   FILTER (WHERE NOT yes), '[]'::jsonb),
