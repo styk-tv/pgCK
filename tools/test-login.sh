@@ -21,4 +21,4 @@ docker run --rm --name pgck-login-tests \
     # The library is a PostgreSQL extension, so its test binary is linked with the
     # server symbols left open. These tests never call into the server.
     cargo test --locked --no-default-features --features pg18,nats-client --lib -- \
-      auth_callout jwt_verify nats_client '"${*:-}"
+      auth_callout jwt_verify nats_client inbound_dispatch '"${*:-}"
