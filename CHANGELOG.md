@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.5.7 — in progress
+## 0.5.7 — 2026-12-29
 
 **A repeated question stays a question**
 
