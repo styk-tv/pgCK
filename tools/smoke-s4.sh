@@ -104,6 +104,7 @@ SUITE=(
   s96_upgrade_floor_covers_functions.sql
   s97_arrival_and_agreement.sql
   s98_workspace_memory.sql
+  s99_shared_decisions.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }

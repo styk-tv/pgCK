@@ -263,6 +263,37 @@ await check('only the person\'s own connection makes it confirmed', async () => 
   const r = await a.call(k, 'decision.recall', { find: 'rename' });
   must(r.decisions.length === 1 && r.decisions[0].basis === 'user-confirmed', r);
 });
+await check('two workspaces settle a decision, each from its own connection, and hear of it at once', async () => {
+  const [ka, kb] = [`with-a-${run}`, `with-b-${run}`];
+  const [a, b] = await Promise.all([ka, kb].map((k) => connect(bot(ann, k, 'claude', `check/${k}`))));
+  await Promise.all([a.call(ka, 'authority.mine'), b.call(kb, 'authority.mine')]);
+  a.listen(`event.kernel.${ka}.claim`); b.listen(`event.kernel.${kb}.claim`);
+  const heard = async (c, want) => {
+    const t = Date.now();
+    for (;;) {
+      const m = c.got.find((x) => x.subject.endsWith('.claim') && want(x.data));
+      if (m) { must(!JSON.stringify(m.data).includes('user words'), m.data); return m; }
+      must(Date.now() - t < 5000, `not told in 5 s, only of ${JSON.stringify(c.got.filter((x) => x.subject.endsWith('.claim')).map((x) => x.data))}`);
+      await sleep(20);
+    }
+  };
+  const d = await a.call(ka, 'decision.record', { topic: 'shared', decision: 'One format', reason: 'both read it', quote: 'user words', with: [kb] });
+  must(d.ok && d.decision.state === 'waiting' && d.agreement.waitingFor.join() === `workspace:${kb}`, d);
+  const m = await heard(b, (x) => x.id === d.id && x.state === 'waiting');
+  must(m.data.from === ka && m.data.topic === 'shared' && m.by === `urn:ckp:participant:${a.sub}`, m);
+  const { memory } = await b.call(kb, 'authority.mine');
+  must(memory.concerns[0]?.kind === 'waits-for-you' && memory.concerns[0].id === d.id, memory);
+  const seen = await b.call(kb, 'decision.recall', { id: d.id });
+  must(seen.decisions[0].quoted === true && !JSON.stringify(seen).includes('user words'), seen);
+  must((await b.call(kb, 'kernel.vote', { about: d.id, value: 'reject' })).error === 'reason_required', 'a no without a reason was taken');
+  await b.call(kb, 'kernel.vote', { about: d.id, value: 'reject', reason: 'not yet' });
+  must((await heard(a, (x) => x.vote?.value === 'reject')).data.vote.reason === 'not yet', 'the reason did not arrive');
+  const v = await b.call(kb, 'kernel.vote', { about: d.id, value: 'approve' });
+  must(v.ok && v.decision.state === 'settled' && v.decision.basis === 'user-reported' && v.decision.from === ka, v);
+  await heard(a, (x) => x.state === 'settled');
+  const no = await b.call(kb, 'decision.record', { topic: 'shared', decision: 'Another format', reason: 'x' });
+  must(no.error === 'topic_decided' && no.current.id === d.id, no);
+});
 await check('five new workspaces at once do not make anyone else wait', async () => {
   const t = Date.now(), took = (p) => p.then((r) => { must(r.kernel.exists, r); return Date.now() - t; });
   const five = Promise.all([1, 2, 3, 4, 5].map((n) => {

@@ -10,7 +10,8 @@
 //!      drain of up to 100 rows.
 //!   3. For each drained row: decode the JSONB header map, call into
 //!      `nats_client::publish` (and `publish_js` if `pgck.nats_js_stream`
-//!      is set), stamp `Nats-Msg-Id` from the ledger.seq for JS dedup.
+//!      is set), stamp `Nats-Msg-Id` from the ledger.seq for JS dedup,
+//!      unless the row's headers already have one.
 //!
 //! Failures (SPI errors, channel-send errors) log via `pgrx::log!` and
 //! continue — never panic, never fail-stop the bgworker. Rows that were
@@ -92,7 +93,11 @@ pub fn drain_once() -> usize {
 
         if js_stream.is_some() {
             let mut js_headers = core_headers.clone();
-            js_headers.push(("Nats-Msg-Id".to_string(), r.ledger_seq.to_string()));
+            // A second event of one ledger row brings its own id. With the row's id the
+            // stream would drop it as a repeat.
+            if !js_headers.iter().any(|(k, _)| k == "Nats-Msg-Id") {
+                js_headers.push(("Nats-Msg-Id".to_string(), r.ledger_seq.to_string()));
+            }
             if let Err(e) = nats_client::publish_js(&r.subject, &r.payload, &js_headers) {
                 log!(
                     "pgck publish_drain: js enqueue failed: subject={} err={}",

@@ -3,6 +3,42 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.5.4 — in progress
+
+**Workspaces settle things together**
+
+- `decision.record` takes `with`: one to eight other workspaces. The decision waits until each of them has
+  agreed, whatever the kernel's own rule is, and is then in force for all of them. Their own agent or person
+  answers with `kernel.vote`; a stranger who works in the same repo does not count.
+- A no of an agent needs a `reason`, which the others can read. The person ends a decision with a plain no.
+- It is changed only by a decision that replaces it, which waits for the same workspaces. Any of them may
+  propose one.
+- When a workspace agrees, its own decision on that topic is replaced. If its user stood behind that one more
+  firmly, an agent's yes is refused with `your_user_decides`.
+- `decision.recall` takes `workspace`, to read what another one has decided, and `id`, for one decision of any
+  kernel. The list has the decisions of others that name this workspace, with `from`.
+- `memory` in `authority.mine` has `topics`, what is in force here, and `concerns`: what waits for this
+  workspace, who said no to it and why, and where two workspaces that share something hold different words.
+- Each named workspace gets the event `event.kernel.<workspace>.claim` when a decision is made, answered or
+  changed.
+
+**Your words stay where you said them**
+
+- A `quote` is given only to the workspace it was said in and to that kernel's person. Others see
+  `quoted: true`. It is no longer in the record, so no list, query, graph or event can give it away.
+  `ckp.verify` still notices a changed one.
+- `CALL ckp.boot()` moves the quotes of 0.5.3 out of their records and graphs. Events already sent cannot be
+  called back, and the graph engine's internal word list keeps the text as an unused entry that no query returns.
+
+**A refusal says how to correct it**
+
+- Every refusal code has a `hint`, and the hint names the field that was wrong and what there is instead. When
+  the law refuses a record, it names the property.
+
+**To update a database:** `ALTER EXTENSION pgck UPDATE;` and then `CALL ckp.boot();` once. Until then
+`decision.record` answers `law_without_decisions`.
+
+
 ## 0.5.3 — 2026-12-29
 
 **A workspace remembers what was decided**

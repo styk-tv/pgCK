@@ -13,7 +13,7 @@
 This is the **Concept Kernel Protocol** (CKP, v3.12 wave). The root ontology ships **in this repository** at [`ontology/v3.12/core.ttl`](ontology/v3.12/core.ttl), pinned by a per-revision `.sha256` sidecar beside it — so the law a release enforces is a file you can hash yourself:
 
 ```sh
-cd ontology/v3.12 && shasum -a 256 -c core.ttl.wave-3.12-v0.5.3.sha256   # OK
+cd ontology/v3.12 && shasum -a 256 -c core.ttl.wave-3.12-v0.5.4.sha256   # OK
 ```
 
 > **The wire IRIs are the `v3.11` namespace**, and deliberately so — the v3.12 wave revises the law without renaming it, so a client's IRIs keep working across the wave. Always write full IRIs; the namespace is `https://conceptkernel.org/ontology/v3.11/core#`.
@@ -102,6 +102,7 @@ gh attestation verify oci://ghcr.io/styk-tv/pgck:0.4.109-pg18-amd64 --repo styk-
 - **One governed door** — `ckp.dispatch` over a Postgres role floor; a sealed affordance registry is the only routing authority; epoch invalidation clears compiled plans on every kernel change; no caller SQL/SPARQL expression position is reachable.
 - **Governed write + proof** — `validate → seal → HMAC-chained ledger → verifiable proof`, atomic, SHACL-gated against the kernel's own shape. `instance.verify` re-checks the chain independently; `instance.retire` is a retraction seal.
 - **Kernel-derived typed surface** — generic typed `create` against the kernel's *declared* shape; `query` / `update` / `validate` over declared properties (full SHACL `ValidationReport`); per-kernel sealed transition maps; governed `concept.match`; declared-predicate `link` / `reach` that **traverses** participant links (by bare id or `@id`).
+- **A workspace remembers, and settles things with others** — `decision.record` keeps what was decided, why, and how it was agreed: by agents, on a quote of yours, or by your own login. A decision can name other workspaces: it waits for each of them and then holds for all.
 - **Self-changing types** — `propose → vote → apply` mutates the kernel shape by quorum; the next seal is bound by it, with a full proof chain from proposal to applied epoch. Quorum is a count of *distinct accountable parties*; a `shared` kernel refuses a quorum of one, and says so.
 - **Ownership is immovable, not merely checked** — `ckp:ownedBy` cannot be patched by anyone, owner included, and neither can the kernel's quorum policy. There is deliberately **no ownership-transfer verb yet**: a lawful hand-over must itself be governed, and until it exists, ownership simply does not move.
 - **Authority narrows, never widens** — in-kernel roles can only *restrict* what a participant may do per action; they can never grant beyond the substrate floor, and an owner cannot be narrowed out of their own kernel.

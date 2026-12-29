@@ -341,7 +341,15 @@ ckp:stateReason a owl:DatatypeProperty ;
 
 ckp:quote a owl:DatatypeProperty ;
   rdfs:domain ckp:Decision ; rdfs:range xsd:string ;
-  rdfs:comment "The person's words, as the agent reports them." .
+  rdfs:comment "The person's words, as the agent reports them. No record carries them: the substrate keeps them apart and gives them only to the workspace they were said in. The record says ckp:quoted." .
+
+ckp:quoted a owl:DatatypeProperty ;
+  rdfs:domain ckp:Decision ; rdfs:range xsd:boolean ;
+  rdfs:comment "True when the agent quoted the person. Whoever may not read the words still learns that there are some. Derived by the substrate." .
+
+ckp:sharedWith a owl:ObjectProperty ;
+  rdfs:domain ckp:Decision ; rdfs:range ckp:Kernel ;
+  rdfs:comment "Another workspace this decision is made with, one value for each. It is in force only when every one of them has agreed, and then for all of them." .
 
 ckp:replaces a owl:ObjectProperty ;
   rdfs:domain ckp:Decision ; rdfs:range ckp:Decision ;
@@ -967,7 +975,8 @@ ckp:VoteShape a sh:NodeShape ;
   sh:targetClass ckp:Vote ;
   sh:property [ sh:path ckp:about     ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:voteValue ; sh:minCount 1 ; sh:maxCount 1 ;
-                sh:in ( "approve" "reject" ) ] .
+                sh:in ( "approve" "reject" ) ] ;
+  sh:property [ sh:path ckp:reason    ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] .
 
 ckp:DecisionShape a sh:NodeShape ;
   sh:targetClass ckp:Decision ;
@@ -980,7 +989,9 @@ ckp:DecisionShape a sh:NodeShape ;
   sh:property [ sh:path ckp:decisionState ; sh:minCount 1 ; sh:maxCount 1 ;
                 sh:in ( "waiting" "settled" "replaced" "rejected" "withdrawn" ) ] ;
   sh:property [ sh:path ckp:stateReason ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
-  sh:property [ sh:path ckp:quote       ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+  sh:property [ sh:path ckp:quote       ; sh:maxCount 0 ] ;
+  sh:property [ sh:path ckp:quoted      ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
+  sh:property [ sh:path ckp:sharedWith  ; sh:maxCount 8 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:replaces    ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:needsPerson ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
   sh:property [ sh:path ckp:threadId    ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
