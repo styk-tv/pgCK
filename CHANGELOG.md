@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.5.5 — in progress
+## 0.5.5 — 2026-12-29
 
 **A kernel has an owner who is a person**
 
@@ -35,6 +35,8 @@ All notable changes to `pgCK` are logged here.
 - When an agent asked with `ask`, the same decision with a `quote` settles it. It counts as `user-reported`.
   What the person confirmed, and a kernel whose rule names the person, still need the person's own yes.
 - Fixed: a `quote` sent for a decision that was still waiting was lost without a message.
+- Known limit: the person's own yes usually comes from a dialog that the agent's client shows. We have not
+  confirmed that every client shows it.
 
 **Working rules**
 
