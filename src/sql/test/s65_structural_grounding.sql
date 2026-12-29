@@ -40,7 +40,7 @@ BEGIN
     IF d <> '9a791c6c3d6d07cbeeefb33b677e66e2b643f22d844689501458c5765272282d' THEN
       RAISE EXCEPTION 's65 FAIL (1): v3.11 core (27 shapes) digest %… does not reproduce the founding pin 9a791c6c… — the algorithm drifted from the fleet''s', left(d,16);
     END IF;
-  ELSIF n IN (30, 31) THEN  -- v3.12 line — TWO roots now share this arithmetic (0.4.88)
+  ELSIF n IN (30, 31, 32) THEN  -- v3.12 line — TWO roots now share this arithmetic (0.4.88)
     -- The shape COUNT stopped discriminating on 2026-08-28: wave-3.12-pass-1 added
     -- ckp:transportSegment as a PROPERTY shape on the existing ckp:KernelShape, so
     -- the NodeShape count stayed 30 while the structural digest moved. A single pin
@@ -71,12 +71,15 @@ BEGIN
       '2a7b14d81aab303708097eee8acef56c9ebd0f59506539f559c01eafec82c034',
       -- v3.12 as of release 0.5.2 — + ckp:agreement on ckp:KernelShape: who must agree
       -- before a governed change takes effect
-      '5d31e5b9789b9d03c3af74c7f36ff94d93cccd351ae05cfd58546d83a21911a0'
+      '5d31e5b9789b9d03c3af74c7f36ff94d93cccd351ae05cfd58546d83a21911a0',
+      -- v3.12 as of release 0.5.3 — + ckp:Decision with its shape (32nd NodeShape): what a
+      -- workspace has decided, and who agreed to it
+      '1db628f5e9095fe0f505d5ee5145ee59e9aae9c5e6d51c6d94d83623225fd6fe'
     ) THEN
-      RAISE EXCEPTION E's65 FAIL (1): v3.12 core (30/31 shapes) digest %… is not a KNOWN v3.12 pin.\n  known: 6e38f7bb… (FINAL, published) · 47d24485… (wave-3.12-pass-1, +transportSegment) · 5761473d… (wave-3.12-pass-2, epoch→germinatedAtEpoch) · 2a7b14d8… (wave-3.12-pass-3, +Scope, +orbit) · 5d31e5b9… (release 0.5.2, +agreement)\nEither the algorithm drifted, or the root''s bytes moved without adding its pin here. A new root revision adds its digest in the SAME commit as the bytes and the sidecar — never by widening this list to make a run pass.', left(d,16);
+      RAISE EXCEPTION E's65 FAIL (1): v3.12 core (30/31/32 shapes) digest %… is not a KNOWN v3.12 pin.\n  known: 6e38f7bb… (FINAL, published) · 47d24485… (wave-3.12-pass-1, +transportSegment) · 5761473d… (wave-3.12-pass-2, epoch→germinatedAtEpoch) · 2a7b14d8… (wave-3.12-pass-3, +Scope, +orbit) · 5d31e5b9… (release 0.5.2, +agreement) · 1db628f5… (release 0.5.3, +Decision)\nEither the algorithm drifted, or the root''s bytes moved without adding its pin here. A new root revision adds its digest in the SAME commit as the bytes and the sidecar — never by widening this list to make a run pass.', left(d,16);
     END IF;
   ELSE
-    RAISE EXCEPTION 's65 FAIL (1): loaded core carries % NodeShapes — no founding arithmetic (27 v3.11 / 30 v3.12 / 31 v3.12 pass-3); the root is not one this gate knows', n;
+    RAISE EXCEPTION 's65 FAIL (1): loaded core carries % NodeShapes — no founding arithmetic (27 v3.11 / 30 v3.12 / 31 v3.12 pass-3 / 32 release 0.5.3); the root is not one this gate knows', n;
   END IF;
 END $$;
 
@@ -177,9 +180,10 @@ BEGIN
         OR (ns = 30 AND dp = 95)      -- v3.12 wave-3.12-pass-1   (structural 47d24485…)
         OR (ns = 30 AND dp = 96)      -- v3.12 wave-3.12-pass-2   (structural 5761473d…, +germinatedAtEpoch declaration; the retired ckp:epoch declaration stays for Epoch)
         OR (ns = 31 AND dp = 102)     -- v3.12 wave-3.12-pass-3   (structural 2a7b14d8…, +ScopeShape; +includesKernel, orbit×4, tauImplicitMillis)
-        OR (ns = 31 AND dp = 103) )   -- v3.12 at release 0.5.2   (structural 5d31e5b9…, +agreement)
+        OR (ns = 31 AND dp = 103)     -- v3.12 at release 0.5.2   (structural 5d31e5b9…, +agreement)
+        OR (ns = 32 AND dp = 113) )   -- v3.12 at release 0.5.3   (structural 1db628f5…, +DecisionShape and its ten properties)
   THEN
-    RAISE EXCEPTION 's65 FAIL (5): core arithmetic %/% matches no known founding pair (27/80 v3.11 · 30/94 v3.12 FINAL · 30/95 pass-1 · 30/96 pass-2 · 31/102 pass-3 · 31/103 release 0.5.2) — methods: asserted sh:NodeShape typing · asserted owl/rdf property declarations', ns, dp; END IF;
+    RAISE EXCEPTION 's65 FAIL (5): core arithmetic %/% matches no known founding pair (27/80 v3.11 · 30/94 v3.12 FINAL · 30/95 pass-1 · 30/96 pass-2 · 31/102 pass-3 · 31/103 release 0.5.2 · 32/113 release 0.5.3) — methods: asserted sh:NodeShape typing · asserted owl/rdf property declarations', ns, dp; END IF;
   IF NOT (g ? 'propertyShapes') THEN
     RAISE EXCEPTION 's65 FAIL (5): propertyShapes instrument missing — a count without its method is not a number'; END IF;
 END $$;

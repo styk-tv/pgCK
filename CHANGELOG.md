@@ -3,6 +3,40 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.5.3 — in progress
+
+**A workspace remembers what was decided**
+
+- `decision.record` stores a decision with its reason, its topic and the chat it came from. `decision.recall`
+  finds it again from any chat of that repo, by topic, by words or by state.
+- The door says how it was agreed: `self-agreed`, `user-reported` (an agent quotes you) or `user-confirmed`.
+  Only a person's own login gives the last one.
+- A topic has one current decision. A second one is refused with `topic_decided` and shows the first. The
+  same words again are not a conflict: they answer `ok` with the same id.
+- A decision follows the kernel's agreement rule, and `kernel.vote` answers it. What you confirmed stays in
+  force until you agree to replace it. An agent can ask for you with `ask`.
+- `authority.mine` has a `memory` part: how many decisions there are, the latest three, and what waits for
+  you.
+
+**Faster**
+
+- Creating a kernel no longer slows down as the store grows, and five new repos at once are ready in under a
+  second instead of eight. Every other write is faster for the same reason.
+- While kernels are being created, everyone else is answered.
+
+**Fixed**
+
+- A new kernel no longer reports drift on a door that was restarted before its first connection.
+- `created: now` was lost when a tool opened several connections at once.
+- An adopted module's short field names work in the next call, not only after another write.
+- The message envelope (`action`, `timestamp`) is no longer stored in every record.
+
+**Law:** `ckp:Decision`. After the upgrade run `CALL ckp.boot()` to load it. Until then recording a decision
+is refused with `law_without_decisions`.
+
+**Tests:** s98, and three more checks in `just test-door`.
+
+
 ## 0.5.2 — 2026-12-29
 
 **A new workspace needs no setup**

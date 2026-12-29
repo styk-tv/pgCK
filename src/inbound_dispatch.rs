@@ -15,7 +15,7 @@
 
 use pgrx::bgworkers::BackgroundWorker;
 use pgrx::spi::Spi;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
 /// One inbound governed action awaiting dispatch on the bgworker thread.
@@ -78,10 +78,15 @@ pub fn enqueue_arrival(arrival: Arrival) {
     }
 }
 
-fn take_arrivals() -> Vec<Arrival> {
+fn next_arrival() -> Option<Arrival> {
+    arrivals().lock().ok()?.pop_front()
+}
+
+/// Everyone whose arrival is still queued.
+fn arriving() -> HashSet<String> {
     arrivals()
         .lock()
-        .map(|mut q| q.drain(..).collect())
+        .map(|q| q.iter().map(|a| a.sub.clone()).collect())
         .unwrap_or_default()
 }
 
@@ -145,29 +150,64 @@ fn take_all() -> Vec<InboundAction> {
 /// transaction; the typed result (or a structured `ok:false` on error, so the
 /// client's Trace-Id correlation still resolves) is queued for publish.
 ///
-/// The messages are taken first and the arrivals second. An arrival is queued before its
-/// connection can send, so every message in hand has its arrival in hand too, and a new
-/// workspace's first call finds its kernel.
+/// One arrival is handled at a time, and everyone who is not still waiting for their own is
+/// answered in between: creating a kernel takes a moment, and five new workspaces at once
+/// must not make each other wait. The messages are taken first and the waiting arrivals read
+/// second. An arrival is queued before its connection can send, so a new workspace's first
+/// call always finds its kernel.
 ///
 /// `kernels_changed` runs after a kernel was created and before anyone is told, so whoever
 /// hears of the new kernel can log in to it at once.
 pub fn drain_and_dispatch(kernels_changed: impl Fn()) {
-    let actions = take_all();
-    let mut created = false;
-    for arrival in take_arrivals() {
-        created |= arrive(&arrival);
+    let mut held = Vec::new();
+    // Bounded, so a steady stream of arrivals cannot keep the rest of the tick from running.
+    // Whoever is still waiting at the end goes first next time.
+    let rounds = arriving().len();
+    for round in 0..=rounds {
+        held.extend(take_all());
+        let (ready, rest) = split_ready(held, &arriving());
+        held = rest;
+        for action in ready {
+            answer(&action, &kernels_changed);
+        }
+        if round < rounds {
+            if let Some(arrival) = next_arrival() {
+                if arrive(&arrival) {
+                    kernels_changed();
+                }
+            }
+        }
     }
-    if created {
+    put_back(held);
+}
+
+/// The messages that can be answered now, and the ones whose sender's own arrival is still
+/// queued. Both keep their order.
+fn split_ready(
+    actions: Vec<InboundAction>,
+    arriving: &HashSet<String>,
+) -> (Vec<InboundAction>, Vec<InboundAction>) {
+    actions.into_iter().partition(|a| {
+        !a.identity
+            .as_ref()
+            .is_some_and(|sub| arriving.contains(sub))
+    })
+}
+
+fn put_back(actions: Vec<InboundAction>) {
+    if let Ok(mut q) = queue().lock() {
+        for action in actions.into_iter().rev() {
+            q.push_front(action);
+        }
+    }
+}
+
+fn answer(action: &InboundAction, kernels_changed: &impl Fn()) {
+    let result = dispatch_one(action);
+    if action.verb == "kernel.germinate" {
         kernels_changed();
     }
-    for action in actions {
-        let result = dispatch_one(&action);
-        if action.verb == "kernel.germinate" {
-            kernels_changed();
-        }
-        let _ =
-            crate::nats_client::publish(&action.result_subject, result.as_bytes(), &action.headers);
-    }
+    let _ = crate::nats_client::publish(&action.result_subject, result.as_bytes(), &action.headers);
 }
 
 fn dispatch_one(action: &InboundAction) -> String {
@@ -229,5 +269,39 @@ fn dispatch_one(action: &InboundAction) -> String {
             r#"{{"ok":false,"error":"dispatch failed: {}"}}"#,
             e.to_string().replace('"', "'")
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn action(sub: Option<&str>, verb: &str) -> InboundAction {
+        InboundAction {
+            kernel: "k".into(),
+            verb: verb.into(),
+            payload: Vec::new(),
+            result_subject: String::new(),
+            headers: Vec::new(),
+            identity: sub.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn only_those_still_arriving_wait_and_order_is_kept() {
+        let arriving = HashSet::from(["new".to_string()]);
+        let (ready, rest) = split_ready(
+            vec![
+                action(Some("new"), "a"),
+                action(Some("known"), "b"),
+                action(None, "c"),
+                action(Some("new"), "d"),
+                action(Some("known"), "e"),
+            ],
+            &arriving,
+        );
+        let verbs = |v: &[InboundAction]| v.iter().map(|a| a.verb.clone()).collect::<Vec<_>>();
+        assert_eq!(verbs(&ready), ["b", "c", "e"]);
+        assert_eq!(verbs(&rest), ["a", "d"]);
     }
 }

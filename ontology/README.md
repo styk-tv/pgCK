@@ -33,8 +33,8 @@ affordance properties: 30 NodeShapes = 27 + 3.
 
 | Path | Role | Digest (sha256) |
 |---|---|---|
-| `v3.12/core.ttl` | **the root — the `ckp.boot()` default**: 31 NodeShapes, 103 declared properties. Latest change: `ckp:agreement` on `ckp:Kernel` (release 0.5.2), who must agree before a governed change takes effect | `34bf8f525d35e1cf50ad83ee1d4956580c8c7fd5eaa25379ecc18b5b40091479` |
-| `v3.12/core.ttl.wave-3.12-v0.5.2.sha256` | **the current digest sidecar**. The sidecars of earlier revisions stay beside it as history and fail by design | — |
+| `v3.12/core.ttl` | **the root — the `ckp.boot()` default**: 32 NodeShapes, 113 declared properties. Latest change: `ckp:Decision` (release 0.5.3), what a workspace remembers | `b61d3d9cdacb3b7aec58e04b39693d32a3b9553b89ca304a359d2506d75e0700` |
+| `v3.12/core.ttl.wave-3.12-v0.5.3.sha256` | **the current digest sidecar**. The sidecars of earlier revisions stay beside it as history and fail by design | — |
 | `v3.12/modules/wave.ttl` | the wave module, v3.12 shelf (Finding requires `rdfs:label`; ruled-at-pass retyped) | `ad887db28c6e0ea04c7cbd835c40dc5441f073be988475a9634c76e9131db727` |
 | `v3.11/modules/recon.ttl` | the recon reference spore, namespace-corrected re-issue (cut in wave-v3.12; the namespace tracks the LINE) | `b2b11f1b76e22f7bfac10be3eba7b5104ff0d5d0a1d92147ec3dc392f1475d7d` |
 | `v3.12/modules/recon.ttl` | **superseded** (wrong-namespace original) — retained ONLY because sealed Adoptions cite it and composition fails closed on an absent adopted graph | `6a7c199e7ad19580…` (sidecar `-superseded`) |

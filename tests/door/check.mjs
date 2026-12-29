@@ -146,10 +146,12 @@ await check('its second tool is the same voice in the same kernel', async () => 
   must(r.kernel?.created === 'earlier' && r.you.voice === `kernel:${K}`, r);
 });
 await check('connecting again creates nothing', async () => {
+  const kernel = async () => JSON.stringify((await one.call(K, 'instance.get', { id: `urn:ckp:${K}/kernel` })).instance);
+  const was = await kernel();
   one.close();
   one = await connect(bot(ann, K, 'claude', `check/${K}`));
-  const r = await one.call(K, 'authority.mine');
-  must(r.kernel?.created === 'earlier' && !r.kernel.error, r.kernel);
+  const is = await kernel();
+  must(is?.includes('core#Kernel') && is === was, `${was} then ${is}`);
 });
 await check('it can change its kernel in one call', async () => {
   const r = await one.call(K, 'kernel.propose_change', klass(K, 'Note'));
@@ -206,6 +208,44 @@ await check('human: only the person settles it, over a connection of their own',
   must(JSON.stringify(seen).includes('add_class'), seen);
   const v = await me.call(h, 'kernel.vote', { about: p.proposal_iri, value: 'approve' });
   must(v.ok && v.state === 'applied', v);
+});
+await check('a workspace remembers a decision, and its next chat is told', async () => {
+  const k = `mem-${run}`, about = { topic: 'wire-format', decision: 'JSON on the wire', reason: 'every tool reads it' };
+  const a = await connect(bot(ann, k, 'claude', `check/${k}`));
+  const d = await a.call(k, 'decision.record', { ...about, thread: 't-1', threadName: 'schema', tool: 'claude' });
+  must(d.ok && d.decision.state === 'settled' && d.decision.basis === 'self-agreed', d);
+  const again = await a.call(k, 'decision.record', about);
+  must(again.ok && again.already === true && again.id === d.id, again);
+  const b = await connect(bot(ann, k, 'codex', `check/${k}`));
+  const { memory } = await b.call(k, 'authority.mine');
+  must(memory.settled === 1 && memory.latest[0].id === d.id && memory.latest[0].threadName === 'schema', memory);
+  const no = await b.call(k, 'decision.record', { ...about, decision: 'XML' });
+  must(no.error === 'topic_decided' && no.current.id === d.id && no.current.reason === about.reason, no);
+  const said = await b.call(k, 'decision.record', { ...about, decision: 'CBOR', quote: 'make it CBOR', replaces: d.id });
+  must(said.decision.state === 'settled' && said.decision.basis === 'user-reported', said);
+});
+await check('only the person\'s own connection makes it confirmed', async () => {
+  const k = `mem-${run}`;
+  me.close(); me = await connect(person(ann));
+  const a = await connect(bot(ann, k, 'claude', `check/${k}`));
+  const q = await a.call(k, 'decision.record', { topic: 'rename', decision: 'Rename it', reason: 'clearer', ask: true, basis: 'user-confirmed' });
+  must(q.decision.state === 'waiting' && q.agreement.waitingFor.join() === 'person', q);
+  must((await a.call(k, 'kernel.vote', { about: q.id, value: 'approve' })).decision.state === 'waiting', 'a bot confirmed for the person');
+  const v = await me.call(k, 'kernel.vote', { about: q.id, value: 'approve' });
+  must(v.ok && v.decision.state === 'settled' && v.decision.basis === 'user-confirmed', v);
+  const r = await a.call(k, 'decision.recall', { find: 'rename' });
+  must(r.decisions.length === 1 && r.decisions[0].basis === 'user-confirmed', r);
+});
+await check('five new workspaces at once do not make anyone else wait', async () => {
+  const t = Date.now(), took = (p) => p.then((r) => { must(r.kernel.exists, r); return Date.now() - t; });
+  const five = Promise.all([1, 2, 3, 4, 5].map((n) => {
+    const k = `five${n}-${run}`;
+    return took(connect(bot(ann, k, 'claude', `check/${k}`)).then((c) => c.call(k, 'authority.mine')));
+  }));
+  await sleep(150);                                   // all five have arrived by now
+  const known = await took(one.call(K, 'authority.mine')), made = (await five).sort((x, y) => x - y);
+  console.log(`        ready after ${made.join(', ')} ms; a known workspace asking at 150 ms was answered at ${known} ms`);
+  must(known < made[4], `the known workspace waited for all five: ${known} ms`);
 });
 await check('a realm bot\'s kernel is created the same way', async () => {
   const k = `realm-${run}`;

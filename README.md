@@ -13,7 +13,7 @@
 This is the **Concept Kernel Protocol** (CKP, v3.12 wave). The root ontology ships **in this repository** at [`ontology/v3.12/core.ttl`](ontology/v3.12/core.ttl), pinned by a per-revision `.sha256` sidecar beside it — so the law a release enforces is a file you can hash yourself:
 
 ```sh
-cd ontology/v3.12 && shasum -a 256 -c core.ttl.wave-3.12-v0.5.2.sha256   # OK
+cd ontology/v3.12 && shasum -a 256 -c core.ttl.wave-3.12-v0.5.3.sha256   # OK
 ```
 
 > **The wire IRIs are the `v3.11` namespace**, and deliberately so — the v3.12 wave revises the law without renaming it, so a client's IRIs keep working across the wave. Always write full IRIs; the namespace is `https://conceptkernel.org/ontology/v3.11/core#`.
