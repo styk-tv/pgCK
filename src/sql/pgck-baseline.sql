@@ -4637,11 +4637,16 @@ AS $function$ SELECT ckp._storage(true) $function$
 
 -- 0.6.0 — what each kernel takes is measured on disk graph by graph, half of what surface.check
 -- cost on a door with 2,000 graphs, and a long list in every reply. It is given to who asks for it.
+-- 0.6.0 — join_collapse_limit: pgrdf.sparql sets it to 1 and leaves it so for the rest of the
+-- transaction. PostgreSQL then joins in the order a query is written, and orphan_partitions went through
+-- all graphs once for each graph: 290 ms with 3,000 of them. These are PostgreSQL's own values.
 CREATE OR REPLACE FUNCTION ckp._storage(p_per_kernel boolean)
  RETURNS jsonb
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET join_collapse_limit TO '8'
+ SET from_collapse_limit TO '8'
 AS $function$
 DECLARE v_fresh jsonb; v_orph int; v_scratch int; v_graphs int; v_perk jsonb;
 BEGIN

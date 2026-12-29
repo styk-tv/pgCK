@@ -1158,6 +1158,8 @@ CREATE OR REPLACE FUNCTION ckp._storage(p_per_kernel boolean)
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET join_collapse_limit TO '8'
+ SET from_collapse_limit TO '8'
 AS $function$
 DECLARE v_fresh jsonb; v_orph int; v_scratch int; v_graphs int; v_perk jsonb;
 BEGIN

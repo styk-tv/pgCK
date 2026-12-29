@@ -22,6 +22,7 @@ All notable changes to `pgCK` are logged here.
 - A record takes two checks instead of three or more: one by its kernel's rules, and one by the law for its ledger entry
   and all its proofs together. A refusal still names the one that failed.
 - A change of a type takes less than half the time. It refreshed the statistics of the whole store seven times.
+- `surface.check` no longer goes through the list of all graphs once for each graph, 0.3 s with 3,000 of them.
 - `surface.check` no longer measures what each kernel takes on disk, which was half of its time and most of its reply.
   `{"perKernel": true}` adds it, as `storage.perKernel`.
 - `surface.check` answers with the number of kernels on the door, `roster.counts`, not with all their names three times.

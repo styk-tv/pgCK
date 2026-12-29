@@ -89,4 +89,20 @@ BEGIN
   IF EXISTS (SELECT 1 FROM s107 WHERE read_all > 0 AND what <> 'every record') THEN
     RAISE EXCEPTION 's107 FAIL: a call reads every record'; END IF;
 END $$;
+-- After its first query in a transaction pgRDF has PostgreSQL join in the order a query is written.
+-- That made one question go through the list of all graphs once for every graph.
+SET enable_seqscan TO on;
+CREATE FUNCTION pg_temp.lists() RETURNS bigint LANGUAGE sql AS $$
+  SELECT sum(pg_stat_get_xact_numscans(c.oid)) FROM pg_class c
+   WHERE c.oid = 'pgrdf._pgrdf_graphs'::regclass OR c.oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = 'pgrdf._pgrdf_graphs'::regclass) $$;
+DO $$
+DECLARE v_was bigint; v_n bigint;
+BEGIN
+  PERFORM set_config('ckp.requester', 'local-kay-s107-one_a', true), set_config('ckp.project', 's107-one', true);
+  v_was := pg_temp.lists();
+  PERFORM ckp._dispatch_safe('surface.check', '{}');
+  v_n := pg_temp.lists() - v_was;
+  IF v_n > 150 THEN RAISE EXCEPTION 's107 FAIL (surface.check looks % times at the list of graphs)', v_n; END IF;
+  RAISE NOTICE 's107 PASS (surface.check looks % times at the list of graphs, not once for each)', v_n;
+END $$;
 SELECT count(pgrdf.drop_graph(pgrdf.graph_id('urn:s107:g'||n), true)) FROM generate_series(1, 200) n \g /dev/null
