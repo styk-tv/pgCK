@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS ckp.composed (
   project text PRIMARY KEY,
   made_of text NOT NULL
 );
-
+CREATE INDEX IF NOT EXISTS instances_name_idx ON ckp.instances USING hash ((body->>'@id'));
+CREATE INDEX IF NOT EXISTS instances_type_idx ON ckp.instances ((body->>'type'));
 
 CREATE OR REPLACE FUNCTION ckp._graph_marks(p_iris text[])
  RETURNS text
@@ -159,6 +160,133 @@ BEGIN
   INSERT INTO ckp.composed AS c (project, made_of) VALUES (p_project, ckp._graph_marks(v_all))
   ON CONFLICT (project) DO UPDATE SET made_of = EXCLUDED.made_of;
   RETURN v_comp;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.storage()
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE v_fresh jsonb; v_orph int; v_scratch int; v_graphs int; v_perk jsonb;
+BEGIN
+  IF to_regprocedure('pgrdf.graph_inventory()') IS NULL THEN
+    RETURN jsonb_build_object(
+      'available', false,
+      'note', 'pgrdf.graph_inventory() is absent — this engine predates v0.6.34. Storage is UNREPORTED, which is a state, not a fault.');
+  END IF;
+
+  SELECT count(*) INTO v_orph FROM pgrdf.orphan_partitions();
+
+  -- 0.4.103 (C-12) — STORAGE IS REPORTED PER KERNEL, so a busy kernel is
+  -- distinguishable from a bad one. The data was always attributable — every
+  -- kernel-owned graph is prefixed urn:ckp:<kernel>/ — the gap was a report,
+  -- not a mechanism. Graphs with no kernel prefix (core, modules, the empty
+  -- default, validation scratch) land in the 'substrate' bucket BY NAME, never
+  -- silently in somebody's column: mis-attributing shared weight to a kernel
+  -- would manufacture exactly the busy-vs-bad confusion this closes. Bytes are
+  -- the engine's per-graph partitions where present (pg_total_relation_size of
+  -- _pgrdf_quads_g<id>), and absence of a partition is 0, not an error.
+  --
+  -- 0.6.0 — the inventory is read once. It counts every graph, so it is most of what this costs.
+  WITH inv AS MATERIALIZED (SELECT * FROM pgrdf.graph_inventory())
+  SELECT (SELECT jsonb_object_agg(m, c) FROM (SELECT COALESCE(materialization,'unknown') m, count(*) c FROM inv GROUP BY 1) s),
+         (SELECT count(*) FROM inv),
+         (SELECT count(*) FROM inv WHERE iri LIKE 'urn:ckp:validate-scratch%'),
+         (SELECT jsonb_object_agg(k, jsonb_build_object('graphs', gs, 'asserted', a, 'bytes', b))
+            FROM (SELECT COALESCE(substring(g.iri from '^urn:ckp:([a-z0-9-]+)/'), 'substrate') k,
+                         count(*) gs,
+                         COALESCE(sum(inv.asserted),0) a,
+                         COALESCE(sum(pg_total_relation_size(p.oid)),0) b
+                    FROM pgrdf._pgrdf_graphs g
+                    LEFT JOIN inv ON inv.iri = g.iri
+                    LEFT JOIN pg_class p ON p.relnamespace = 'pgrdf'::regnamespace AND p.relname = '_pgrdf_quads_g'||g.graph_id
+                   GROUP BY 1) t)
+    INTO v_fresh, v_graphs, v_scratch, v_perk;
+
+  RETURN jsonb_build_object(
+    'available', true,
+    'bytes', pg_database_size(current_database()),
+    'pretty', pg_size_pretty(pg_database_size(current_database())),
+    'graphs', COALESCE(v_graphs,0),
+    'materialization', COALESCE(v_fresh,'{}'::jsonb),
+    'perKernel', COALESCE(v_perk,'{}'::jsonb),
+    'orphanPartitions', v_orph,
+    'scratchGraphs', v_scratch,
+    'note', 'materialization states are pgRDF''s vocabulary, adopted rather than re-minted: '
+            '`never` and `unknown` are STATES, only `stale` is a warning, and orphanPartitions '
+            'warns only when non-zero. scratchGraphs counts validation leftovers — if that '
+            'number grows without validations being run, a schedule is leaking, not a user.');
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._dispatch_safe(p_verb text, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE
+  v_out jsonb;
+BEGIN
+  v_out := ckp.dispatch(p_verb, p_payload);
+  RETURN v_out;
+EXCEPTION
+  WHEN OTHERS THEN
+    -- The refusal is the RESULT. Carry the clause the gate named, plus SQLSTATE
+    -- so a caller can tell a shape refusal from a transport fault, and keep the
+    -- verb so a Trace-Id correlation still resolves. Never re-raise: re-raising
+    -- is what killed the worker.
+    --
+    -- 0.4.71 — RESET THE ENGINE'S TERM CACHE after the aborted subtransaction.
+    -- Any term FIRST-interned inside the abort is poisoned: it stores but SHACL
+    -- cannot see it, so a caller's RETRY reusing the same fresh IRIs refuses
+    -- with "MinCount not satisfied" on a field its body demonstrably carries.
+    -- Measured three times on this wave (s56's flake class, s64's build, and
+    -- pgck's own reconciliation seal taking three attempts); the suites carry
+    -- per-file resets, but door callers had no protection until here — the
+    -- catch block is the one place that KNOWS an abort just happened. Guarded:
+    -- engines without the remedy skip silently, and a reset failure must never
+    -- eat the refusal we owe the caller.
+    BEGIN
+      IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN
+        PERFORM pgrdf.shmem_reset();
+      END IF;
+    EXCEPTION WHEN OTHERS THEN NULL;
+    END;
+    RETURN jsonb_build_object(
+      'ok',      false,
+      'refused', true,
+      'verb',    p_verb,
+      'sqlstate', SQLSTATE,
+      'error',   SQLERRM
+    ) || jsonb_strip_nulls(jsonb_build_object('hint', ckp._raised_hint(SQLERRM)));
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION ckp.orbit_tick()
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE v_q int; v_d jsonb; v_prev text := current_setting('ckp.requester', true);
+BEGIN
+  -- The bgworker's one call per tick: detect crossings, drain fairly. The
+  -- tick names its service identity (0.4.64) for the seals the DRAFT-only
+  -- work produces, and restores whatever the session carried.
+  IF COALESCE(NULLIF(trim(v_prev), ''), '') = '' THEN
+    PERFORM set_config('ckp.requester', 'svc:orbit-tick', true);
+  END IF;
+  v_q := ckp.orbit_enqueue();
+  v_d := ckp.orbit_drain(4);
+  PERFORM set_config('ckp.requester', COALESCE(v_prev, ''), true);
+  RETURN jsonb_build_object('enqueued', v_q) || v_d;
 END;
 $function$
 ;
@@ -664,6 +792,19 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp.dispatch(p_verb text, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET jit TO 'off'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+BEGIN
+  RETURN ckp._refusal_envelope(COALESCE(ckp._enter(p_verb), ckp._dispatch_route(p_verb, p_payload)));
+END;
+$function$;
+
 CREATE OR REPLACE FUNCTION ckp.explain(p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -690,6 +831,103 @@ BEGIN
   END;
   RETURN jsonb_build_object('ok', true, 'id', v_id, 'materialization', v_mat,
                             'derivation_chain', 'deferred (engine ask #1)');
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.materialize_drain_once()
+ RETURNS integer
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE j record; giri text; wm bigint;
+BEGIN
+  SELECT concept, scope, formula, epoch INTO j
+  FROM ckp.materialize_job ORDER BY enqueued_at LIMIT 1 FOR UPDATE SKIP LOCKED;
+  IF NOT FOUND THEN RETURN 0; END IF;
+  wm   := ckp._source_watermark(j.scope);
+  giri := ckp._epsilon_materialize(j.concept, j.scope, j.formula, j.epoch);
+  PERFORM ckp._phenotype_publish(j.concept, giri, j.epoch, wm, now()+interval '1 hour');
+  DELETE FROM ckp.materialize_job WHERE concept = j.concept;
+  RETURN 1;
+END $function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.arrive(p_sub text, p_kind text, p_person text, p_kernel text, p_repository text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET jit TO 'off'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE
+  C          text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_known    text;
+  v_conflict jsonb;
+  v_created  boolean := false;
+  v_error    text;
+  v_res      jsonb;
+  v_me       text := ckp._identity(p_sub);
+  v_session  text := 'urn:ckp:participant:'||p_sub;
+BEGIN
+  IF p_kernel IS NOT NULL AND p_repository IS NOT NULL THEN
+    SELECT a.repository INTO v_known FROM ckp.arrivals a
+     WHERE a.kernel = p_kernel AND a.repository IS NOT NULL AND a.conflict IS NULL
+     ORDER BY a.first_seen LIMIT 1;
+    IF v_known <> p_repository THEN
+      v_conflict := jsonb_build_object('repository', v_known, 'use', ckp._slug(p_repository));
+    END IF;
+  END IF;
+
+  -- All sessions of a workspace share its row. One that uses a taken name gets its own, under
+  -- the full name with the "_", which no identity has.
+  INSERT INTO ckp.arrivals AS a (participant, kind, person, kernel, repository, conflict)
+  VALUES (CASE WHEN v_conflict IS NOT NULL AND v_me <> p_sub THEN v_session ELSE ckp._participant(v_me) END,
+          p_kind, ckp._participant(p_person), p_kernel, p_repository, v_conflict)
+  ON CONFLICT (participant) DO UPDATE SET
+    kind = EXCLUDED.kind, person = EXCLUDED.person, kernel = EXCLUDED.kernel,
+    repository = COALESCE(EXCLUDED.repository, a.repository), conflict = EXCLUDED.conflict,
+    created = false, error = NULL, last_seen = now();
+  IF v_conflict IS NULL AND v_me <> p_sub THEN
+    DELETE FROM ckp.arrivals WHERE participant = v_session;
+    IF p_kind = 'bot' AND p_kernel IS NOT NULL THEN   -- 0.5.8
+      INSERT INTO ckp.chats (chat, workspace, session, person)
+      VALUES (p_sub, p_kernel, substring(p_sub from length(v_me) + 2), ckp._participant(p_person))
+      ON CONFLICT (chat) DO UPDATE SET workspace = EXCLUDED.workspace, person = EXCLUDED.person, last_seen = now();
+    END IF;
+  END IF;
+
+  IF p_kind = 'bot' AND p_kernel IS NOT NULL AND v_conflict IS NULL
+     AND NOT EXISTS (SELECT 1 FROM ckp.instances
+                      WHERE body->>'@id' = 'urn:ckp:'||p_kernel||'/kernel' AND body->>'type' = C||'Kernel') THEN
+    BEGIN
+      PERFORM set_config('ckp.requester', v_me, true);
+      PERFORM set_config('ckp.connection', p_sub, true);
+      PERFORM set_config('ckp.project', p_kernel, true);
+      IF pgrdf.graph_id('urn:ckp:'||p_kernel||'/kernel/ck') IS NOT NULL
+         AND EXISTS (SELECT 1 FROM pgrdf.sparql(format(
+               'SELECT ?s WHERE { GRAPH <urn:ckp:%s/kernel/ck> { ?s ?p ?o } } LIMIT 1', p_kernel))) THEN
+        -- Germination clears this graph. Someone filled it from inside the database, so
+        -- replacing it is their decision, not a side effect of connecting.
+        v_error := format('kernel graph %s already holds data that was loaded directly into the database. Germinate it explicitly with kernel.germinate to replace that data.', p_kernel);
+      ELSE
+        v_res := ckp.germinate_kernel(p_kernel, p_kernel, NULL, 'bot');
+        v_created := COALESCE((v_res->>'ok')::boolean, false);
+        IF NOT v_created THEN v_error := v_res->>'error'; END IF;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_created := false;
+      v_error := SQLERRM;
+      IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+    END;
+    UPDATE ckp.arrivals SET created = v_created, error = v_error WHERE participant = ckp._participant(v_me);
+  END IF;
+
+  RETURN jsonb_strip_nulls(jsonb_build_object('kind', p_kind, 'kernel', p_kernel,
+    'created', v_created, 'conflict', v_conflict, 'error', v_error));
 END;
 $function$
 ;

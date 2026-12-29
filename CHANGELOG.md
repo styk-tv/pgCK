@@ -16,6 +16,9 @@ All notable changes to `pgCK` are logged here.
 - The graph a record is judged by, which joins the law, the kernel's own rules and its adopted modules, is made again only
   when one of them changed. Until now it was made for every record and for many a question. A change is seen in what the
   graphs say, so also when somebody loads or edits one past the door.
+- What a call costs no longer grows with the door. A record is found by an index instead of reading all of them, and
+  a question about one graph no longer opens every graph there is. On a door with 2,000 graphs a claim takes less than
+  half the time it took once the worker had been running for a while, and `wave.status` a tenth.
 
 **Smaller**
 

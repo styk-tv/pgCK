@@ -359,6 +359,10 @@ CREATE INDEX IF NOT EXISTS instances_way_idx ON ckp.instances ((body->>'https://
 CREATE INDEX IF NOT EXISTS instances_wave_idx ON ckp.instances ((body->>'@id')) WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/wave#Wave';
 CREATE INDEX IF NOT EXISTS instances_in_wave_idx ON ckp.instances ((body->>'https://conceptkernel.org/ontology/v3.11/core#inWave')) WHERE body->>'https://conceptkernel.org/ontology/v3.11/core#inWave' IS NOT NULL;
 CREATE INDEX IF NOT EXISTS instances_seat_chat_idx ON ckp.instances ((body->>'https://conceptkernel.org/ontology/v3.11/core#seatChat')) WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Seat';
+-- 0.6.0 — a record is found by its name, and records of one kind by their kind. Until now both read
+-- every record, several times per call. The name is a hash, because an ordinary index refuses a long one.
+CREATE INDEX IF NOT EXISTS instances_name_idx ON ckp.instances USING hash ((body->>'@id'));
+CREATE INDEX IF NOT EXISTS instances_type_idx ON ckp.instances ((body->>'type'));
 
 -- 0.5.6 — the ledger is asked which record came first, and by whom a record was proved.
 CREATE INDEX IF NOT EXISTS ledger_instance_idx ON ckp.ledger (instance_id, seq);
@@ -4623,11 +4627,7 @@ BEGIN
       'note', 'pgrdf.graph_inventory() is absent — this engine predates v0.6.34. Storage is UNREPORTED, which is a state, not a fault.');
   END IF;
 
-  SELECT jsonb_object_agg(m, c), sum(c) INTO v_fresh, v_graphs
-    FROM (SELECT COALESCE(materialization,'unknown') m, count(*) c FROM pgrdf.graph_inventory() GROUP BY 1) t;
-
   SELECT count(*) INTO v_orph FROM pgrdf.orphan_partitions();
-  SELECT count(*) INTO v_scratch FROM pgrdf.graph_inventory() WHERE iri LIKE 'urn:ckp:validate-scratch%';
 
   -- 0.4.103 (C-12) — STORAGE IS REPORTED PER KERNEL, so a busy kernel is
   -- distinguishable from a bad one. The data was always attributable — every
@@ -4638,17 +4638,22 @@ BEGIN
   -- would manufacture exactly the busy-vs-bad confusion this closes. Bytes are
   -- the engine's per-graph partitions where present (pg_total_relation_size of
   -- _pgrdf_quads_g<id>), and absence of a partition is 0, not an error.
-  SELECT jsonb_object_agg(k, jsonb_build_object('graphs', gs, 'asserted', a, 'bytes', b))
-    INTO v_perk
-    FROM (SELECT COALESCE(substring(g.iri from '^urn:ckp:([a-z0-9-]+)/'), 'substrate') k,
-                 count(*) gs,
-                 COALESCE(sum(inv.asserted),0) a,
-                 COALESCE(sum(CASE WHEN to_regclass('pgrdf._pgrdf_quads_g'||g.graph_id) IS NOT NULL
-                                   THEN pg_total_relation_size('pgrdf._pgrdf_quads_g'||g.graph_id)
-                                   ELSE 0 END),0) b
-            FROM pgrdf._pgrdf_graphs g
-            LEFT JOIN pgrdf.graph_inventory() inv ON inv.iri = g.iri
-           GROUP BY 1) t;
+  --
+  -- 0.6.0 — the inventory is read once. It counts every graph, so it is most of what this costs.
+  WITH inv AS MATERIALIZED (SELECT * FROM pgrdf.graph_inventory())
+  SELECT (SELECT jsonb_object_agg(m, c) FROM (SELECT COALESCE(materialization,'unknown') m, count(*) c FROM inv GROUP BY 1) s),
+         (SELECT count(*) FROM inv),
+         (SELECT count(*) FROM inv WHERE iri LIKE 'urn:ckp:validate-scratch%'),
+         (SELECT jsonb_object_agg(k, jsonb_build_object('graphs', gs, 'asserted', a, 'bytes', b))
+            FROM (SELECT COALESCE(substring(g.iri from '^urn:ckp:([a-z0-9-]+)/'), 'substrate') k,
+                         count(*) gs,
+                         COALESCE(sum(inv.asserted),0) a,
+                         COALESCE(sum(pg_total_relation_size(p.oid)),0) b
+                    FROM pgrdf._pgrdf_graphs g
+                    LEFT JOIN inv ON inv.iri = g.iri
+                    LEFT JOIN pg_class p ON p.relnamespace = 'pgrdf'::regnamespace AND p.relname = '_pgrdf_quads_g'||g.graph_id
+                   GROUP BY 1) t)
+    INTO v_fresh, v_graphs, v_scratch, v_perk;
 
   RETURN jsonb_build_object(
     'available', true,
@@ -5172,6 +5177,7 @@ CREATE OR REPLACE FUNCTION ckp._dispatch_safe(p_verb text, p_payload jsonb)
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
 DECLARE
   v_out jsonb;
@@ -5526,6 +5532,7 @@ CREATE OR REPLACE FUNCTION ckp.orbit_tick()
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
 DECLARE v_q int; v_d jsonb; v_prev text := current_setting('ckp.requester', true);
 BEGIN
@@ -6711,12 +6718,17 @@ $function$;
 
 -- No JIT behind the door: the planner overrates queries over functions that return sets, and
 -- compiling one then takes hundreds of milliseconds where running it takes a few.
+-- 0.6.0 — plan_cache_mode: PostgreSQL makes a plan for the graph that is asked for. Left to itself
+-- it changes to a plan for any graph at the sixth use of a kept query, and that one opens every
+-- graph of the door. The worker is one long session, so with 2,000 graphs each claim took 330 ms
+-- more. Set on every way in from the worker: dispatch, _dispatch_safe, arrive and the upkeep.
 CREATE OR REPLACE FUNCTION ckp.dispatch(p_verb text, p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET jit TO 'off'
+ SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
 BEGIN
   RETURN ckp._refusal_envelope(COALESCE(ckp._enter(p_verb), ckp._dispatch_route(p_verb, p_payload)));
@@ -6853,6 +6865,7 @@ CREATE OR REPLACE FUNCTION ckp.materialize_drain_once()
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
 DECLARE j record; giri text; wm bigint;
 BEGIN
@@ -9499,6 +9512,7 @@ CREATE OR REPLACE FUNCTION ckp.arrive(p_sub text, p_kind text, p_person text, p_
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET jit TO 'off'
+ SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
 DECLARE
   C          text := 'https://conceptkernel.org/ontology/v3.11/core#';

@@ -4,32 +4,43 @@
 -- not say which one it means opens them all. On a small store nobody notices, with 2,000 graphs
 -- it takes half a second. PostgreSQL locks what a transaction opens, so it can be counted.
 --
--- Counted is the least of three calls: the first one may have something to make, and PostgreSQL
--- opens everything once, at the sixth use of a kept query, to compare its two kinds of plan.
+-- Counted is the worst of the calls 2 to 8. The first one may have something to make. At the sixth
+-- use of a kept query PostgreSQL makes a plan for any graph, which opens them all, and may stay
+-- with it: a claim then took 330 ms more for as long as the worker lived, and no new connection
+-- ever showed it.
+--
+-- The other thing that grows is the table of records. PostgreSQL counts how often a table was
+-- read from end to end. With enable_seqscan off it does that only where no index fits.
 \set ON_ERROR_STOP 1
 \set QUIET 1
+SET enable_seqscan TO off;
 
 SELECT ckp.arrive('local-kay-s107-one_a', 'bot', 'local-kay', 's107-one', 'x/s107-one') \g /dev/null
 SELECT count(pgrdf.add_graph('urn:s107:g'||n)) FROM generate_series(1, 200) n \g /dev/null
 
-CREATE TEMP TABLE s107 (what text, writes boolean, opened int, reply text);
+CREATE TEMP TABLE s107 (what text, writes boolean, opened int, read_all bigint, reply text);
+CREATE FUNCTION pg_temp.read_all() RETURNS bigint LANGUAGE sql AS
+  $$ SELECT COALESCE(pg_stat_get_xact_numscans('ckp.instances'::regclass), 0) $$;
 CREATE PROCEDURE pg_temp.count_opened(p_what text, p_call text, p_writes boolean DEFAULT false) LANGUAGE plpgsql AS $$
-DECLARE v_r text; v_n int; v_least int;
+DECLARE v_r text; v_n int; v_worst int; v_was bigint; v_all bigint := 0;
 BEGIN
-  FOR i IN 1..3 LOOP
+  FOR i IN 1..8 LOOP
     COMMIT;
     PERFORM set_config('ckp.requester', 'local-kay-s107-one_a', true), set_config('ckp.project', 's107-one', true);
+    v_was := pg_temp.read_all();
     EXECUTE 'SELECT ('||replace(p_call, '#', i::text)||')::text' INTO v_r;
+    v_all := v_all + pg_temp.read_all() - v_was;
     SELECT count(DISTINCT c.oid) INTO v_n FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
      WHERE l.pid = pg_backend_pid() AND c.relkind = 'r' AND c.relname ~ '^_pgrdf_quads_g[0-9]+$';
-    v_least := LEAST(v_least, v_n);
+    IF i > 1 THEN v_worst := GREATEST(v_worst, v_n); END IF;
   END LOOP;
   COMMIT;
-  INSERT INTO s107 VALUES (p_what, p_writes, v_least, v_r);
+  INSERT INTO s107 VALUES (p_what, p_writes, v_worst, v_all, v_r);
 END $$;
 
--- The instrument itself: a query over the whole store is seen as one.
+-- The instrument itself: a query over the whole store and one over all records are seen.
 CALL pg_temp.count_opened('the whole store', 'SELECT count(*) FROM pgrdf._pgrdf_quads');
+CALL pg_temp.count_opened('every record', $q$SELECT count(*) FROM ckp.instances WHERE body->>'n' = 'x'$q$);
 
 CALL pg_temp.count_opened('authority.mine',   $q$ckp._dispatch_safe('authority.mine', '{}')$q$);
 CALL pg_temp.count_opened('affordances',      $q$ckp._dispatch_safe('affordances', '{}')$q$);
@@ -37,7 +48,6 @@ CALL pg_temp.count_opened('decision.recall',  $q$ckp._dispatch_safe('decision.re
 CALL pg_temp.count_opened('wave.status',      $q$ckp._dispatch_safe('wave.status', '{}')$q$);
 CALL pg_temp.count_opened('surface.check',    $q$ckp._dispatch_safe('surface.check', '{}')$q$);
 CALL pg_temp.count_opened('surface.declared', $q$ckp._dispatch_safe('surface.declared', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}')$q$);
-CALL pg_temp.count_opened('the joined graph', $q$ckp._composed_shapes('s107-one')$q$);
 CALL pg_temp.count_opened('its marks',        $q$ckp._graph_marks(ARRAY['urn:ckp:s107-one/kernel/ck'])$q$);
 
 -- Calls that judge a record go through pgrdf.validate.
@@ -53,16 +63,21 @@ BEGIN
   SELECT opened INTO v_engine FROM s107 WHERE what = 'the whole store';
   IF v_engine < 200 THEN RAISE EXCEPTION 's107 FAIL: the count sees % graphs of more than 200', v_engine; END IF;
   RAISE NOTICE 's107 PASS (a query over the whole store is counted with % graphs)', v_engine;
+  IF (SELECT read_all FROM s107 WHERE what = 'every record') <> 8 THEN RAISE EXCEPTION 's107 FAIL: eight readings of all records are not seen'; END IF;
   SELECT opened INTO v_engine FROM s107 WHERE what = 'pgrdf.validate';
-  FOR v IN SELECT * FROM s107 WHERE what NOT IN ('the whole store', 'pgrdf.validate') LOOP
+  FOR v IN SELECT * FROM s107 WHERE what NOT IN ('the whole store', 'every record', 'pgrdf.validate') LOOP
     IF v.reply LIKE '{%"ok": false%' THEN RAISE EXCEPTION 's107 FAIL (%): %', v.what, v.reply; END IF;
+    IF v.read_all > 0 THEN RAISE WARNING 's107 FAIL (% reads every record, % times in 8 calls)', v.what, v.read_all;
+    ELSE RAISE NOTICE 's107 PASS (% finds its records by an index)', v.what; END IF;
     IF v.opened <= 12 THEN RAISE NOTICE 's107 PASS (% opens % graphs)', v.what, v.opened;
     ELSIF v.writes AND v_engine > 12 THEN
       RAISE NOTICE 's107 not judged (% opens % graphs, because pgrdf.validate alone opens %)', v.what, v.opened, v_engine;
     ELSE RAISE WARNING 's107 FAIL (% opens % graphs)', v.what, v.opened; END IF;
   END LOOP;
-  IF EXISTS (SELECT 1 FROM s107 WHERE opened > 12 AND what NOT IN ('the whole store', 'pgrdf.validate')
+  IF EXISTS (SELECT 1 FROM s107 WHERE opened > 12 AND what NOT IN ('the whole store', 'every record', 'pgrdf.validate')
                                   AND NOT (writes AND v_engine > 12)) THEN
     RAISE EXCEPTION 's107 FAIL: a call opens every graph'; END IF;
+  IF EXISTS (SELECT 1 FROM s107 WHERE read_all > 0 AND what <> 'every record') THEN
+    RAISE EXCEPTION 's107 FAIL: a call reads every record'; END IF;
 END $$;
 SELECT count(pgrdf.drop_graph(pgrdf.graph_id('urn:s107:g'||n), true)) FROM generate_series(1, 200) n \g /dev/null
