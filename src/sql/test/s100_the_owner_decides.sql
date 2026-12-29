@@ -2,6 +2,7 @@
 --
 -- Part A: whoever proposed a decision may word it again while it waits.
 -- Part B: a question an agent asked by itself is settled by the person's answer in the chat.
+-- Part C: a working rule is read in full by every new chat of the workspaces it binds.
 --
 -- Same method as s97 to s99: every act goes through the function the bridge calls, one per
 -- statement. The events of an act are read in its own transaction, before the worker sends them.
@@ -135,5 +136,37 @@ SELECT pg_temp.act('h1', 'local-eve-s100-one_claude', 's100-one', 'decision.reco
 SELECT pg_temp.act('h2', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('path', 'Gravel', '{"quote":"zebragravel"}'));
 SELECT pg_temp.want('B10 the person has answered, the other workspace has not', 'h2', $$r->'agreement'->'waitingFor' = '["workspace:s100-two"]'$$);
 SELECT pg_temp.want('B11 none of it has left the workspace', 'h2', $$NOT EXISTS (SELECT 1 FROM s100_event WHERE body::text LIKE '%zebra%')$$);
+
+-- ── C. working rules ──────────────────────────────────────────────────────────
+CREATE FUNCTION pg_temp.rules(p_kernel text) RETURNS text LANGUAGE sql AS $$
+  SELECT COALESCE(string_agg(x->>'topic'||COALESCE('<'||(x->>'from'), ''), ' ' ORDER BY n), '-')
+    FROM jsonb_array_elements(ckp._memory(p_kernel)->'rules') WITH ORDINALITY t(x, n) $$;
+SELECT pg_temp.act('k1', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('ask-first', 'Ask before digging', '{"rule":true}'));
+SELECT pg_temp.want('C1 a rule is in force and marked', 'k1', $$r->'decision' @> '{"state":"settled","rule":true}' AND pg_temp.rules('s100-one') = 'ask-first'$$);
+SELECT pg_temp.act('k2', 'local-eve-s100-one_codex', 's100-one', 'authority.mine', '{}');
+SELECT pg_temp.want('C2 another chat reads its text at the start', 'k2',
+  $$r->'memory'->'rules'->0 @> '{"topic":"ask-first","decision":"Ask before digging","basis":"self-agreed"}'$$);
+SELECT pg_temp.act('k3', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('path', 'Gravel', '{"rule":true}'));
+SELECT pg_temp.want('C3 a shared one that is still open is marked in place, and waits', 'k3',
+  $$r->'decision' @> '{"state":"waiting","rule":true,"with":["s100-two"],"basis":"user-reported"}' AND pg_temp.words('k3') = 'zebragravel'
+    AND pg_temp.now_('h1') LIKE 'withdrawn/%' AND pg_temp.rules('s100-one') = 'ask-first' AND pg_temp.rules('s100-two') = '-'$$);
+SELECT pg_temp.act('k4', 'local-eve-s100-two_claude', 's100-two', 'kernel.vote', pg_temp.v('k3', 'approve'));
+SELECT pg_temp.want('C4 agreed, it binds both', 'k4', $$pg_temp.rules('s100-one') = 'ask-first path' AND pg_temp.rules('s100-two') = 'path<s100-one'$$);
+SELECT pg_temp.act('k5', 'local-eve-s100-one_claude', 's100-one', 'decision.record',
+  pg_temp.d('ask-first', 'Ask before digging deep', jsonb_build_object('replaces', pg_temp.id('k1'))));
+SELECT pg_temp.want('C5 a rule with a new text is still a rule', 'k5', $$r->'decision' @> '{"state":"settled","rule":true}' AND pg_temp.rules('s100-one') = 'path ask-first'$$);
+SELECT pg_temp.act('k6', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('long', repeat('x', 972), '{"rule":true}'));
+SELECT pg_temp.want('C6 what does not fit is refused, with the numbers and the way out', 'k6',
+  $$r @> '{"error":"rules_too_long","limit":1000,"used":29,"length":972,"workspace":"s100-one"}' AND r->>'hint' LIKE '%path, ask-first%rule: false%'$$);
+SELECT pg_temp.act('k7', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('long', repeat('x', 971), '{"rule":true}'));
+SELECT pg_temp.want('C7 one character less fits', 'k7', $$r->'decision'->>'state' = 'settled'$$);
+SELECT pg_temp.act('k8', 'local-eve-s100-three_claude', 's100-three', 'decision.record', pg_temp.d('three', 'One more', '{"rule":true,"with":["s100-one"]}'));
+SELECT pg_temp.want('C8 nor may another workspace overfill it', 'k8', $$r @> '{"error":"rules_too_long","workspace":"s100-one"}'$$);
+SELECT pg_temp.act('k9', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('long', repeat('x', 971), '{"rule":false}'));
+SELECT pg_temp.want('C9 the mark comes off, the decision stays', 'k9', $$r->'decision'->>'state' = 'settled' AND NOT r->'decision' ? 'rule' AND pg_temp.rules('s100-one') = 'path ask-first'$$);
+SELECT pg_temp.act('l1', 'local-eve-s100-three_claude', 's100-three', 'decision.record', pg_temp.d('three', 'One more', '{"rule":true,"with":["s100-one"]}'));
+SELECT pg_temp.act('l2', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('long', repeat('x', 971), '{"rule":true}'));
+SELECT pg_temp.act('l3', 'local-eve-s100-one_claude', 's100-one', 'kernel.vote', pg_temp.v('l1', 'approve'));
+SELECT pg_temp.want('C10 the space may be gone when the yes comes', 'l3', $$r->>'error' = 'rules_too_long' AND pg_temp.now_('l1') LIKE 'waiting/%'$$);
 
 SELECT 's100 PASS: the owner decides';

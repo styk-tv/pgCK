@@ -14,6 +14,13 @@ All notable changes to `pgCK` are logged here.
   What the person confirmed, and a kernel whose rule names the person, still need the person's own yes.
 - Fixed: a `quote` sent for a decision that was still waiting was lost without a message.
 
+**Working rules**
+
+- A decision recorded with `rule: true` is a working rule. `authority.mine` gives the whole text of each one to
+  every new chat of the workspaces it binds, in `memory.rules`. Other decisions are listed by topic.
+- All rules that bind one workspace have at most 1,000 characters together. One that does not fit is refused with
+  `rules_too_long` and the numbers. `rule: false` takes the mark off.
+
 
 ## 0.5.4 — 2026-12-29
 

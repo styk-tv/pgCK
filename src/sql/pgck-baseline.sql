@@ -6427,6 +6427,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('governed_record',            '42501', 'kernels, projects, votes, proposals and decisions change only through the verbs that govern them'),
   ('invalid_agreement',          '22023', 'ckp:agreement is one of bot, bot+bot, bot+human, human'),
   ('topic_decided',              '55000', 'this topic already has a decision, in the reply''s `current`. Agree with it, or replace it by naming its id in `replaces`'),
+  ('rules_too_long',             '22023', 'the working rules that bind one workspace may have 1000 characters together, because every new chat reads all of them'),
   ('decision_required',          '22004', 'decision.record needs `decision`: what was decided, in one sentence'),
   ('topic_required',             '22004', 'decision.record needs `topic`: a short name for what is decided, such as sequence-owner'),
   ('invalid_topic',              '22023', 'a topic is lowercase words joined with -, at most 60 characters'),
@@ -7480,7 +7481,7 @@ BEGIN
   RETURN EXISTS (SELECT 1 FROM pgrdf.sparql(
     'PREFIX sh: <http://www.w3.org/ns/shacl#>
      PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#>
-     SELECT ?b WHERE { GRAPH <urn:ckp:core> { ckp:DecisionShape sh:property ?b . ?b sh:path ckp:sharedWith } } LIMIT 1'));
+     SELECT ?b WHERE { GRAPH <urn:ckp:core> { ckp:DecisionShape sh:property ?b . ?b sh:path ckp:workingRule } } LIMIT 1'));
 EXCEPTION WHEN OTHERS THEN
   RETURN false;
 END;
@@ -7661,6 +7662,7 @@ AS $function$
       'reason',     i.body->>(C||'reason'),
       'from',       CASE WHEN o.kernel IS DISTINCT FROM COALESCE(p_for, ckp._project()) THEN o.kernel END,
       'with',       CASE WHEN i.body ? (C||'sharedWith') THEN to_jsonb(ckp._circle(i.body)) END,
+      'rule',       CASE WHEN i.body->>(C||'workingRule') = 'true' THEN true END,
       'basis',      i.body->>(C||'basis'),
       'state',      i.body->>(C||'decisionState'),
       'quote',      CASE WHEN o.reads THEN q.words END,
@@ -7720,7 +7722,7 @@ AS $function$
          convert_to(jsonb_strip_nulls(jsonb_build_object(
            'id', p_iri, 'from', d.kernel, 'topic', d.body->>(C||'topic'), 'state', d.body->>(C||'decisionState'),
            'decision', d.body->>'http://www.w3.org/2000/01/rdf-schema#label', 'vote', p_vote,
-           'rewords', p_rewords))::text, 'UTF8'),
+           'rewords', p_rewords, 'rule', CASE WHEN d.body->>(C||'workingRule') = 'true' THEN true END))::text, 'UTF8'),
          jsonb_build_object('Ck-Seq', l.seq::text, 'Content-Type', 'application/json',
            -- the stream drops a second message with the same id, and the record's own event has the ledger's
            'Nats-Msg-Id', format('claim-%s-%s-%s', pg_current_xact_id(), t.workspace, substring(p_iri from '[0-9]+$')),
@@ -7731,6 +7733,32 @@ AS $function$
          CROSS JOIN LATERAL unnest(ckp._circle(d.body) || CASE WHEN p_vote IS NOT NULL THEN d.kernel END) t(workspace)
          CROSS JOIN (SELECT max(seq) AS seq FROM ckp.ledger) l
    WHERE d.body ? (C||'sharedWith') AND t.workspace IS NOT NULL;
+$function$
+;
+
+-- 0.5.5 — WORKING RULES. Every new chat gets the whole text of these, so together they must
+-- fit into what a chat reads at its start: 1,000 characters for all that bind one workspace.
+-- NULL when this text fits everywhere, otherwise the refusal with the numbers. What it takes
+-- over from does not count.
+CREATE OR REPLACE FUNCTION ckp._rules_full(p_names text[], p_topic text, p_text text, p_except text[])
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'error', 'rules_too_long',
+           'workspace', n.name, 'limit', 1000, 'used', u.used, 'length', length(p_text), 'rules', u.topics,
+           'hint', format('the working rules that bind %s may have 1000 characters together. %s are used by: %s. This one has %s. '
+                          'Make it shorter, or take the mark off another one: record it again with rule: false',
+                          n.name, u.used, COALESCE(array_to_string(u.topics, ', '), 'none'), length(p_text)))
+    FROM unnest(p_names) WITH ORDINALITY n(name, ord)
+         CROSS JOIN LATERAL (SELECT COALESCE(sum(length(d.words)), 0) AS used, array_agg(d.topic ORDER BY d.ts) AS topics
+                               FROM ckp._claims_of(n.name) d
+                              WHERE d.state = 'settled' AND d.iri <> ALL (p_except)
+                                AND NOT (d.kernel = n.name AND d.topic = p_topic)
+                                AND d.body->>'https://conceptkernel.org/ontology/v3.11/core#workingRule' = 'true') u
+   WHERE u.used + length(p_text) > 1000
+   ORDER BY n.ord LIMIT 1;
 $function$
 ;
 
@@ -7848,6 +7876,7 @@ DECLARE
   v_rule     text;
   v_basis    text;
   v_ask      boolean := lower(COALESCE(p_payload->>'ask', '')) = 'true';
+  v_standing boolean := CASE lower(p_payload->>'rule') WHEN 'true' THEN true WHEN 'false' THEN false END;  -- NULL: not said
   v_settled  boolean;
   v_id       text;
   v_iri      text;
@@ -7896,14 +7925,24 @@ BEGIN
   -- unless told otherwise, and everyone answers anew. The person's words are not carried along,
   -- because they were said about the old text.
   SELECT * INTO v_draft FROM ckp._claims_of(v_proj) d
-   WHERE d.kernel = v_proj AND d.state = 'waiting' AND (d.iri = v_replaces OR d.id = v_replaces);
+   WHERE d.kernel = v_proj AND d.state = 'waiting'
+     AND (d.iri = v_replaces OR d.id = v_replaces
+          -- or the same words, now with others or as a working rule
+          OR (v_replaces IS NULL AND d.topic = v_topic AND d.words = v_text
+              AND ((p_payload ? 'with' AND NOT (d.circle @> v_with AND d.circle <@ v_with))
+                   OR v_standing <> (COALESCE(d.body->>(C||'workingRule'), 'false') = 'true'))));
+  IF v_draft.iri IS NOT NULL AND v_draft.words = v_text THEN
+    v_quote := COALESCE(v_quote, (SELECT q.quote FROM ckp.quotes q WHERE q.decision = v_draft.id));
+    IF array_position(STRENGTH, v_basis) < array_position(STRENGTH, v_draft.basis) THEN v_basis := v_draft.basis; END IF;
+  END IF;
   IF v_draft.iri IS NOT NULL THEN
     PERFORM pg_advisory_xact_lock(hashtextextended('ckp.decision:'||v_draft.topic, 0));
     v_replaces := (SELECT d.iri FROM ckp._claims_of(v_proj) d
                     WHERE d.iri = v_draft.body->>(C||'replaces') AND d.state = 'settled');
     IF NOT p_payload ? 'with' THEN v_with := v_draft.circle; END IF;
+    v_standing := COALESCE(v_standing, v_draft.body->>(C||'workingRule') = 'true');
     -- a question to the person stays one until they have answered, here or in the chat
-    v_ask := v_ask OR (v_quote IS NULL AND COALESCE((v_draft.body->>(C||'needsPerson'))::boolean, false))
+    v_ask := v_ask OR ((p_payload->>'quote') IS NULL AND COALESCE((v_draft.body->>(C||'needsPerson'))::boolean, false))
                    OR EXISTS (SELECT 1 FROM ckp._said(v_draft.iri) x CROSS JOIN LATERAL ckp._voice(x.by, v_proj) w
                                WHERE w.role = 'person' AND x.yes);
   END IF;
@@ -7912,12 +7951,15 @@ BEGIN
   -- because a reply was lost. From another voice it is that voice agreeing.
   SELECT * INTO v_same FROM ckp._claims_of(v_proj) d
    WHERE d.topic = v_topic AND d.state IN ('settled', 'waiting') AND d.words = v_text
-     AND NOT (d.iri IS NOT DISTINCT FROM v_draft.iri AND NOT (d.circle @> v_with AND d.circle <@ v_with))
+     AND NOT (d.iri IS NOT DISTINCT FROM v_draft.iri
+              AND NOT (d.circle @> v_with AND d.circle <@ v_with
+                       AND COALESCE(v_standing, false) = (COALESCE(d.body->>(C||'workingRule'), 'false') = 'true')))
    ORDER BY d.state DESC, d.kernel = v_proj DESC, d.ts DESC LIMIT 1;
   IF v_same.iri IS NOT NULL THEN
-    IF v_same.kernel = v_proj AND v_same.state = 'settled' AND NOT v_with <@ v_same.circle THEN
-      -- the same words, now with others: a new decision takes over, and whoever stood behind
-      -- these words still does
+    IF v_same.kernel = v_proj AND v_same.state = 'settled'
+       AND (NOT v_with <@ v_same.circle OR v_standing <> (COALESCE(v_same.body->>(C||'workingRule'), 'false') = 'true')) THEN
+      -- the same words, now with others or as a working rule: a new decision takes over, and
+      -- whoever stood behind these words still does
       v_replaces := v_same.iri;
       IF array_position(STRENGTH, v_basis) < array_position(STRENGTH, v_same.basis) THEN
         v_basis := v_same.basis;
@@ -7995,6 +8037,13 @@ BEGIN
                      'To change its text, record the new one with replaces: %s', v_current)) ELSE '{}'::jsonb END;
   END IF;
 
+  -- a working rule stays one when its text changes, unless told otherwise
+  v_standing := COALESCE(v_standing, v_old.body->>(C||'workingRule') = 'true', false);
+  IF v_standing THEN
+    v_res := ckp._rules_full(v_proj || v_with, v_topic, v_text, ARRAY[COALESCE(v_old.iri, ''), COALESCE(v_draft.iri, '')]);
+    IF v_res IS NOT NULL THEN RETURN v_res; END IF;
+  END IF;
+
   v_ask := v_role <> 'person' AND (v_ask OR COALESCE(
              array_position(STRENGTH, v_basis) < array_position(STRENGTH, v_old.basis), false));
   v_rule := COALESCE(ckp._agreement_rule(v_proj), 'bot');
@@ -8022,6 +8071,7 @@ BEGIN
     C||'sharedWith', CASE WHEN cardinality(v_with) > 0
       THEN (SELECT jsonb_agg('urn:ckp:'||u.name||'/kernel' ORDER BY u.ord) FROM unnest(v_with) WITH ORDINALITY u(name, ord)) END,
     C||'needsPerson', CASE WHEN v_ask THEN true END,
+    C||'workingRule', CASE WHEN v_standing THEN true END,
     C||'threadId',   NULLIF(btrim(p_payload->>'thread'), ''),
     C||'threadName', NULLIF(btrim(p_payload->>'threadName'), ''),
     C||'threadTool', NULLIF(btrim(p_payload->>'tool'), ''))));
@@ -8087,6 +8137,10 @@ BEGIN
   IF p_value = 'approve' AND v_state = 'waiting' THEN
     v_a := ckp._cannot_agree(v_circle, v_body->>(C||'topic'), v_body->>(C||'basis'),
                              ARRAY[p_iri, COALESCE(v_body->>(C||'replaces'), '')]);
+    IF v_a IS NULL AND v_body->>(C||'workingRule') = 'true' THEN
+      v_a := ckp._rules_full(v_proj || v_circle, v_body->>(C||'topic'), v_body->>'http://www.w3.org/2000/01/rdf-schema#label',
+                             ARRAY[p_iri, COALESCE(v_body->>(C||'replaces'), '')]);
+    END IF;
     IF v_a IS NOT NULL THEN RETURN v_a; END IF;
   END IF;
 
@@ -8212,6 +8266,10 @@ AS $function$
   SELECT jsonb_build_object(
     'settled', (SELECT count(*) FROM d WHERE state = 'settled'),
     'waiting', (SELECT count(*) FROM d WHERE state = 'waiting'),
+    'rules', COALESCE((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('id', iri, 'topic', topic, 'decision', words,
+                'basis', basis, 'from', NULLIF(kernel, p_project))) ORDER BY ts, id)
+                FROM d WHERE state = 'settled'
+                 AND body->>'https://conceptkernel.org/ontology/v3.11/core#workingRule' = 'true'), '[]'::jsonb),
     'latest', COALESCE((SELECT jsonb_agg(ckp._decision(iri, p_project) - 'reason' - 'quote' ORDER BY ts DESC, id DESC)
                 FROM (SELECT * FROM d WHERE state = 'settled' ORDER BY ts DESC, id DESC LIMIT 3) x), '[]'::jsonb),
     'needsYou', COALESCE((SELECT jsonb_agg(ckp._decision(iri, p_project) - 'quote' ORDER BY ts DESC, id DESC)
