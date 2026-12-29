@@ -48,6 +48,7 @@ services:
     image: docker.io/library/nats:2.12-alpine
     container_name: ${COMPOSE_PROJECT_NAME}-nats
     command: [--config, /conf/nats.conf]
+    environment: *parts # new parts restart every service: compose does not notice a changed setting or program
     volumes: [conf:/conf:ro]
     restart: unless-stopped
     depends_on: { setup: { condition: service_completed_successfully } }
@@ -57,7 +58,7 @@ services:
     container_name: ${COMPOSE_PROJECT_NAME}-db
     command: [postgres, -cconfig_file=/conf/postgresql.conf]
     environment:
-      <<: *parts # so that new parts restart it
+      <<: *parts
       POSTGRES_USER: pgck
       POSTGRES_DB: pgck
       POSTGRES_PASSWORD_FILE: /conf/db-password
@@ -100,6 +101,7 @@ services:
     image: docker.io/library/node:22-slim
     container_name: ${COMPOSE_PROJECT_NAME}-web
     command: [node, /web.mjs]
+    environment: *parts
     ports: ["127.0.0.1:${PGCK_PORT:-8787}:8787"]
     configs: [{ source: web, target: /web.mjs }]
     volumes: [cklib:/cklib:ro]
@@ -221,6 +223,7 @@ configs:
       put('/conf/postgresql.conf', [
         "listen_addresses = '*'",                 // the door's own network; no port is published
         "shared_preload_libraries = 'pgrdf,pgck'",
+        'max_locks_per_transaction = 256',        // a check of a record locks every graph (pgRDF #201)
         "dynamic_library_path = '/ext/lib:" + String.fromCharCode(36) + "libdir'",
         "extension_control_path = '/ext/share:" + String.fromCharCode(36) + "system'",
         "pgck.worker_database = 'pgck'",

@@ -61,6 +61,13 @@ All notable changes to `pgCK` are logged here.
   expired 12 s ago` or `the token is signed with a key this door does not know`. It said the same for all of them. Whoever was
   refused is told no more than before.
 
+**The door on this computer**
+
+- It has room for more kernels. A check of a record locks every graph there is, so from about 3,700 graphs on, which is some
+  1,200 kernels, nothing could be written any more. `door.yml` raises the limit to more than twice that. On a PostgreSQL of
+  your own it is `max_locks_per_transaction`.
+- An update restarts the broker and the web service too, so that a changed setting reaches them.
+
 ## 0.6.0 — 2026-12-29
 
 **Nobody waits for what others are writing**
