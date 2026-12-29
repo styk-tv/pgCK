@@ -31,7 +31,7 @@ BEGIN
     COMMIT;
     PERFORM set_config('ckp.requester', 'local-kay-s107-one_a', true), set_config('ckp.project', 's107-one', true);
     v_was := pg_temp.read_all();
-    EXECUTE 'SELECT ('||replace(p_call, '#', i::text)||')::text' INTO v_r;
+    EXECUTE 'SELECT ('||replace(p_call, '@n', i::text)||')::text' INTO v_r;
     v_all := v_all + pg_temp.read_all() - v_was;
     SELECT count(DISTINCT c.oid) INTO v_n FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
      WHERE l.pid = pg_backend_pid() AND c.relkind = 'r' AND c.relname ~ '^_pgrdf_quads_g[0-9]+$';
@@ -45,7 +45,7 @@ END $$;
 
 -- The instrument itself: a query over the whole store and one over all records are seen.
 CALL pg_temp.count_opened('the whole store', 'SELECT count(*) FROM pgrdf._pgrdf_quads');
-CALL pg_temp.count_opened('a refresh', $q$SELECT (pgrdf.parse_turtle('<urn:s107:x> a <urn:s107:A> . <urn:s107:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:s107:B#> .', pgrdf.graph_id('urn:s107:g3')), pgrdf.materialize(pgrdf.graph_id('urn:s107:g3')))$q$);
+CALL pg_temp.count_opened('a refresh', $q$SELECT (pgrdf.parse_turtle('<urn:s107:x> a <urn:s107:A> . <urn:s107:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:s107:B@n> .', pgrdf.graph_id('urn:s107:g3')), pgrdf.materialize(pgrdf.graph_id('urn:s107:g3')))$q$);
 CALL pg_temp.count_opened('every record', $q$SELECT count(*) FROM ckp.instances WHERE body->>'n' = 'x'$q$);
 
 CALL pg_temp.count_opened('authority.mine',   $q$ckp._dispatch_safe('authority.mine', '{}')$q$);
@@ -56,13 +56,28 @@ CALL pg_temp.count_opened('surface.check',    $q$ckp._dispatch_safe('surface.che
 CALL pg_temp.count_opened('surface.declared', $q$ckp._dispatch_safe('surface.declared', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}')$q$);
 CALL pg_temp.count_opened('its marks',        $q$ckp._graph_marks(ARRAY['urn:ckp:s107-one/kernel/ck'])$q$);
 
+-- 0.6.1: every other verb that only looks, in a kernel that has adopted a module. The list of adoptions
+-- opened all graphs three times for each one: 43 s for seven of them with 4,000 graphs.
+SELECT pgrdf.parse_turtle('<urn:s107:m> a <http://www.w3.org/2002/07/owl#Class> .', pgrdf.add_graph('urn:ckp:module:s107')) \g /dev/null
+SELECT set_config('ckp.requester', 'local-kay-s107-one_a', false), set_config('ckp.project', 's107-one', false) \g /dev/null
+SELECT ckp._dispatch_safe('decision.record', '{"topic":"first","decision":"d","reason":"r"}')->>'id' AS claim,
+       ckp._dispatch_safe('instance.create', jsonb_build_object('type', 'https://conceptkernel.org/ontology/v3.11/core#Adoption', 'adopts', 'urn:ckp:module:s107',
+         'intoProject', 'urn:ckp:project:s107-one', 'sourceDigest', repeat('a', 64), 'intoEpoch', 0))->>'ok' AS adopted \gset
+SELECT format('CALL pg_temp.count_opened(%L, %L)', verb, format('ckp._dispatch_safe(%L, %L)', verb, replace(payload, 'CLAIM', :'claim'))) FROM (VALUES
+  ('adoption.check', '{}'), ('fleet.adoptions', '{}'), ('concept.match', '{"term":"Decision"}'), ('instance.explain', '{"id":"CLAIM"}'), ('instance.get', '{"id":"CLAIM"}'),
+  ('instance.query', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}'), ('instance.verify', '{"id":"CLAIM"}'), ('provenance', '{"id":"CLAIM"}'),
+  ('instance.reach', '{"from":"urn:ckp:s107-one/kernel","via":"https://conceptkernel.org/ontology/v3.11/core#inProject"}'), ('kernels.list', '{}'),
+  ('project.resolve', '{"kernel":"s107-one"}'), ('snapshot.board', '{}'), ('surface.explain', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}'),
+  ('surface.grounding', '{}'), ('surface.refusals', '{}'), ('surface.typecheck', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}'),
+  ('surface.unshaped', '{}')) v(verb, payload) \gexec
+
 -- Calls that judge a record go through pgrdf.validate.
 SELECT pgrdf.graph_id('urn:s107:g1') AS g1, pgrdf.graph_id('urn:s107:g2') AS g2 \gset
 CALL pg_temp.count_opened('pgrdf.validate',    format('pgrdf.validate(%s, %s, strict => false)', :g1, :g2));
-CALL pg_temp.count_opened('decision.record',   $q$ckp._dispatch_safe('decision.record', '{"topic":"t#","decision":"d","reason":"r"}')$q$, true);
+CALL pg_temp.count_opened('decision.record',   $q$ckp._dispatch_safe('decision.record', '{"topic":"t@n","decision":"d","reason":"r"}')$q$, true);
 CALL pg_temp.count_opened('instance.validate', $q$ckp._dispatch_safe('instance.validate', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}')$q$, true);
-CALL pg_temp.count_opened('a type change',   $q$ckp._dispatch_safe('kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s107-one/type/T#"}}')$q$, true);
-CALL pg_temp.count_opened('a new workspace',   $q$ckp.arrive('local-kay-s107-w#_a', 'bot', 'local-kay', 's107-w#', 'x/s107-w#')$q$, true);
+CALL pg_temp.count_opened('a type change',   $q$ckp._dispatch_safe('kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s107-one/type/T@n"}}')$q$, true);
+CALL pg_temp.count_opened('a new workspace',   $q$ckp.arrive('local-kay-s107-w@n_a', 'bot', 'local-kay', 's107-w@n', 'x/s107-w@n')$q$, true);
 
 DO $$
 DECLARE v record; v_engine int;
@@ -75,7 +90,11 @@ BEGIN
   SELECT opened INTO v_engine FROM s107 WHERE what = 'pgrdf.validate';
   FOR v IN SELECT * FROM s107 WHERE what NOT IN ('the whole store', 'every record', 'a refresh', 'pgrdf.validate') LOOP
     IF v.reply LIKE '{%"ok": false%' THEN RAISE EXCEPTION 's107 FAIL (%): %', v.what, v.reply; END IF;
-    IF v.read_all > 0 THEN RAISE WARNING 's107 FAIL (% reads every record, % times in 8 calls)', v.what, v.read_all;
+    -- asks every kernel, so that a link into another one is found
+    IF v.what = 'instance.reach' THEN CONTINUE; END IF;
+    -- a list of all records reads them all
+    IF v.what IN ('snapshot.board', 'surface.unshaped') THEN NULL;
+    ELSIF v.read_all > 0 THEN RAISE WARNING 's107 FAIL (% reads every record, % times in 8 calls)', v.what, v.read_all;
     ELSE RAISE NOTICE 's107 PASS (% finds its records by an index)', v.what; END IF;
     IF v.refreshed > 12 THEN RAISE EXCEPTION 's107 FAIL (% refreshes the statistics of % graphs)', v.what, v.refreshed; END IF;
     IF v.opened <= 12 THEN RAISE NOTICE 's107 PASS (% opens % graphs)', v.what, v.opened;
@@ -83,10 +102,10 @@ BEGIN
       RAISE NOTICE 's107 not judged (% opens % graphs, because pgrdf.validate alone opens %)', v.what, v.opened, v_engine;
     ELSE RAISE WARNING 's107 FAIL (% opens % graphs)', v.what, v.opened; END IF;
   END LOOP;
-  IF EXISTS (SELECT 1 FROM s107 WHERE opened > 12 AND what NOT IN ('the whole store', 'every record', 'a refresh', 'pgrdf.validate')
+  IF EXISTS (SELECT 1 FROM s107 WHERE opened > 12 AND what NOT IN ('the whole store', 'every record', 'a refresh', 'pgrdf.validate', 'instance.reach')
                                   AND NOT (writes AND v_engine > 12)) THEN
     RAISE EXCEPTION 's107 FAIL: a call opens every graph'; END IF;
-  IF EXISTS (SELECT 1 FROM s107 WHERE read_all > 0 AND what <> 'every record') THEN
+  IF EXISTS (SELECT 1 FROM s107 WHERE read_all > 0 AND what NOT IN ('every record', 'snapshot.board', 'surface.unshaped')) THEN
     RAISE EXCEPTION 's107 FAIL: a call reads every record'; END IF;
 END $$;
 -- After its first query in a transaction pgRDF has PostgreSQL join in the order a query is written.

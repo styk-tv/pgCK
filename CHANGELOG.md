@@ -59,7 +59,10 @@ All notable changes to `pgCK` are logged here.
 
 - A question about a kernel that is not there made two empty graphs, and the name was in the list of kernels from then on. Now
   the law answers, and nothing is made.
-- `surface.grounding` and `adoption.check` are answered before the writes that wait, as every other verb that only looks.
+- `surface.grounding`, `adoption.check` and `fleet.adoptions` are answered before the writes that wait, as every other verb
+  that only looks.
+- `fleet.adoptions` took 43 s with 4,000 graphs and seven adoptions, and nobody else was answered meanwhile. It opened every
+  graph for each adoption. Now it opens the adopted modules only.
 
 **The log**
 

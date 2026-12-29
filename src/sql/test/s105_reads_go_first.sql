@@ -74,6 +74,7 @@ BEGIN
     ('affordances',       '{}'),
     ('concept.match',     '{"term":"Decision"}'),
     ('decision.recall',   '{"topic":"wood"}'),
+    ('fleet.adoptions',   '{}'),
     ('instance.explain',  jsonb_build_object('id', v_id)),
     ('instance.get',      jsonb_build_object('id', v_id)),
     ('instance.query',    jsonb_build_object('type', C||'Decision')),

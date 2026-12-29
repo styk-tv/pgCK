@@ -268,6 +268,8 @@ SELECT pg_temp.ok('whose it is, as fields: '||w, r->>'code' = want AND r->>'kern
   ('a module', 'not_your_workspace', pg_temp.adopt('c', 's111z')),
   ('a record', 'not_your_record',    pg_temp.act('instance.update', jsonb_build_object('id', (SELECT r->>'id' FROM pen), 'patch', '{"name":"A"}'::jsonb), 's111z', 'local-zoe-s111z_a')),
   ('replaced', 'not_your_record',    pg_temp.drop_it('ckp://Pen#'||(SELECT r->>'id' FROM pen), 's111z'))) v(w, want, r);
+SELECT pg_temp.ok('and it says which field that was', r->>'param' = 'limit' AND r->>'hint' LIKE '%param: limit%' AND r->>'sqlstate' = '22P02', r::text)
+  FROM (SELECT pg_temp.act('instance.query', '{"type":"urn:ckp:s111/type/Pen","limit":"all"}') r) x;
 SELECT pg_temp.ok('what was said before is still said', g->>'error' LIKE '%no instance resolves%' AND g->>'sqlstate' = '42704' AND n->>'ok' = 'true', concat_ws(' ', g, n))
   FROM (SELECT pg_temp.act('instance.get', '{"id":"nothing"}') g, pg_temp.act('instance.query', '{"type":"urn:ckp:s111/type/Pen","filter":null}') n) x;
 SELECT pg_temp.ok('an answer has no code', NOT r ? 'code', r::text) FROM (SELECT pg_temp.act('adoption.check', '{}') r) x;

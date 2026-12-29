@@ -64,6 +64,7 @@ const READS: &[&str] = &[
     "authority.mine",
     "concept.match",
     "decision.recall",
+    "fleet.adoptions",
     "instance.explain",
     "instance.get",
     "instance.query",
@@ -461,7 +462,7 @@ mod tests {
         let got = rounds(
             vec![
                 action(Some("a"), WRITE),
-                action(Some("b"), "fleet.adoptions"),
+                action(Some("b"), "integrity.check"),
                 action(Some("c"), "my.own.verb"),
             ],
             &[],
@@ -470,7 +471,7 @@ mod tests {
             got,
             [
                 vec!["a decision.record"],
-                vec!["b fleet.adoptions"],
+                vec!["b integrity.check"],
                 vec!["c my.own.verb"],
             ]
         );

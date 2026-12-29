@@ -736,39 +736,46 @@ CREATE OR REPLACE FUNCTION ckp.fleet_adoptions(p_payload jsonb)
 AS $function$
 DECLARE
   N text := 'https://conceptkernel.org/ontology/v3.11/core#';
-  v_rows jsonb;
-  v_bad  int;
-  v_orph int;
+  v_rows  jsonb := '[]';
+  v_bad   int := 0;
+  v_orph  int := 0;
+  v_sizes jsonb := '{}';   -- a module that many kernels adopted is counted once
+  v_names jsonb;
+  v_g     bigint;
+  v_n     bigint;
+  v_lost  boolean;
+  a       record;
 BEGIN
-  SELECT COALESCE(jsonb_agg(row ORDER BY row->>'intoProject', row->>'adopts'), '[]'::jsonb),
-         COALESCE(sum(CASE WHEN (row->>'malformed')::boolean THEN 1 ELSE 0 END), 0),
-         COALESCE(sum(CASE WHEN (row->>'orphaned')::boolean  THEN 1 ELSE 0 END), 0)
-    INTO v_rows, v_bad, v_orph
-  FROM (
-    SELECT jsonb_build_object(
-      'adoption',   a.id,
-      'intoProject', a.body->>(N||'intoProject'),
-      'adopts',      a.body->>(N||'adopts'),
-      'sealedBy',    a.body->>(N||'createdBy'),
-      'graphQuads',  (SELECT count(*) FROM pgrdf._pgrdf_quads q
-                        JOIN pgrdf._pgrdf_graphs g ON g.graph_id = q.graph_id
-                       WHERE g.iri = a.body->>(N||'adopts') AND NOT q.is_inferred),
-      'malformed',   NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q2
-                        JOIN pgrdf._pgrdf_graphs g2 ON g2.graph_id = q2.graph_id
-                       WHERE g2.iri = a.body->>(N||'adopts') AND NOT q2.is_inferred),
-      -- 0.4.111: the OTHER half of malformed. The adopts IRI can name a real
-      -- module while intoProject names a project with NO graphs at all — the
-      -- adoption is then sealed, judged, stamped, and reachable by nobody.
-      -- All four intoProject spellings reduce to the same bare segment.
-      'orphaned',    NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_graphs g3
-                       WHERE starts_with(g3.iri, 'urn:ckp:'||ckp._project_of(a.body->>(N||'intoProject'))||'/')),
-      'structuralPin', (SELECT p.structural_digest FROM ckp.adoption_pins p WHERE p.adoption = a.id)) AS row
-    FROM ckp.instances a
-    WHERE a.body->>'type' = N||'Adoption'
-      AND NOT EXISTS (SELECT 1 FROM ckp.instances s
-                       WHERE s.body->>'type' = N||'Supersession'
-                         AND s.body->>(N||'supersedes') IN (a.body->>'@id', 'urn:ckp:instance:'||a.id))
-  ) sub;
+  -- 0.6.1: a graph is asked for by its number, one at a time. Joined in one query, all graphs of the
+  -- store were opened three times for each adoption: 43 s for seven of them with 4,000 graphs.
+  SELECT COALESCE(jsonb_object_agg(DISTINCT substring(g.iri from '^urn:ckp:([^/]+)/'), true), '{}') INTO v_names
+    FROM pgrdf._pgrdf_graphs g WHERE g.iri ~ '^urn:ckp:[^/]+/';
+  FOR a IN
+    SELECT i.id, i.body->>(N||'intoProject') AS into_project, i.body->>(N||'adopts') AS adopts, i.body->>(N||'createdBy') AS sealed_by,
+           (SELECT p.structural_digest FROM ckp.adoption_pins p WHERE p.adoption = i.id) AS pin
+      FROM ckp.instances i
+     WHERE i.body->>'type' = N||'Adoption'
+       AND NOT EXISTS (SELECT 1 FROM ckp.instances s
+                        WHERE s.body->>'type' = N||'Supersession'
+                          AND s.body->>(N||'supersedes') IN (i.body->>'@id', 'urn:ckp:instance:'||i.id))
+     ORDER BY 2, 3, i.ts_created
+  LOOP
+    v_n := (v_sizes->>a.adopts)::bigint;
+    IF v_n IS NULL THEN
+      v_g := pgrdf.graph_id(a.adopts);
+      SELECT count(*) INTO v_n FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_g AND NOT q.is_inferred;
+      IF a.adopts IS NOT NULL THEN v_sizes := v_sizes || jsonb_build_object(a.adopts, v_n); END IF;
+    END IF;
+    -- 0.4.111: the OTHER half of malformed. The adopts IRI can name a real
+    -- module while intoProject names a project with NO graphs at all — the
+    -- adoption is then sealed, judged, stamped, and reachable by nobody.
+    -- All four intoProject spellings reduce to the same bare segment.
+    v_lost := COALESCE(NOT v_names ? ckp._project_of(a.into_project), true);
+    v_bad  := v_bad  + (v_n = 0)::int;
+    v_orph := v_orph + v_lost::int;
+    v_rows := v_rows || jsonb_build_object('adoption', a.id, 'intoProject', a.into_project, 'adopts', a.adopts, 'sealedBy', a.sealed_by,
+      'graphQuads', v_n, 'malformed', v_n = 0, 'orphaned', v_lost, 'structuralPin', a.pin);
+  END LOOP;
   RETURN jsonb_build_object('ok', true,
     'adoptions', v_rows,
     'malformedCount', v_bad,
@@ -1421,6 +1428,7 @@ AS $function$
 DECLARE
   v_out  jsonb;
   v_told text;
+  v_param text;
 BEGIN
   v_out := ckp.dispatch(p_verb, p_payload);
   RETURN v_out;
@@ -1448,13 +1456,18 @@ EXCEPTION
       END IF;
     EXCEPTION WHEN OTHERS THEN NULL;
     END;
+    -- 0.6.1: which field had the word where a number belongs. PostgreSQL names only the word.
+    IF ckp._raised_code(SQLERRM) = 'invalid_param' AND jsonb_typeof(p_payload) = 'object' THEN
+      SELECT e.key INTO v_param FROM jsonb_each_text(p_payload) e WHERE SQLERRM LIKE '%: "%' AND e.value = substring(SQLERRM from ': "(.*)"$') LIMIT 1;
+    END IF;
     RETURN jsonb_build_object(
       'ok',      false,
       'refused', true,
       'verb',    p_verb,
       'sqlstate', SQLSTATE,
       'error',   SQLERRM
-    ) || jsonb_strip_nulls(jsonb_build_object('hint', ckp._raised_hint(SQLERRM), 'code', ckp._raised_code(SQLERRM))) || ckp._told(v_told);
+    ) || jsonb_strip_nulls(jsonb_build_object('hint', ckp._raised_hint(SQLERRM)||COALESCE(' — param: '||v_param, ''),
+           'code', ckp._raised_code(SQLERRM), 'param', v_param)) || ckp._told(v_told);
 END;
 $function$;
 
@@ -2178,7 +2191,7 @@ CREATE OR REPLACE FUNCTION ckp._only_looks(p_verb text)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
   SELECT COALESCE(p_verb = ANY (ARRAY[
-    'adoption.check', 'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'instance.explain', 'instance.get',
+    'adoption.check', 'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'fleet.adoptions', 'instance.explain', 'instance.get',
     'instance.query', 'instance.reach', 'instance.verify', 'instances.count', 'instances.last',
     'instances.list', 'kernels.list', 'project.resolve', 'provenance', 'snapshot.board',
     'surface.check', 'surface.declared', 'surface.explain', 'surface.grounding', 'surface.refusals',
