@@ -294,6 +294,27 @@ await check('two workspaces settle a decision, each from its own connection, and
   const no = await b.call(kb, 'decision.record', { topic: 'shared', decision: 'Another format', reason: 'x' });
   must(no.error === 'topic_decided' && no.current.id === d.id, no);
 });
+await check('what the person wants holds in all their workspaces, and one of them can do it differently', async () => {
+  const [ka, kb] = [`way-a-${run}`, `way-b-${run}`], topic = `way-${run}`;
+  const [a, b] = await Promise.all([ka, kb].map((k) => connect(bot(ann, k, 'claude', `check/${k}`))));
+  await Promise.all([a.call(ka, 'authority.mine'), b.call(kb, 'authority.mine')]);
+  b.listen(`event.kernel.${kb}.claim`);
+  const d = await a.call(ka, 'decision.record', { topic, decision: 'Small steps', reason: 'r', for: 'person', quote: 'small steps please' });
+  must(d.ok && d.decision.state === 'settled' && d.decision.for === 'person', d);
+  for (let t = Date.now(); !b.got.some((x) => x.data.id === d.id && x.data.for === 'person'); await sleep(20)) must(Date.now() - t < 5000, 'the other workspace was not told');
+  const got = (await b.call(kb, 'decision.recall', { topic })).decisions[0];
+  must(got?.for === 'person' && got.from === ka && got.quote === 'small steps please', got);
+  const no = await b.call(kb, 'decision.record', { topic, decision: 'Big steps', reason: 'r' });
+  must(no.error === 'topic_decided' && no.current.for === 'person' && /for: workspace/.test(no.hint), no);
+  const own = await b.call(kb, 'decision.record', { topic, decision: 'Big steps', reason: 'r', for: 'workspace', quote: 'big steps here' });
+  must(own.decision?.state === 'settled' && own.decision.over?.[0].id === d.id, own);
+  const { memory } = await b.call(kb, 'authority.mine');
+  must(memory.latest.some((x) => x.id === own.id && x.over) && !memory.latest.some((x) => x.id === d.id), memory);
+  const c = await connect(bot(bob, O, 'way', `check/${O}`));
+  must(!(await c.call(O, 'decision.recall', { workspace: ka, topic })).decisions.length, 'another person got it');
+  me.close(); me = await connect(person(ann));       // it ends with this check
+  must((await me.call(ka, 'kernel.vote', { about: d.id, value: 'reject' })).decision?.state === 'rejected', 'the person could not end it');
+});
 await check('another workspace may not change a record, unless its type is shared', async () => {
   const [ka, kb] = [`with-a-${run}`, `with-b-${run}`];
   const [a, b] = await Promise.all([ka, kb].map((k) => connect(bot(ann, k, 'claude', `check/${k}`))));
