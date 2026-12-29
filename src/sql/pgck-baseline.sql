@@ -7709,7 +7709,7 @@ $function$
 ;
 
 -- Tell the workspaces a shared decision names. An answer goes to its proposer as well.
-CREATE OR REPLACE FUNCTION ckp._tell_workspaces(p_iri text, p_vote jsonb DEFAULT NULL)
+CREATE OR REPLACE FUNCTION ckp._tell_workspaces(p_iri text, p_vote jsonb DEFAULT NULL, p_rewords text DEFAULT NULL)
  RETURNS void
  LANGUAGE sql
  SECURITY DEFINER
@@ -7719,7 +7719,8 @@ AS $function$
   SELECT l.seq, format('event.kernel.%s.claim', t.workspace),
          convert_to(jsonb_strip_nulls(jsonb_build_object(
            'id', p_iri, 'from', d.kernel, 'topic', d.body->>(C||'topic'), 'state', d.body->>(C||'decisionState'),
-           'decision', d.body->>'http://www.w3.org/2000/01/rdf-schema#label', 'vote', p_vote))::text, 'UTF8'),
+           'decision', d.body->>'http://www.w3.org/2000/01/rdf-schema#label', 'vote', p_vote,
+           'rewords', p_rewords))::text, 'UTF8'),
          jsonb_build_object('Ck-Seq', l.seq::text, 'Content-Type', 'application/json',
            -- the stream drops a second message with the same id, and the record's own event has the ledger's
            'Nats-Msg-Id', format('claim-%s-%s-%s', pg_current_xact_id(), t.workspace, substring(p_iri from '[0-9]+$')),
@@ -7840,6 +7841,7 @@ DECLARE
   v_name     text;
   v_old      record;
   v_same     record;
+  v_draft    record;    -- 0.5.5: its own open one, which this text takes the place of
   v_current  text;
   v_voice    text;
   v_role     text;
@@ -7889,10 +7891,28 @@ BEGIN
   -- one decision can cover several.
   PERFORM pg_advisory_xact_lock(hashtextextended('ckp.decision:'||v_topic, 0));
 
+  -- 0.5.5 — whoever proposed a decision may word it again while it waits. The new text stands
+  -- where the old one stood: it takes over from the same decision, names the same workspaces
+  -- unless told otherwise, and everyone answers anew. The person's words are not carried along,
+  -- because they were said about the old text.
+  SELECT * INTO v_draft FROM ckp._claims_of(v_proj) d
+   WHERE d.kernel = v_proj AND d.state = 'waiting' AND (d.iri = v_replaces OR d.id = v_replaces);
+  IF v_draft.iri IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(hashtextextended('ckp.decision:'||v_draft.topic, 0));
+    v_replaces := (SELECT d.iri FROM ckp._claims_of(v_proj) d
+                    WHERE d.iri = v_draft.body->>(C||'replaces') AND d.state = 'settled');
+    IF NOT p_payload ? 'with' THEN v_with := v_draft.circle; END IF;
+    -- a question to the person stays one until they have answered, here or in the chat
+    v_ask := v_ask OR (v_quote IS NULL AND COALESCE((v_draft.body->>(C||'needsPerson'))::boolean, false))
+                   OR EXISTS (SELECT 1 FROM ckp._said(v_draft.iri) x CROSS JOIN LATERAL ckp._voice(x.by, v_proj) w
+                               WHERE w.role = 'person' AND x.yes);
+  END IF;
+
   -- The same words again are not a conflict. From the same voice it is a repeat, usually
   -- because a reply was lost. From another voice it is that voice agreeing.
   SELECT * INTO v_same FROM ckp._claims_of(v_proj) d
    WHERE d.topic = v_topic AND d.state IN ('settled', 'waiting') AND d.words = v_text
+     AND NOT (d.iri IS NOT DISTINCT FROM v_draft.iri AND NOT (d.circle @> v_with AND d.circle <@ v_with))
    ORDER BY d.state DESC, d.kernel = v_proj DESC, d.ts DESC LIMIT 1;
   IF v_same.iri IS NOT NULL THEN
     IF v_same.kernel = v_proj AND v_same.state = 'settled' AND NOT v_with <@ v_same.circle THEN
@@ -7924,6 +7944,21 @@ BEGIN
         RETURN jsonb_build_object('ok', true, 'already', true, 'id', v_same.iri,
                                   'decision', ckp._decision(v_same.iri), 'agreement', ckp._agreement(v_same.iri));
       END IF;
+    ELSIF v_same.state = 'waiting' AND v_quote IS NOT NULL THEN
+      -- 0.5.5 — the person has answered in the chat. That settles a question the agent asked
+      -- by itself. It never replaces what the person confirmed: there only their own yes counts.
+      PERFORM ckp._keep_quote(v_same.id, v_quote);
+      PERFORM ckp._move_decision(v_same.iri, jsonb_build_object(C||'quoted', true,
+        C||'basis', STRENGTH[GREATEST(array_position(STRENGTH, v_basis), array_position(STRENGTH, v_same.basis))],
+        C||'needsPerson', EXISTS (SELECT 1 FROM ckp._claims_of(v_proj) d
+                                   WHERE d.iri = v_same.body->>(C||'replaces') AND d.basis = 'user-confirmed')));
+      IF ckp._agreement(v_same.iri)->>'state' = 'settled' THEN
+        PERFORM ckp._move_decision(v_same.iri, jsonb_build_object(C||'decisionState', 'settled'));
+        PERFORM ckp._takes_over(v_same.iri);
+      END IF;
+      PERFORM ckp._tell_workspaces(v_same.iri);
+      RETURN jsonb_build_object('ok', true, 'already', true, 'id', v_same.iri,
+                                'decision', ckp._decision(v_same.iri), 'agreement', ckp._agreement(v_same.iri));
     ELSE
       RETURN jsonb_build_object('ok', true, 'already', true, 'id', v_same.iri,
                                 'decision', ckp._decision(v_same.iri), 'agreement', ckp._agreement(v_same.iri));
@@ -7948,12 +7983,16 @@ BEGIN
 
   -- Taken: by one in force, by an open one of its own, or by one it has already said yes to.
   SELECT d.iri INTO v_current FROM ckp._claims_of(v_proj) d
-   WHERE d.topic = v_topic AND d.iri IS DISTINCT FROM v_old.iri
+   WHERE d.topic = v_topic AND d.iri IS DISTINCT FROM v_old.iri AND d.iri IS DISTINCT FROM v_draft.iri
      AND (d.held OR (d.state = 'waiting' AND ckp._answer_of(d.iri, v_proj)))
    ORDER BY d.state DESC, d.ts DESC LIMIT 1;   -- a waiting one first: that is the open question
   IF v_current IS NOT NULL THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'topic_decided',
-      'topic', v_topic, 'current', ckp._decision(v_current), 'agreement', ckp._agreement(v_current));
+      'topic', v_topic, 'current', ckp._decision(v_current), 'agreement', ckp._agreement(v_current))
+      || CASE WHEN EXISTS (SELECT 1 FROM ckp._claims_of(v_proj) d
+                            WHERE d.iri = v_current AND d.kernel = v_proj AND d.state = 'waiting')
+              THEN jsonb_build_object('hint', format('this workspace already proposed one on this topic, and it still waits. '
+                     'To change its text, record the new one with replaces: %s', v_current)) ELSE '{}'::jsonb END;
   END IF;
 
   v_ask := v_role <> 'person' AND (v_ask OR COALESCE(
@@ -7967,7 +8006,7 @@ BEGIN
             WHERE (SELECT w.role FROM ckp._voice(ckp._me(), u.name) w) IS DISTINCT FROM 'person')
     ELSE v_rule = 'bot' AND NOT v_ask AND cardinality(v_with) = 0 END;
   IF v_settled THEN
-    v_res := ckp._cannot_agree(v_with, v_topic, v_basis, ARRAY[COALESCE(v_old.iri, '')]);
+    v_res := ckp._cannot_agree(v_with, v_topic, v_basis, ARRAY[COALESCE(v_old.iri, ''), COALESCE(v_draft.iri, '')]);
     IF v_res IS NOT NULL THEN RETURN v_res; END IF;
   END IF;
 
@@ -7988,8 +8027,14 @@ BEGIN
     C||'threadTool', NULLIF(btrim(p_payload->>'tool'), ''))));
   PERFORM set_config('ckp.governed_act', '', true);
   PERFORM ckp._keep_quote(v_id, v_quote);
+  IF v_draft.iri IS NOT NULL THEN
+    PERFORM ckp._move_decision(v_draft.iri, jsonb_build_object(C||'decisionState', 'withdrawn',
+                                                               C||'stateReason', 'reworded as '||v_iri));
+  END IF;
   IF v_settled THEN PERFORM ckp._takes_over(v_iri); END IF;
-  PERFORM ckp._tell_workspaces(v_iri);
+  PERFORM ckp._tell_workspaces(v_iri, NULL, v_draft.iri);
+  -- a workspace that is not named any more still has the old one open in its chat
+  IF v_draft.iri IS NOT NULL AND NOT v_draft.circle <@ v_with THEN PERFORM ckp._tell_workspaces(v_draft.iri); END IF;
   RETURN jsonb_build_object('ok', true, 'id', v_iri, 'decision', ckp._decision(v_iri), 'agreement', ckp._agreement(v_iri))
       || COALESCE((SELECT jsonb_build_object('differs', jsonb_agg(jsonb_build_object('from', x.workspace, 'id', t.d->>'id',
                      'topic', t.d->>'topic', 'decision', t.d->>'decision', 'state', t.d->>'state') ORDER BY t.d->>'id' DESC))

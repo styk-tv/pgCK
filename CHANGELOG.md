@@ -3,6 +3,18 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.5.5 — in progress
+
+**A question gets its answer**
+
+- A decision that still waits can be worded again: `decision.record` with `replaces` naming it. The old text is
+  closed, the new one takes its place, and every named workspace answers anew. The event has `rewords`. A quote
+  does not move to the new text by itself.
+- When an agent asked with `ask`, the same decision with a `quote` settles it. It counts as `user-reported`.
+  What the person confirmed, and a kernel whose rule names the person, still need the person's own yes.
+- Fixed: a `quote` sent for a decision that was still waiting was lost without a message.
+
+
 ## 0.5.4 — 2026-12-29
 
 **Workspaces settle things together**
