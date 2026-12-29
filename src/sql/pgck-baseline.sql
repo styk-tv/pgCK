@@ -1172,10 +1172,11 @@ BEGIN
   -- canonical name, clauses 1-2 take over and BOTH spellings resolve there. This
   -- clause retires itself; it is not a permanent tolerance.
   -- 0.5.3: looked up by name. This used to read every graph in the store to find one, four
-  -- times for each new kernel.
-  SELECT array_agg(DISTINCT g.iri) INTO v_hits FROM pgrdf._pgrdf_graphs g
-   WHERE lower(g.iri) = lower(format('urn:ckp:%s/kernel/ck', v_raw))
-     AND pgrdf.count_quads(g.graph_id) > 0;
+  -- times for each new kernel. 0.5.8: OFFSET 0, or the planner counts every graph first.
+  SELECT array_agg(DISTINCT g.iri) INTO v_hits FROM (
+    SELECT x.iri, x.graph_id FROM pgrdf._pgrdf_graphs x
+     WHERE lower(x.iri) = lower(format('urn:ckp:%s/kernel/ck', v_raw)) OFFSET 0) g
+   WHERE pgrdf.count_quads(g.graph_id) > 0;
   IF v_hits IS NOT NULL AND array_length(v_hits, 1) = 1 THEN
     RETURN jsonb_build_object('project', regexp_replace(v_hits[1], '^urn:ckp:(.*)/kernel/ck$', '\1'),
       'clause', 'clause 4 — no sealed kernel anywhere; resolved onto the one spelling whose kernel GRAPH has substance',
@@ -8418,10 +8419,12 @@ BEGIN
     PERFORM pg_advisory_xact_lock(hashtextextended('ckp.decision:'||v_draft.topic, 0));
     v_replaces := (SELECT d.iri FROM ckp._claims_of(v_proj) d
                     WHERE d.iri = v_draft.body->>(C||'replaces') AND d.state = 'settled');
-    -- one of a wave asks whoever has a seat by now, and once the wave is over the same ones
+    -- A new text for one of a wave asks whoever has a seat by now. The same words ask the same
+    -- ones, or a no would be gone by recording them again, and so does a wave that is over.
     IF NOT v_named THEN
       v_wave := v_draft.body->>(C||'inWave');
-      v_with := CASE WHEN ckp._wave(v_wave)->>'state' = 'open' THEN ckp._wave_asks(v_wave, v_proj) ELSE v_draft.circle END;
+      v_with := CASE WHEN v_draft.words <> v_text AND ckp._wave(v_wave)->>'state' = 'open' THEN ckp._wave_asks(v_wave, v_proj)
+                     ELSE v_draft.circle END;
     END IF;
     v_way := CASE WHEN v_for IS NULL THEN v_draft.body->>(C||'wayOf') END;
     v_for := COALESCE(v_for, v_draft.way);
@@ -8670,8 +8673,10 @@ BEGIN
                       WHERE w.role IN ('own-bot', 'person')) THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_asked',
       'decision', ckp._decision(p_iri), 'you', v_voice,
-      'hint', format('this claim asks only %s. Tell %s what speaks against it, or ask it to name your workspace in `with`',
-                     array_to_string(v_proj || v_circle, ', '), v_proj));
+      'hint', CASE WHEN ckp._way(v_body->>(C||'wayOf')) = 'person'
+                   THEN format('this claim is for the person, so only they can say no to it. Tell %s what speaks against it', v_proj)
+                   ELSE format('this claim asks only %s. Tell %s what speaks against it, or ask it to name your workspace in `with`',
+                               array_to_string(v_proj || v_circle, ', '), v_proj) END);
   END IF;
   IF p_value = 'reject' AND p_reason IS NULL AND cardinality(v_circle) > 0 AND v_role IS DISTINCT FROM 'person' THEN
     RETURN jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'reason_required',
@@ -8970,7 +8975,7 @@ AS $function$
   SELECT COALESCE(array_agg(n.workspace ORDER BY n.nth), ARRAY[]::text[])
     FROM (SELECT s.workspace, min(s.nth) AS nth FROM ckp._seats(p_wave, NULL) s
            WHERE s.state = 'taken' AND s.workspace <> p_from GROUP BY s.workspace) n
-   WHERE ckp._workspace_answers(n.workspace);
+   WHERE ckp._workspace_answers(n.workspace) AND ckp._kernel_person(n.workspace) = ckp._kernel_person(p_from);
 $function$
 ;
 
@@ -9316,7 +9321,8 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'wave_closed', 'wave', v_w);
   END IF;
   v_space := CASE WHEN v_space IS NULL THEN v_proj ELSE ckp._slug(v_space) END;
-  IF ckp._kernel_person(v_space) IS DISTINCT FROM v_person OR (p_verb <> 'wave.leave' AND NOT ckp._workspace_answers(v_space)) THEN
+  -- a seat of a workspace that is retired, or somebody else's by now, can still be ended
+  IF p_verb <> 'wave.leave' AND (ckp._kernel_person(v_space) IS DISTINCT FROM v_person OR NOT ckp._workspace_answers(v_space)) THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'unknown_workspace', 'workspace', v_space,
       'hint', CASE WHEN ckp._kernel_person(v_space) IS DISTINCT FROM v_person THEN 'the chats of a wave belong to workspaces of one person'
                    ELSE 'this workspace is retired' END);

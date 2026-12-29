@@ -50,6 +50,125 @@ ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDE
 UPDATE ckp.refusal_registry SET plane = 'procedural'
  WHERE plane IS NULL AND sqlstate IN ('22004','42501','42601','55000','2BP01');
 
+CREATE OR REPLACE FUNCTION ckp._project_explain()
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  N       text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  -- ONE definition of "which project is this". Twelve call sites resolved it
+  -- inline in two spellings that DISAGREED on the empty string: ckp.dispatch
+  -- mapped '' to '', everything else mapped '' to 'demo' -- so an empty GUC
+  -- sent the affordance lookup and the write to different kernels.
+  --
+  -- The 'demo' fallback is itself a real kernel name, which makes it a landing
+  -- site for writes that belong to nobody. It lives HERE now, in one place, so
+  -- it can be made fail-closed in a single edit instead of twelve.
+  CANON   text := '^[a-z0-9]+(-[a-z0-9]+)*$';
+  v_raw   text := NULLIF(current_setting('ckp.project', true), '');
+  v_kid   text;
+  v_hits  text[];
+  v_ask   text;
+BEGIN
+  -- 0.4.79 — CLAUSE 0: NO KERNEL NAMED. This slot held 'demo' from the repo's
+  -- first day (816e9e3, 2026-05-16) and propagated to 14 load-bearing sites: an
+  -- EXAMPLE became infrastructure because no gate could refuse a default. It
+  -- invented a jurisdiction, so facts sealed declaring themselves governed by
+  -- urn:ckp:demo/kernel/ck -- a graph with ZERO quads, measured on a fresh boot
+  -- of the current release. Now: absent means ABSENT. The law is still readable
+  -- (surface.declared, surface.typecheck, instance.validate all work core-only);
+  -- what refuses is SEALING, because M2 (producedBy) is not optional -- a fact
+  -- must name whose law governs it. Not having germinated is a complete and
+  -- correct state, not a fault.
+  IF v_raw IS NULL THEN
+    RETURN jsonb_build_object('project', NULL, 'clause',
+      'clause 0 - no kernel named (ckp.project unset). The law is in force and readable; sealing refuses until a kernel is named, because a fact must say whose law governs it.',
+      'hits', '[]'::jsonb);
+  END IF;
+  v_kid := 'urn:ckp:'||v_raw||'/kernel';
+  -- 1. a CANONICAL spelling with its own sealed kernel wins outright. This is the
+  --    common path and costs one indexless scan of a small table. The canonical
+  --    guard is load-bearing: without it a non-canonical twin resolves to itself
+  --    and the split it exists to close survives (measured — see above).
+  IF v_raw ~ CANON AND EXISTS (SELECT 1 FROM ckp.instances i
+              WHERE i.body->>'type' = N||'Kernel' AND i.body->>'@id' = v_kid) THEN
+    RETURN jsonb_build_object('project', v_raw, 'clause',
+      'clause 1 — canonical, and it carries its own sealed ckp:Kernel', 'hits', to_jsonb(v_hits));
+  END IF;
+  -- 2/3. resolve case-insensitively against the CANONICAL sealed kernels — the
+  --      ones a germination today would have produced.
+  SELECT array_agg(DISTINCT i.body->>'@id') INTO v_hits
+    FROM ckp.instances i
+   WHERE i.body->>'type' = N||'Kernel'
+     AND lower(i.body->>'@id') = lower(v_kid)
+     AND regexp_replace(i.body->>'@id', '^urn:ckp:(.*)/kernel$', '\1') ~ CANON;
+  IF v_hits IS NOT NULL AND array_length(v_hits, 1) = 1 THEN
+    RETURN jsonb_build_object('project', regexp_replace(v_hits[1], '^urn:ckp:(.*)/kernel$', '\1'),
+      'clause', 'clause 2 — resolved onto the one CANONICAL SEALED kernel that answers to this name',
+      'hits', to_jsonb(v_hits));
+  ELSIF v_hits IS NOT NULL AND array_length(v_hits, 1) > 1 THEN
+    -- RAISE takes only `%`; a `%L` here would print the value followed by a
+    -- literal L. Format first, raise the formatted string. (Caught by the
+    -- negative control, which is the argument for having written one.)
+    RAISE EXCEPTION '%', format(
+      'ckp._project: kernel id %L is ambiguous — %s sealed kernels answer to it case-insensitively (%s). One kernel must have one spelling; resolve it by governance (seal a ckp:Supersession for the one that is not authoritative) rather than by guessing here.',
+      v_raw, array_length(v_hits, 1), array_to_string(v_hits, ', '));
+  END IF;
+  -- 4. NO SEALED KERNEL — RESOLVE ONTO THE SPELLING THAT HAS SUBSTANCE.
+  --
+  -- 0.4.54, and this gap was exposed by pgRDF's own report, not by pgCK. The
+  -- 0.4.51 rule resolved case only against SEALED kernels, so it closed the split
+  -- for pgck — which happens to have one — and did NOTHING for a kernel that
+  -- exists only as a GRAPH. Measured with pgCK's own project.resolve verb:
+  --     pgrdf -> clause 4 -> pgrdf   (urn:ckp:pgrdf/kernel/ck EMPTY)
+  --     pgRDF -> clause 5 -> pgRDF   (urn:ckp:pgRDF/kernel/ck, 25 triples, their doctrine)
+  -- sealedKernelsMatching [] for both. Two spellings, two surfaces, and the fix
+  -- shipped to end exactly that could not see it. A rule that only works for
+  -- kernels shaped like mine is not a rule.
+  --
+  -- The ordering principle is NOT "prefer the canonical spelling" — it is PREFER
+  -- THE SPELLING WITH SUBSTANCE, sealed beating graph, because the substrate must
+  -- derive from a fact rather than from a preference about names. Pointing pgrdf
+  -- at its empty canonical graph would be canonically tidy and would lose their
+  -- doctrine, which is the wrong trade every time.
+  --
+  -- Migration path, deliberately: the day a kernel seals a ckp:Kernel under its
+  -- canonical name, clauses 1-2 take over and BOTH spellings resolve there. This
+  -- clause retires itself; it is not a permanent tolerance.
+  -- 0.5.3: looked up by name. This used to read every graph in the store to find one, four
+  -- times for each new kernel. 0.5.8: OFFSET 0, or the planner counts every graph first.
+  SELECT array_agg(DISTINCT g.iri) INTO v_hits FROM (
+    SELECT x.iri, x.graph_id FROM pgrdf._pgrdf_graphs x
+     WHERE lower(x.iri) = lower(format('urn:ckp:%s/kernel/ck', v_raw)) OFFSET 0) g
+   WHERE pgrdf.count_quads(g.graph_id) > 0;
+  IF v_hits IS NOT NULL AND array_length(v_hits, 1) = 1 THEN
+    RETURN jsonb_build_object('project', regexp_replace(v_hits[1], '^urn:ckp:(.*)/kernel/ck$', '\1'),
+      'clause', 'clause 4 — no sealed kernel anywhere; resolved onto the one spelling whose kernel GRAPH has substance',
+      'hits', to_jsonb(v_hits));
+  ELSIF v_hits IS NOT NULL AND array_length(v_hits, 1) > 1 THEN
+    RAISE EXCEPTION '%', format(
+      'ckp._project: kernel id %L is ambiguous — %s non-empty kernel graphs answer to it case-insensitively (%s), and none carries a sealed ckp:Kernel to break the tie. Seal a ckp:Kernel under the canonical spelling; that resolves it permanently.',
+      v_raw, array_length(v_hits, 1), array_to_string(v_hits, ', '));
+  END IF;
+  -- 5. nothing behind any spelling. A canonical name is the germination path and
+  --    MUST stay open, or kernel.germinate is unreachable for every project that
+  --    does not exist yet.
+  IF v_raw ~ CANON THEN
+    RETURN jsonb_build_object('project', v_raw, 'clause',
+      'clause 5 — canonical, nothing sealed or graphed behind it yet; the germination path stays open',
+      'hits', '[]'::jsonb);
+  END IF;
+  -- 6. neither a seal nor a graph stands behind this name. Refuse with the slug,
+  --    the same message germination gives, so the two doors teach one rule.
+  RAISE EXCEPTION '%', format(
+    'ckp._project: kernel id %L is not canonical, no sealed kernel carries it and no kernel graph stands behind it. A project name is lowercase, dashes optional, one transport segment — use %L. (ckp.germinate_kernel refuses the same name; this door now applies the same rule, so a fact can never be sealed into a project that could not be germinated.)',
+    v_raw, ckp._slug(regexp_replace(v_raw, '^.*[:/]', '')));
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._dispatch_route(p_verb text, p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1069,10 +1188,12 @@ BEGIN
     PERFORM pg_advisory_xact_lock(hashtextextended('ckp.decision:'||v_draft.topic, 0));
     v_replaces := (SELECT d.iri FROM ckp._claims_of(v_proj) d
                     WHERE d.iri = v_draft.body->>(C||'replaces') AND d.state = 'settled');
-    -- one of a wave asks whoever has a seat by now, and once the wave is over the same ones
+    -- A new text for one of a wave asks whoever has a seat by now. The same words ask the same
+    -- ones, or a no would be gone by recording them again, and so does a wave that is over.
     IF NOT v_named THEN
       v_wave := v_draft.body->>(C||'inWave');
-      v_with := CASE WHEN ckp._wave(v_wave)->>'state' = 'open' THEN ckp._wave_asks(v_wave, v_proj) ELSE v_draft.circle END;
+      v_with := CASE WHEN v_draft.words <> v_text AND ckp._wave(v_wave)->>'state' = 'open' THEN ckp._wave_asks(v_wave, v_proj)
+                     ELSE v_draft.circle END;
     END IF;
     v_way := CASE WHEN v_for IS NULL THEN v_draft.body->>(C||'wayOf') END;
     v_for := COALESCE(v_for, v_draft.way);
@@ -1319,8 +1440,10 @@ BEGIN
                       WHERE w.role IN ('own-bot', 'person')) THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_asked',
       'decision', ckp._decision(p_iri), 'you', v_voice,
-      'hint', format('this claim asks only %s. Tell %s what speaks against it, or ask it to name your workspace in `with`',
-                     array_to_string(v_proj || v_circle, ', '), v_proj));
+      'hint', CASE WHEN ckp._way(v_body->>(C||'wayOf')) = 'person'
+                   THEN format('this claim is for the person, so only they can say no to it. Tell %s what speaks against it', v_proj)
+                   ELSE format('this claim asks only %s. Tell %s what speaks against it, or ask it to name your workspace in `with`',
+                               array_to_string(v_proj || v_circle, ', '), v_proj) END);
   END IF;
   IF p_value = 'reject' AND p_reason IS NULL AND cardinality(v_circle) > 0 AND v_role IS DISTINCT FROM 'person' THEN
     RETURN jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'reason_required',
@@ -1484,7 +1607,7 @@ AS $function$
   SELECT COALESCE(array_agg(n.workspace ORDER BY n.nth), ARRAY[]::text[])
     FROM (SELECT s.workspace, min(s.nth) AS nth FROM ckp._seats(p_wave, NULL) s
            WHERE s.state = 'taken' AND s.workspace <> p_from GROUP BY s.workspace) n
-   WHERE ckp._workspace_answers(n.workspace);
+   WHERE ckp._workspace_answers(n.workspace) AND ckp._kernel_person(n.workspace) = ckp._kernel_person(p_from);
 $function$
 ;
 
@@ -1815,7 +1938,8 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'wave_closed', 'wave', v_w);
   END IF;
   v_space := CASE WHEN v_space IS NULL THEN v_proj ELSE ckp._slug(v_space) END;
-  IF ckp._kernel_person(v_space) IS DISTINCT FROM v_person OR (p_verb <> 'wave.leave' AND NOT ckp._workspace_answers(v_space)) THEN
+  -- a seat of a workspace that is retired, or somebody else's by now, can still be ended
+  IF p_verb <> 'wave.leave' AND (ckp._kernel_person(v_space) IS DISTINCT FROM v_person OR NOT ckp._workspace_answers(v_space)) THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'unknown_workspace', 'workspace', v_space,
       'hint', CASE WHEN ckp._kernel_person(v_space) IS DISTINCT FROM v_person THEN 'the chats of a wave belong to workspaces of one person'
                    ELSE 'this workspace is retired' END);

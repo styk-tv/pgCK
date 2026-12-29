@@ -313,6 +313,16 @@ SELECT pg_temp.act('g15', 'mia-s104-gd_d', 'kernel.propose_change', '{"about":"u
 SELECT pg_temp.act('g16', 'mia-s104-gd_d', 'decision.record', pg_temp.d('pair', 'Two agree', '{}'));
 SELECT pg_temp.act('g17', 'mia-s104-gc_c', 'kernel.vote', pg_temp.v('g16', 'reject'));
 SELECT pg_temp.want('G9 a kernel that asks any other agent hears any other agent', 'g17', $$r->>'ok' = 'true' AND ckp._agreement(pg_temp.id('g16'))->>'state' = 'contested'$$);
+SELECT pg_temp.act('g60', 'mia-s104-ga_a', 'decision.record', pg_temp.d('stay', 'Stay so'));
+SELECT pg_temp.act('g60v', 'mia-s104-gb_b', 'kernel.vote', pg_temp.v('g60', 'reject'));
+SELECT pg_temp.act('g60l', 'mia-s104-gb_b', 'wave.leave', '{"reason":"done"}');
+SELECT pg_temp.act('g61', 'mia-s104-ga_a', 'decision.record', pg_temp.d('stay', 'Stay so', jsonb_build_object('replaces', pg_temp.id('g60'))));
+SELECT pg_temp.want('G9b the same words recorded again do not get rid of a no', 'g61', $$r->>'already' = 'true' AND r->>'id' = pg_temp.id('g60')
+  AND pg_temp.now_('g60') = 'waiting gb,gd' AND ckp._agreement(pg_temp.id('g60'))->>'state' = 'contested'$$);
+SELECT pg_temp.act('g62', 'mia-s104-gb_b', 'wave.join', '{"wave":"s104 Kept","quote":"q"}');
+SELECT pg_temp.act('g63', 'mia-s104-ga_a', 'decision.record', pg_temp.d('taste', 'Short replies', '{"for":"person","ask":true}'));
+SELECT pg_temp.act('g64', 'mia-s104-gc_c', 'kernel.vote', pg_temp.v('g63', 'reject'));
+SELECT pg_temp.want('G9c a claim for the person waits for the person alone', 'g64', $$r->>'error' = 'not_asked' AND r->>'hint' LIKE '%person%' AND NOT r->>'hint' LIKE '%`with`%'$$);
 
 -- one invitation has one author
 SELECT pg_temp.act('g20', 'mia-s104-ga_a', 'wave.invite', '{"wave":"s104 Kept","workspace":"s104-gc","chat":"c2","quote":"zebra said in ga","task":"giraffe one"}');
@@ -343,6 +353,16 @@ SELECT pg_temp.want('G16 the same words in another wave do not take the first cl
   AND r->'current'->>'id' = pg_temp.id('g30') AND pg_temp.now_('g30') LIKE 'waiting %'$$);
 SELECT pg_temp.act('g35', 'mia-s104-ga_a2', 'decision.record', pg_temp.d('same', 'Same words', jsonb_build_object('wave', true, 'replaces', pg_temp.id('g30'))));
 SELECT pg_temp.want('G17 unless that is said', 'g35', $$r->'decision'->'wave'->>'name' = 's104 Next' AND pg_temp.now_('g35') = 'waiting gd' AND pg_temp.now_('g30') LIKE 'withdrawn %'$$);
+
+-- a workspace that belongs to somebody else by now
+SELECT ckp.arrive('local-mia-s104-ge_f', 'bot', 'local-mia', 's104-ge', 'x/s104-ge') \g /dev/null
+SELECT pg_temp.act('g70', 'mia-s104-ge_f', 'wave.join', '{"wave":"s104 Next","quote":"q"}');
+SELECT pg_temp.act('g71', 'mia', 'kernel.propose_change', '{"about":"urn:ckp:s104-ge/kernel/ck","op":"set_kernel_policy","detail":{"field":"owner","value":"urn:ckp:participant:local-lou"}}', 's104-ge');
+SELECT pg_temp.want('(a workspace is handed over)', 'g71', $$r->>'state' = 'applied' AND ckp._kernel_person('s104-ge') = 'urn:ckp:participant:local-lou'$$);
+SELECT pg_temp.act('g72', 'mia-s104-ga_a2', 'decision.record', pg_temp.d('handed', 'After the handover'));
+SELECT pg_temp.want('G17b a workspace handed to somebody else is not asked', 'g72', $$pg_temp.now_('g72') = 'waiting gd'$$);
+SELECT pg_temp.act('g73', 'mia', 'wave.leave', '{"wave":"s104 Next","workspace":"s104-ge","chat":"f","reason":"handed over"}', 's104-ga');
+SELECT pg_temp.want('G17c and the person of the wave can end its seat', 'g73', $$r->'seat' @> '{"state":"left","reason":"handed over","endedBy":{"person":true}}'$$);
 
 -- a workspace that is retired, and one too many
 SELECT pg_temp.act('g42', 'mia', 'instance.retire', '{"id":"urn:ckp:s104-gd/kernel","reason":"done"}', 's104-gd');

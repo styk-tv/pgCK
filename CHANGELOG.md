@@ -20,13 +20,14 @@ All notable changes to `pgCK` are logged here.
 - `decision.record {wave: true}` is a claim of the wave: it asks every workspace that has a seat at that moment.
   Whoever gives up their last seat is not asked any more, and what waited only for them is in force. A no they gave
   stands, and what they agreed to is never replaced without them. A new text for an open claim asks whoever has a seat by
-  then. Closing a wave settles nothing.
+  then; the same words sent again ask the same ones. Closing a wave settles nothing.
 - `authority.mine` takes `threadName`, `tool` and `was`, so that a chat is found by the name of its window. It answers with
   `wave`, the one this chat is in.
 - The user's words and the task are in no record and in no event. Every chat of the user can read the task; the words
   go to the workspace that has the seat and the one that offered it, the others see `quoted: true`. Words sent when
   joining on another workspace's invitation are not kept, because that workspace could read them.
-- All chats of a wave belong to workspaces of one person. Other people's waves are not found.
+- All chats of a wave belong to workspaces of one person. Other people's waves are not found. A workspace that was
+  handed to somebody else, or retired, is not asked any more, and its seat can still be ended.
 - A `claim` event has `left` when a workspace is no longer asked. That workspace and the proposer get it too.
 - New in the law: `ckp:Seat`, `ckp:inWave`, and `goal` and `waveState` on `wave:Wave`, which the core declares now. No
   module has to be adopted for it. A `wave:Wave` record without a state stays what it was, a note on a board.
@@ -44,6 +45,8 @@ All notable changes to `pgCK` are logged here.
 
 - `agreement.approvedBy` has the reason of a yes, as `rejectedBy` has it for a no.
 - `too_many_workspaces` has a `hint`.
+- Faster on a door with many workspaces: reading a workspace's claims looks up its person once instead of once for each
+  claim, and connecting a new workspace no longer counts every graph of the store three times.
 
 ## 0.5.7 — 2026-12-29
 
