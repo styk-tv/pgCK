@@ -1,13 +1,15 @@
 // Checks a running test door over its real websocket, the way a tool would use it.
 //
 //   node check.mjs <key folder>      (tools/test-door.sh runs this)
+//   DOOR=127.0.0.1:8787 node check.mjs <key folder> --no-realm      a door without a realm
 //
 // Kernel names carry a random part, so it can be run again on the same door.
 import crypto from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const DOOR = '127.0.0.1:8788';
+const DOOR = process.env.DOOR ?? '127.0.0.1:8788';
+const NO_REALM = process.argv.includes('--no-realm');   // what needs one is skipped, not failed
 const CORE = 'https://conceptkernel.org/ontology/v3.11/core#';
 const dir = process.argv[2];
 const key = (f) => JSON.parse(readFileSync(join(dir, f), 'utf8'));
@@ -93,6 +95,7 @@ async function check(name, fn) {
   try { await fn(); passed++; console.log(`  ok    ${name}`); }
   catch (e) { failed++; console.log(`  FAIL  ${name}\n        ${e.message}`); }
 }
+const checkRealm = (name, fn) => NO_REALM ? console.log(`  skip  ${name}: this door has no realm`) : check(name, fn);
 const middle = (ms) => ms.toSorted((x, y) => x - y)[ms.length >> 1];
 const must = (cond, got) => { if (!cond) throw new Error(`got ${typeof got === 'string' ? got : JSON.stringify(got)}`); };
 const refused = (name, token) => check(`refused: ${name}`, async () => {
@@ -388,6 +391,17 @@ await check('another workspace may not change a record, unless its type is share
   const m = a.got.find((x) => x.by && JSON.stringify(x.data).includes('changed'));
   must(m?.by === `urn:ckp:participant:${b.sub}`, m ?? 'no event');
 });
+await check('another workspace may not say what belongs to a kernel\'s rules', async () => {
+  const [ka, kb] = [`mod-a-${run}`, `mod-b-${run}`];
+  const [a, b] = await Promise.all([ka, kb].map((k) => connect(bot(ann, k, 'claude', `check/${k}`))));
+  const adopt = (c, by, into) => c.call(by, 'instance.create', { type: `${CORE}Adoption`, adopts: 'urn:ckp:module:lexicon', intoProject: `urn:ckp:project:${into}`,
+    sourceDigest: 'a'.repeat(64), intoEpoch: 0 });
+  await a.call(ka, 'authority.mine');
+  const no = await adopt(b, kb, ka);
+  must(!no.ok && no.refused && no.code === 'not_your_workspace' && no.kernel === ka && no.hint, no);
+  const none = await adopt(b, kb, `mod-c-${run}`);
+  must(!none.ok && none.code === 'unknown_kernel', none);
+});
 await check('five new workspaces at once do not make anyone else wait', async () => {
   const t = Date.now(), took = (p) => p.then((r) => { must(r.kernel.exists, r); return Date.now() - t; });
   const five = Promise.all([1, 2, 3, 4, 5].map((n) => {
@@ -423,14 +437,14 @@ await check('one chat reads while six others write without a pause', async () =>
   console.log(`        ${reads.length} reads, each ${middle(reads)} ms (longest ${Math.max(...reads)}); ${writes.length} writes, each ${middle(writes)} ms`);
   must(middle(reads) < middle(writes) / 2, `a read took ${middle(reads)} ms, a write ${middle(writes)} ms`);
 });
-await check('a realm bot\'s kernel is created the same way', async () => {
+await checkRealm('a realm bot\'s kernel is created the same way', async () => {
   const k = `realm-${run}`;
   const c = await connect(sign(realm, { iss: 'https://realm.test', aud: 'pgck', sub: crypto.randomUUID(),
     azp: `bot-${k}.door`, preferred_username: `service-account-bot-${k}.door` }));
   const r = await c.call(k, 'authority.mine');
   must(r.kernel.exists && r.kernel.created === 'now' && r.you.voice === `kernel:${k}`, r);
 });
-await check('only the person a realm bot\'s kernel names is its person', async () => {
+await checkRealm('only the person a realm bot\'s kernel names is its person', async () => {
   const k = `named-${run}`, login = (sub, more) => connect(sign(realm, { iss: 'https://realm.test', aud: 'pgck', sub, ...more }));
   const b = await login(crypto.randomUUID(), { azp: `bot-${k}.door`, preferred_username: `service-account-bot-${k}.door` });
   const q = await b.call(k, 'decision.record', { topic: 'serious', decision: 'Yes', reason: 'r', ask: true });
