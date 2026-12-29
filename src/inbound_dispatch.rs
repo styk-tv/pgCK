@@ -1,4 +1,4 @@
-//! F1-inbound — the WSS governed-write bridge (SPEC.PGCK.NATS.LLD §7, the CKA-4 seam).
+//! F1-inbound — the WSS governed-write bridge.
 //!
 //! The old external Go relay did two jobs: drain `ckp.outbox` → NATS (pgCK's
 //! `-nats` build now owns that) AND run `ckp.dispatch` for a WSS-published action
@@ -23,7 +23,7 @@ pub struct InboundAction {
     /// The kernel segment the caller addressed, from `input.kernel.<K>.…`. Set as
     /// `ckp.project` for the dispatch transaction so the seal is gated by the
     /// caller's own composed surface. Without it every write fell to the
-    /// `DEFAULT 'demo'` in `ckp.dispatch` and sealed ungated (PASS-27).
+    /// `DEFAULT 'demo'` in `ckp.dispatch` and sealed ungated.
     pub kernel: String,
     /// The governed verb, parsed from `input.kernel.<K>.action.<verb>`.
     pub verb: String,

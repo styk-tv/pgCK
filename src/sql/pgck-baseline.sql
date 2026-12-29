@@ -281,7 +281,7 @@ ALTER TABLE ckp.proof ADD CONSTRAINT proof_id_not_null NOT NULL id;
 ALTER TABLE ckp.proof ADD CONSTRAINT proof_method_not_null NOT NULL method;
 ALTER TABLE ckp.proof ADD CONSTRAINT proof_verified_at_not_null NOT NULL verified_at;
 
--- 0.4.65 — SEALED PROOF OBLIGATIONS (§5b, ruling-1786820448218277000). ckp.proof
+-- 0.4.65 — SEALED PROOF OBLIGATIONS (§5b). ckp.proof
 -- carries no uniqueness: N proofs per fact was placed so the seal's exit could
 -- grow by agreement. An obligation is a governed proof-producer — registered
 -- through propose→vote→apply (add_proof_obligation), run at seal-exit for its
@@ -780,7 +780,7 @@ BEGIN
     enqueued_at   TIMESTAMPTZ NOT NULL DEFAULT now()
   );
   CREATE INDEX IF NOT EXISTS ckp_outbox_seq_idx ON ckp.outbox(seq);
-  -- 0.4.61 — the adoption pin ledger (ck-dev's defect: a module composed under a
+  -- 0.4.61 — the adoption pin ledger (the defect: a module composed under a
   -- sourceDigest of sixty-four zeros; the pin was judged by AdoptionShape and
   -- consulted by NOTHING). The substrate cannot verify a FILE-BYTE digest from
   -- triples, so the honest split is: file verification belongs to the loader at
@@ -999,8 +999,7 @@ $procedure$;
 --
 -- Slugging the segment would have been the silent fix, and silent is the
 -- disease: it would have re-pointed three kernels that were germinated before
--- the canonical rule existed (urn:ckp:pgRDF/kernel/ck and
--- urn:ckp:SuperAiHarness3000/kernel/ck are LOCKED graphs with 25 triples each)
+-- the canonical rule existed (mixed-case names, whose graphs are LOCKED)
 -- onto empty surfaces, with no error anywhere. So the resolution asks a fact
 -- instead of transforming a string:
 --
@@ -1022,9 +1021,8 @@ $procedure$;
 --     to clause 2 and lands on the sealed kernel that a germination would have
 --     produced.
 --   * "refuse anything non-canonical without a sealed kernel" stranded two live
---     components. urn:ckp:pgRDF/kernel/ck and urn:ckp:SuperAiHarness3000/kernel/ck
---     are LOCKED graphs with 25 triples each and NO sealed ckp:Kernel — they were
---     germinated before the canonical rule existed. Clause 5 grandfathers exactly
+--     components. Their kernel graphs, under mixed-case names, are LOCKED
+--     and have NO sealed ckp:Kernel — they were germinated before the canonical rule existed. Clause 5 grandfathers exactly
 --     those: the substrate still derives from a fact (their kernel graph), just a
 --     weaker one than a seal. It admits no NEW non-canonical name, because a name
 --     with neither a seal nor a graph has nothing behind it.
@@ -1333,15 +1331,14 @@ BEGIN
   -- would break re-adoption after a supersession. Dedupe at the read, keep the
   -- ledger's record of both acts intact.
   --
-  -- 0.4.57 — THE THIRD SPELLING, found by pgck-mcp the hard way. This accepted
+  -- 0.4.57 — THE THIRD SPELLING, found by a client the hard way. This accepted
   -- 'urn:ckp:<p>' and 'urn:ckp:<p>/kernel/ck' and MISSED 'urn:ckp:project:<p>' —
   -- which is the MOST principled form, because germinate_kernel seals exactly
   -- that IRI as the ckp:Project @id and the kernel's inProject points at it. So
   -- a caller who read the graph and used the Project's real IRI sealed an
   -- Adoption that was judged by AdoptionShape, ledgered, proof-digested — and
-  -- silently composed NOTHING. Measured by pgck-mcp (adoption at their seq 159,
-  -- intoEpoch 4, then a full materialization at epoch 5: modules [], digest
-  -- unchanged) and filed as the surface.modules ask on this kernel. pgCK's own
+  -- silently composed NOTHING, even after a full materialization (modules [],
+  -- digest unchanged). pgCK's own
   -- adoptions worked only because they copied A3's bare spelling — the composer
   -- rewarded the accident and ignored the principle. A sealed record whose
   -- declared value has no effect is R2's defect shape, inside the composer.
@@ -1553,7 +1550,7 @@ BEGIN
   -- So a TEST FIXTURE WIDENED THE PRODUCTION TYPE GATE, and every type declared
   -- anywhere on the substrate was admitted for every kernel.
   --
-  -- The consequence is the state pgCK.MCP filed as F10. The type gate read the
+  -- The consequence was a hole. The type gate read the
   -- whole store while the shape gate read the composed surface, so a class the
   -- store declares and the surface does not shape was ADMITTED and then judged
   -- by nothing — SHACL is target-driven, so validation never ran, and the seal
@@ -1673,9 +1670,8 @@ $function$
 -- pgRDF's v0.6.30 spec §4.4 states the contract this implements: seals land
 -- through the door → stamps projected into instances graphs → the fence census
 -- (judged-or-fenced, the MINUS-pair pgRDF proved) runs CONTINUOUSLY over RDF.
--- Until now sealed instances were relational-only (pgck-mcp's CL-A3, filed as
--- F20: "sealed instances are not in RDF, so this question is not expressible as
--- an affordance today"), which forced every oracle signal into a pgck-only
+-- Until now sealed instances were relational-only, so no question about
+-- them could be a SPARQL affordance, which forced every oracle signal into a pgck-only
 -- built-in — the exact SQL escape hatch pgRDF's §4.6 wants gone, because a
 -- built-in cannot be adopted by another kernel while a SPARQL affordance can.
 --
@@ -1807,7 +1803,7 @@ $function$
 --                The NEXT wave begins when the root moves — never mid-root.
 --
 -- Facts are relational (sealed instances), so this is a built-in, not a SPARQL
--- affordance — the F20 limit, stated by pgck-mcp: sealed instances are not in
+-- affordance: sealed instances are not in
 -- RDF yet. When stamp projection lands, each signal becomes a governed SPARQL
 -- read and this function retires into compatibility.
 CREATE OR REPLACE FUNCTION ckp.wave_signals(p_payload jsonb)
@@ -1821,8 +1817,8 @@ DECLARE
   W text := 'https://conceptkernel.org/ontology/v3.11/wave#';
   v_proj  text := ckp._project();
   v_pass  int  := (p_payload->>'pass')::int;
-  -- component alias convention: c-<project, dashes stripped> (c-pgck, c-pgckmcp);
-  -- override with {component} where the convention doesn't hold (ck-lib-js → c-cklib).
+  -- component alias convention: c-<project, dashes stripped> (my-app → c-myapp);
+  -- override with {component} where the convention doesn't hold.
   v_comp  text := COALESCE(p_payload->>'component', W||'c-'||replace(v_proj,'-',''));
   v_epoch int  := COALESCE((SELECT epoch FROM ckp.kernel_epoch WHERE kernel = v_proj), 0);
   v_this jsonb; v_next jsonb; v_sig jsonb;
@@ -1867,7 +1863,7 @@ BEGIN
       WHERE i.body->>'type' = W||'Operation'
         -- 0.4.62: opTarget has no canonical spelling — components address this
         -- kernel as its wave alias, its kernel URN, or its kernel/ck graph. Two
-        -- escalations from ck-dev sat unseen for a day because this matched the
+        -- escalations sat unseen for a day because this matched the
         -- alias alone. Same defect family as the intoProject spellings.
         AND i.body->>(W||'opTarget') IN (v_comp,
               'urn:ckp:'||v_proj||'/kernel', 'urn:ckp:'||v_proj||'/kernel/ck')));
@@ -2143,8 +2139,8 @@ $function$
 ;
 
 -- 0.4.61 — adoption.check: is any adopted module still what it was at first
--- sight, and is the sealed pin verifiable at all? Answers ck-dev's Cluster-F
--- defect (defect-1786649168553127000: a sourceDigest of 64 zeros composes) the
+-- sight, and is the sealed pin verifiable at all? Answers a
+-- defect (a sourceDigest of 64 zeros composes) the
 -- honest way: per adopted module, the FILE-BYTE sourceDigest is reported as
 -- verifiable:false with the reason (triples cannot recompute file bytes — that
 -- verification belongs to whatever loads the file), and the GRAPH digest is
@@ -2190,7 +2186,7 @@ BEGIN
       'graphDigestPinned', v_pin,
       'drifted', (v_pin IS NOT NULL AND v_pin <> v_now),
       -- 0.4.67: the structural plane, reported beside the copy plane. This is
-      -- the value a party on ANOTHER store compares (finding-1786716790912211000:
+      -- the value a party on ANOTHER store compares (before it,
       -- no consumer read path exposed a composed module's digest — this is that
       -- path, both planes, counts included). NULL structural pin = pinned
       -- before the structural plane existed; re-pins at next fresh composition.
@@ -2558,7 +2554,7 @@ CREATE OR REPLACE FUNCTION ckp._structural_digest(p_graph bigint)
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
--- 0.4.67 — THE STRUCTURAL PLANE (§5b alignment, finding-1786862028710113000).
+-- 0.4.67 — THE STRUCTURAL PLANE (§5b).
 --
 -- _surface_digest is the COPY plane: sha256 over rendered lines with blank-node
 -- LABELS included, so it moves on every reload and no third party can recompute
@@ -2603,7 +2599,7 @@ BEGIN
   -- the engine says, and NOTHING would report it.
   --
   -- Delegation is gated on a MEASUREMENT, not on a version number. Verified
-  -- 2026-09-01 on ckdev, three graphs of different shape:
+  -- 2026-09-01 on three graphs of different shape:
   --   urn:ckp:core            47d24485627e459f… identical
   --   urn:ckp:module:wave     97f1066fc04460bb… identical
   --   urn:ckp:pgck/kernel/ck  8788ee647b5f2e4c… identical
@@ -2828,8 +2824,7 @@ BEGIN
     -- quad (<class> a owl:Class) and reported graph_changed:true, so a caller
     -- who declared constraints got a class carrying none and no complaint --
     -- the same family as detail/proposalDetail and the inert epoch. Reported by
-    -- pgCK.MCP against urn:ckp:pgck-mcp/type/ToolProjection: two property
-    -- shapes sent, one quad applied, nothing validatable.
+    -- a client: two property shapes sent, one quad applied, nothing validatable.
     --
     -- Emit the NodeShape too, with the same per-property gate add_property uses.
     -- A malformed property is REFUSED here, never dropped: silently narrowing a
@@ -2954,8 +2949,7 @@ END;
 $function$
 ;
 
--- pgCK#41 — the substrate-derived instance stamp. Salvaged from the bench WIP
--- (it lived only in the pgck.localhost database, in no git ref) and re-pointed
+-- pgCK#41 — the substrate-derived instance stamp. Re-pointed
 -- v3.8 -> v3.11. Emits the four properties ckp:InstanceShape requires of every
 -- Instance: producedBy (the processing kernel), createdBy (the verified
 -- participant, resolved by seal step 0 — never from the payload),
@@ -3735,7 +3729,7 @@ BEGIN
     END;
   END IF;
 
-  -- 4c-bis. DELEGATE AFFORDANCE (0.4.113, finding-1790274701975363000) — an
+  -- 4c-bis. DELEGATE AFFORDANCE (0.4.113) — an
   --     add_affordance with delegate:true projects a ROUTE: the registry row
   --     (delegate=true, the declared topics) that ckp._dispatch_route resolves
   --     to the 0A000 seam, and the sealed ckp:Affordance that declares it —
@@ -3870,7 +3864,7 @@ CREATE OR REPLACE FUNCTION ckp.bump_epoch(p_kernel text)
 AS $function$
 DECLARE v_epoch integer;
 BEGIN
-  -- 0.4.90 (§2 epoch convention, ask from CK.Lib.Js PASS-9 §1). This seeded the
+  -- 0.4.90 (§2 epoch convention). This seeded the
   -- absent row at 1 and then incremented it, so a virgin kernel's FIRST apply
   -- moved 1 -> 2 while every READ had been rendering the same absent row as 0
   -- (six COALESCE(...,0) sites) and apply's fromEpoch rendered it as 1. Epoch 1
@@ -4079,8 +4073,7 @@ BEGIN
     -- old error said the first when the second was true. A caller following
     -- JSON-LD habit sends {"@type": …} and is told it gave no type; a caller
     -- nesting {"type": …, "body": {…}} is told the same. Both then re-send the
-    -- one field they already sent. pgCK.MCP lost two calls to exactly this
-    -- (F9) before reading the spec. Name the shape instead of the field.
+    -- one field they already sent. Name the shape instead of the field.
     IF p_payload ? '@type' OR (jsonb_typeof(p_payload->'body') = 'object'
                                AND ((p_payload->'body') ? '@type')) THEN
       RETURN jsonb_build_object('ok', false, 'error', 'type_not_readable_here', 'sqlstate', '42704',
@@ -4120,7 +4113,7 @@ BEGIN
       v_keyiri := N || v_key;                                        -- v3.7 core key -> core NS (gate + task.create)
     ELSE
       v_keyiri := v_ns || v_key;                                     -- other undeclared -> under the type's NS
-      -- 0.4.113 (finding-1790275356381905000) — MINTED, AND SAID. The seal stands
+      -- 0.4.113 — MINTED, AND SAID. The seal stands
       -- (B4); the reply carries {code: undeclared_key, key, mintedAs} so a caller
       -- learns the key was never judged. Same band as instance.validate.
       v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_keyiri);
@@ -4331,9 +4324,9 @@ $function$
 
 -- 0.4.90 (Q-1) — THE ROSTER AS THE DOOR WILL COMPUTE IT, both halves, named.
 --
--- CK.Lib.Js asked for `roster` on the wire so R-11 could read "my kernel is in
--- the roster and the door answers me". The 2026-08-29 ruling
--- (ruling-1788038690953958000) changed what the honest answer IS: the grant set
+-- A client asked for `roster` on the wire so it could read "my kernel is in
+-- the roster and the door answers me". Since 2026-08-29 the honest answer is
+-- wider than the setting: the grant set
 -- is the GUC *unioned with* every sealed ckp:Kernel, refreshed ~5s by the tick.
 -- Reporting only the GUC would now UNDER-report, and a kernel absent from the
 -- reported roster that nonetheless answers is exactly the confusing shape this
@@ -4389,8 +4382,7 @@ AS $function$
             'bgworker tick — germination IS existence. This is what the SUBSTRATE holds; the '
             'broker mints per CONNECT and a LIVE socket keeps what it was minted with, so a '
             'name appearing here reaches a NEW connection, not an existing one. Reconnect '
-            'first, then diagnose the door. Authority: ruling-1788038690953958000 — read the '
-            'ruling, do not rely on this paraphrase. THREE POPULATIONS, and a name absent from '
+            'first, then diagnose the door. THREE POPULATIONS, and a name absent from '
             'all three was never germinated and cannot germinate until seeded: ledgerOnly is '
             'sealed-but-unconfigured, gucOnly is configured-but-unsealed, ghosts hold graphs '
             'with no sealed Kernel at all.');
@@ -4407,7 +4399,7 @@ $function$
 -- "state is not health" one layer down, so adopt their words rather than mint
 -- ours.
 --
--- Measured motivation, ckdev 2026-09-01: 60 MB across 38 graphs and 148 quad
+-- Measured on a bench, 2026-09-01: 60 MB across 38 graphs and 148 quad
 -- partitions — ~1.58 MB per graph, so a self-service germination costs ~3.2 MB
 -- before anything is sealed into it. Four graphs were `stale` and every one was
 -- a `validate-scratch` leftover: 11% of the graphs on that bench were validation
@@ -5256,7 +5248,7 @@ BEGIN
   -- derived under v_proj's law, and ckp.seal stamps M2 (producedBy) from
   -- ckp._project(), i.e. the ckp.project GUC — which, in the bgworker, was
   -- whatever the last dispatch left (see _dispatch_route, 0.4.113). Two sources
-  -- for one seal is how a Run came to say runOf pgck-mcp / producedBy ckh.
+  -- for one seal is how a Run came to say runOf one kernel / producedBy another.
   -- Pin the GUC to the kernel being computed, transaction-local, and hand the
   -- caller's value back on exit (orbit_drain ticks several kernels in one
   -- transaction). A raise between here and the restore unwinds the pin with the
@@ -5536,7 +5528,7 @@ END;
 $function$
 ;
 
--- 0.4.113 — A TURTLE STRING LITERAL, NOT A SQL ONE (finding-1790274706957174000).
+-- 0.4.113 — A TURTLE STRING LITERAL, NOT A SQL ONE.
 -- germinate_kernel interpolated the caller's label with format('%L'): SQL-literal
 -- quoting, which doubles an apostrophe ('') and switches to E'…' when a backslash
 -- is present. Turtle escapes an apostrophe as \' inside a single-quoted literal
@@ -5602,8 +5594,8 @@ BEGIN
   -- can ever reach. Refuse at the door with the slug it should use.
   -- p_project is ONE transport segment, not an IRI. The metacharacter test alone
   -- let ':' and '/' through, so a caller passing the project URN
-  -- ('urn:ckp:project:ck-lib-js') germinated a graph named
-  -- <urn:ckp:urn:ckp:project:ck-lib-js/kernel/ck> -- structurally valid, and
+  -- ('urn:ckp:project:my-app') germinated a graph named
+  -- <urn:ckp:urn:ckp:project:my-app/kernel/ck> -- structurally valid, and
   -- reachable by nobody. Measured on the bench: 22 asserted triples in exactly
   -- that graph. Require a bare segment; the metacharacter case keeps its own
   -- message because the slug is actionable there.
@@ -5627,7 +5619,7 @@ BEGIN
   v_owner := COALESCE((SELECT a.person FROM ckp.arrivals a WHERE a.participant = ckp._participant(v_sub) AND a.kind = 'bot'),
                       'urn:ckp:participant:' || ckp._slug(v_sub));
 
-  -- 0.4.89 (F-TAKEOVER, finding-1788052032938005000): germination CLEARS the kernel
+  -- 0.4.89 (F-TAKEOVER): germination CLEARS the kernel
   -- graph and re-stamps ownedBy, and until now nothing refused a SECOND germination
   -- of a project someone else owns. Every verified identity holds publish on every
   -- ROSTERED segment (auth_callout::permissions_for mints input.kernel.<k>.id.<own
@@ -5635,7 +5627,7 @@ BEGIN
   -- wipe a live kernel's graph and stamp itself as its owner. The act was always
   -- ATTRIBUTED — the four stamps never lie — but attribution is a record, not a
   -- refusal, and a destructive act must be refused. It also blocked the bootstrap
-  -- cure for finding-1788051883233705000: a self-grant on your own segment is only
+  -- cure for a new name: a self-grant on your own segment is only
   -- safe once re-germination is gated, or the hazard goes from bounded to open.
   --
   -- Ownership lives on the sealed ckp:Project (ckp:ownedBy); existence is the sealed
@@ -5810,8 +5802,8 @@ BEGIN
   -- line overrode it session-wide, and the orbit tick ran later in the same
   -- session — so ckp.seal's M2 stamp (producedBy, from ckp._project()) named
   -- whichever kernel had LAST dispatched, while the Run's @id and runOf named
-  -- the orbit job's kernel. Measured 2026-09-24 (finding-1790252500067489000):
-  -- ≥100 pgck-mcp Runs stamped producedBy ckh; a READ by a merely-rostered
+  -- the orbit job's kernel. Measured 2026-09-24:
+  -- ≥100 Runs of one kernel stamped producedBy another; a READ by a merely-rostered
   -- seat then primed the next tick to write into that seat's graph, which is
   -- how a never-germinated name acquired 1187 quads (the `ghosts` population).
   -- A dispatch leaves no kernel behind: s92 (a) is the cross-transaction probe.
@@ -5837,7 +5829,7 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'unknown_affordance', 'sqlstate', '42704', 'verb', p_verb)
       || jsonb_build_object('req', req);
   ELSIF COALESCE((v_aff->>'delegate')::boolean, false) THEN
-    -- 0.4.113 (finding-1790274701975363000) — THE SEAM CARRIES THE CALL. This
+    -- 0.4.113 — THE SEAM CARRIES THE CALL. This
     -- answered 0A000 with prose and told nobody: "the declared inTopic/outTopic
     -- carry the call" was a sentence, not a frame. ckp._carry_delegated answers
     -- verb_delegated AND enqueues one frame on event.kernel.<k>.<verb> — the
@@ -5982,7 +5974,7 @@ BEGIN
   -- (a check that is not a verb does not exist): the closed set of refusal
   -- codes, their typed sqlstate classes, and what each teaches.
   WHEN 'surface.refusals' THEN
-    -- 0.4.90 (Q-2 + Q-3, CK.Lib.Js). registryDigest is sha256 over the ORDERED
+    -- 0.4.90 (Q-2 + Q-3). registryDigest is sha256 over the ORDERED
     -- code set, so a client caches on the digest and re-reads only when the set
     -- actually moves. plane rides per row and is NULL where the classification
     -- would be a guess (see the registry table comment).
@@ -6125,8 +6117,8 @@ BEGIN
         -- Apply EVERY patchable task field the caller sent (closed allow-list = the task
         -- model's mutable properties; never arbitrary keys), preserving JSON type with ->
         -- not ->> so a number stays a number end-to-end. Pre-0.4.3 this hardcoded only
-        -- lifecycle_state + priority — it silently dropped title (CK.Lib.Js report 2.1) and
-        -- ->> coerced priority 1 → "1" (report 2.2).
+        -- lifecycle_state + priority — it silently dropped title and
+        -- ->> coerced priority 1 → "1".
         FOREACH v_fld IN ARRAY ARRAY['title','priority','lifecycle_state','part_of_goal','target_kernel'] LOOP
           IF p_payload ? v_fld THEN
             cur := cur || jsonb_build_object(N||v_fld, p_payload->v_fld);
@@ -6177,8 +6169,8 @@ BEGIN
   -- DECLARED. This sealed N||'Edge' = urn:ckp:board/Edge unconditionally. That
   -- class is declared in ONE file, examples/example.kernel.ttl, which no module
   -- can load (import_module knows {task, goal}), so the path COULD NOT SEAL FOR
-  -- ANY PARTICIPANT ON ANY KERNEL SURFACE, regardless of grants — measured by
-  -- pgCK.MCP as F6 and re-measured here: SELECT ?g ?p WHERE { GRAPH ?g { ?s ?p
+  -- ANY PARTICIPANT ON ANY KERNEL SURFACE, regardless of grants — measured:
+  -- SELECT ?g ?p WHERE { GRAPH ?g { ?s ?p
   -- <urn:ckp:board/Edge> } } returns ZERO ROWS fleet-wide.
   --
   -- Worse, 0.4.42's own comment in ckp._type_admitted asserted the exit
@@ -6288,7 +6280,7 @@ CREATE TABLE IF NOT EXISTS ckp.refusal_registry (
   code     text PRIMARY KEY,
   sqlstate text NOT NULL,
   teaches  text,
-  -- 0.4.90 (Q-3, CK.Lib.Js): which PLANE refused — `declared` (the law: a shape,
+  -- 0.4.90 (Q-3): which PLANE refused — `declared` (the law: a shape,
   -- an undeclared term, an unresolved shape) or `procedural` (the code path:
   -- a missing argument, a privilege, a lifecycle state). Deliberately NULLABLE:
   -- the ruling scoped this to "where the classification is mechanical; entries
@@ -6959,7 +6951,7 @@ BEGIN
   -- the real law (a board-declaring project's Task is judged there, M4 =
   -- board/shape/Task, measured). The projection namespace mismatch is
   -- tests/v312-tdd case 16's RED and the next train's fix; changing projection
-  -- semantics mid-release would break the oci-germination bundle agreements.
+  -- semantics mid-release would break what bundles rely on.
   v_validation := pgrdf.validate(v_scratch_g, ckp._composed_shapes(p_project));
 
   IF NOT (v_validation->>'conforms')::boolean THEN
@@ -8480,7 +8472,7 @@ BEGIN
   -- exactly that inert applied. Refuse at propose, which is what P0-E promised.
   IF v_op = 'add_affordance' THEN
     v_detail := COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb);
-    -- 0.4.113 — A DELEGATE PROJECTS A ROUTE, NOT A QUERY (finding-1790274701975363000).
+    -- 0.4.113 — A DELEGATE PROJECTS A ROUTE, NOT A QUERY.
     -- The door carried a vocabulary for delegated verbs (delegate, inTopic,
     -- outTopic, the 0A000 seam) and no path that could register one: this gate
     -- demanded detail.query, so the governed route was closed, and a declaration
@@ -8869,7 +8861,7 @@ BEGIN
   -- install, which belongs to no kernel because install runs before any kernel
   -- exists. So a kernel that had registered two verbs of its own read
   -- {derived: [], unsealed: [its two]} and then SEALED SUCCESSFULLY through
-  -- instance.create, a verb neither list named. pgCK.MCP filed that as F11 and
+  -- instance.create, a verb neither list named. A client
   -- inferred `derived` counts materialized affordances while instance-plane
   -- verbs are granted by role; the inference is refuted — both lists answer the
   -- same question, and they answered it against different predicates.
@@ -8962,7 +8954,7 @@ END;
 $function$
 ;
 
--- 0.4.113 — THE DELEGATE SEAM CARRIES THE CALL (finding-1790274701975363000).
+-- 0.4.113 — THE DELEGATE SEAM CARRIES THE CALL.
 -- A verb whose registry row says delegate=true is served by the TOOL TIER, and
 -- the tool tier is a client seat: it hears event.kernel.<k>.> and result.kernel.
 -- <k>.> (auth_callout::permissions_for) and publishes only on its own
@@ -8972,8 +8964,8 @@ $function$
 -- requester, kernel, req, affordance, at}, X-User-ID = the CALLING seat, never
 -- the serving kernel's (a serve refuses its own acts). The tool answers by
 -- sealing a completed ckp:Run whose realizes cites `affordance` — the publish
--- grant it already holds — and the caller joins on realizes. Agreed with the
--- harness kernel (ckh) and the reviewing seat, 2026-09-24.
+-- grant it already holds — and the caller joins on realizes. Agreed
+-- with the serving side, 2026-09-24.
 --
 -- THE REQUEST IS A FACT, NOT ONLY A FRAME. A frame is deleted from the outbox
 -- the moment it drains, so a call with effects in the tool tier would leave no
@@ -9073,7 +9065,7 @@ COMMENT ON FUNCTION ckp._carry_delegated(jsonb, text, text, jsonb) IS
   'event.kernel.<k>.<verb> naming that Run, so the tool tier can hear it and the ledger records '
   'who asked. Refuses an unattributed call (42501) and a routed verb nobody declared (42704). Internal.';
 
--- 0.4.113 — THE DELEGATE REGISTRAR (finding-1790274701975363000). The sibling of
+-- 0.4.113 — THE DELEGATE REGISTRAR. The sibling of
 -- register_query_affordance for a verb the TOOL TIER serves: no plan, because
 -- there is no body to compile — what the proposal projects is the route. The
 -- registry row (delegate=true) makes ckp._dispatch_route answer verb_delegated
@@ -9196,7 +9188,7 @@ END;
 $function$
 ;
 
--- 0.4.65 — SEALED PROOF OBLIGATIONS (§5b, ruling-1786820448218277000).
+-- 0.4.65 — SEALED PROOF OBLIGATIONS (§5b).
 --
 -- The design fact this builds on: ckp.proof carries NO uniqueness — N proofs
 -- per fact was placed so the seal's exit could grow by agreement. An obligation
@@ -9271,8 +9263,8 @@ CREATE OR REPLACE FUNCTION ckp._oblig_digest_match(p_instance_id text, p_body js
 AS $function$
 -- THE DEBUT CHECK (§5b): "the surfaceDigest this candidate cites was sealed by
 -- an Epoch." Pure read. Returns NULL on satisfaction, the refusal text
--- otherwise. Closes the fabricated-digest hole ck-lib-js measured
--- (finding-1786716799509380000): a wave:Pass citing an invented sixty-four-hex
+-- otherwise. Closes the fabricated-digest hole: a
+-- wave:Pass citing an invented sixty-four-hex
 -- digest sealed verified:true, because the shape gate judges FORM and nothing
 -- judged REFERENCE. This check judges reference — against the sealed Epoch
 -- instances themselves, never a parallel record.
@@ -9337,7 +9329,7 @@ CREATE OR REPLACE FUNCTION ckp._oblig_structural_pin(p_instance_id text, p_body 
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
--- 0.4.72 (vision §2.0b, the synapse-regrowth gate of the sporaxis design) —
+-- 0.4.72 (vision §2.0b, the synapse-regrowth gate) —
 -- the graph being adopted must be STRUCTURALLY the graph first pinned under
 -- that IRI. First sight passes (nothing to compare, TOFU as declared); a
 -- structural mismatch against an existing pin refuses: someone swapped the
@@ -9584,7 +9576,7 @@ BEGIN
   -- "pending" forever, so every other kernel reading the gated property saw
   -- outstanding work that no longer existed.
   --
-  -- pgCK.MCP found it from outside and filed it as F15, and its reasoning is the
+  -- A client found it from outside, and its reasoning is the
   -- correct one: it counted those proposals as pending "because the declared
   -- property is the only one another kernel can rely on". A retraction that only
   -- a private key records is not a retraction — it is a note.
@@ -9850,8 +9842,8 @@ BEGIN
   ELSE
     -- 0.4.64 — REFUSE, do not mint. This minted anon:<fresh-uuid> per call, so
     -- every unattributed write became a permanent fact belonging to nobody and
-    -- N naked-path seals presented as N distinct participants (ck-dev's
-    -- finding-1786732252462817000; quorum was closed at 0.4.62, and THIS closes
+    -- N naked-path seals presented as N distinct participants (quorum
+    -- was closed at 0.4.62, and THIS closes
     -- unattributability itself). The door is unaffected: its anonymous tier is
     -- subscribe-only and never reaches seal; a verified connection always sets
     -- ckp.requester. Only the naked path (psql / pgRDF-side SPI) lands here,
@@ -10095,9 +10087,8 @@ BEGIN
     INSERT INTO ckp.proof(about, method, digest) VALUES (p_instance_id, 'obligation:'||v_ob, v_sha);
   END LOOP;
 
-  -- 4c. IDENTITY EVIDENCE (0.4.70) — the sealed half of the fleet identity
-  -- contract (pgRDF operation-1786906298085342000, confirmed by pgck in
-  -- operation-1786897156122855000). Two GUCs, relay-set on the channel clients
+  -- 4c. IDENTITY EVIDENCE (0.4.70) — the sealed half of the identity
+  -- contract with pgRDF. Two GUCs, relay-set on the channel clients
   -- cannot write, land as proof rows so verified-at-time becomes SEALABLE
   -- EVIDENCE riding the ledger into every future epoch, instead of the
   -- substrate's unrecorded word. The attach list is CLOSED at these two:
@@ -10615,7 +10606,7 @@ BEGIN
       END;
     END LOOP;
   END IF;
-  -- Bench-proven form (reconciled from pgck.localhost, 2026-08-08): the graph
+  -- Bench-proven form (2026-08-08): the graph
   -- is materialized BEFORE validation. pgrdf.validate does not entail and
   -- entailment is per-graph, so without this the candidate's rdf:type closure
   -- is invisible to targetClass resolution and a malformed entry can conform
@@ -10692,7 +10683,7 @@ BEGIN
   FOR v_key, v_val IN SELECT key, value FROM jsonb_each(v_body) LOOP
     CONTINUE WHEN v_key IN ('type', '@id', 'sub');
     CONTINUE WHEN ckp._is_envelope(v_body, v_key) AND NOT v_propmap ? v_key;
-    -- 0.4.113 (finding-1790275356381905000) — AN UNDECLARED KEY IS REPORTED.
+    -- 0.4.113 — AN UNDECLARED KEY IS REPORTED.
     -- A key the composed surface does not declare was minted under the type's
     -- namespace and the dry-run said conforms:true with no word about it — an
     -- open shape does not refuse an extra predicate — so a caller could believe a
@@ -10718,8 +10709,8 @@ BEGIN
   -- This serialized the body alone, so every requirement arriving by PARENT
   -- CLOSURE was invisible: wave:Pass receives EpochShape via wave:Pass ⊑
   -- ckp:Epoch, so epoch and surfaceDigest are demanded at seal — and this
-  -- dry-run said conforms:true to a body missing both (ck-dev's escalation
-  -- operation-1786642612862085000, reproduced here on 0.4.61 before fixing).
+  -- dry-run said conforms:true to a body missing both (reproduced on 0.4.61
+  -- before fixing).
   -- Same root as the 0.4.60 propmap fix, one layer over: ancestors resolved in
   -- the property MAP but never STAMPED on the dry-run candidate. The derived
   -- stamps join too, exactly as seal composes them, so InstanceShape's
@@ -10851,7 +10842,7 @@ CREATE OR REPLACE FUNCTION ckp.verb_canon(p_verb text)
 AS $function$
   SELECT CASE p_verb
     WHEN 'task.create'     THEN 'instance.create'
-    WHEN 'kernel.create'   THEN 'instance.create'   -- CK.Lib.Js fix: instance, not propose
+    WHEN 'kernel.create'   THEN 'instance.create'   -- instance, not propose
     WHEN 'edge.create'     THEN 'instance.link'
     WHEN 'task.update'     THEN 'instance.update'
     WHEN 'instances.list'  THEN 'instance.query'

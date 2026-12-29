@@ -1,4 +1,4 @@
-//! In-memory EdDSA (Ed25519) JWT verifier for the pgCK auth-callout (F-A / SPEC.OAUTH2 §3.3).
+//! In-memory EdDSA (Ed25519) JWT verifier for the pgCK auth-callout.
 //!
 //! Pure, offline, no network, no NATS, no pg: given an in-memory Ed25519 public key — loaded once
 //! from the configured realm's JWKS at startup — and a compact JWT, verify the signature *and* the
@@ -886,14 +886,14 @@ mod tests {
                 .unwrap()
                 .holder
         };
-        let bot = holder("service-account-bot-ck-dev.door", "bot-ck-dev.door");
+        let bot = holder("service-account-bot-web-app.door", "bot-web-app.door");
         assert!(!bot.human);
-        assert_eq!(bot.kernel.as_deref(), Some("ck-dev"));
+        assert_eq!(bot.kernel.as_deref(), Some("web-app"));
         // an unusual client name yields no kernel, never a guess
         assert_eq!(holder("service-account-x", "reporting").kernel, None);
         assert_eq!(holder("service-account-x", "bot-Not_Ok.door").kernel, None);
         // a person speaks for no kernel, whatever client they logged in through
-        let person = holder("alice", "bot-ck-dev.door");
+        let person = holder("alice", "bot-web-app.door");
         assert!(person.human);
         assert_eq!(person.kernel, None);
     }
@@ -1078,7 +1078,7 @@ mod tests {
 
     #[test]
     fn kernel_names_are_one_lowercase_segment() {
-        for ok in ["pgck", "ck-lib-js", "a1"] {
+        for ok in ["pgck", "my-app", "a1"] {
             assert!(is_kernel_name(ok), "{ok}");
         }
         for bad in ["", "pgCK", "a.b", "a--b", "-a", "a-", "a b", "a>"] {

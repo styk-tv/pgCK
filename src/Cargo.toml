@@ -24,7 +24,7 @@ crate-type = ["cdylib", "lib"]
 # pgRDF: pgrx's per-PG features are mutually exclusive, so a default
 # makes the wrong thing implicit.
 #
-# nats-client IS default (A0, PASS-25 d-25-pgck-2). The identity plane —
+# nats-client IS default. The identity plane —
 # auth-callout responder, JWT verifier, every pgck.* identity GUC — lives
 # behind it, so a build without it has no security floor and nothing in the
 # artifact says so. The shared builder (ck-rust-builder) passes no --features,
@@ -56,14 +56,12 @@ pg_test = []
 #   - pgCK is a NATS CLIENT of the bundled / cluster nats-server
 #   - bgworker LISTENs ckp_ledger_appended, publishes via async-nats
 #   - JetStream-assist available when pgck.nats_js_stream GUC is set
-#   - per SPEC.PGCK.NATS-BIDIRECTIONAL.v0.2 §3 and TASKS.PGCK.S4-BUNDLED-NATS.v0.1
 embedded-nats = ["dep:tokio"]
 nats-client = ["dep:tokio", "dep:async-nats", "dep:futures-util", "dep:nkeys", "dep:data-encoding"]
 
 [dependencies]
 pgrx = "0.19"               # caret range, exactly as pgRDF — must match the
-                            # cargo-pgrx CLI. Under SPEC.RUST-BUILDER.CK.v3.11
-                            # §3 the builder no longer takes a CLI version from
+                            # cargo-pgrx CLI. The builder no longer takes a CLI version from
                             # the caller: it reads the resolved pgrx from
                             # Cargo.lock and installs `=<that>`. So the caret
                             # here and the lock must agree, and Cargo.lock is
@@ -75,7 +73,7 @@ pgrx = "0.19"               # caret range, exactly as pgRDF — must match the
 # acts as a client of the bundled / cluster nats-server. Optional +
 # gated by `nats-client`. Default features include `jetstream`,
 # `websockets`, server_2_10..2_14 — keep them; the JS-assist publish
-# path (TASKS.PGCK.S4-BUNDLED-NATS.v0.1 step 2) uses the JetStream API.
+# path uses the JetStream API.
 async-nats = { version = "0.48", optional = true }
 # StreamExt for consuming the inbound relay subscription (Subscriber: Stream).
 # Gated under nats-client; default-features off keeps it light.

@@ -8,7 +8,7 @@
 - **Strongly typed over pure NATS.** Participants — browsers, agents, services — reach a kernel through exactly one capability, `ckp.dispatch(verb, payload)`, over NATS-WSS. No REST endpoint, no SQL handle, no query engine is ever exposed. **The door is the whole surface.**
 - **Multi-participant by design.** Many participants act on one kernel at once; every fact seals into the shared graph and emits to NATS, so they converge on a single governed truth — without anyone holding more than the door.
 - **Provable by construction.** Every landing runs `validate → seal → HMAC-chained ledger → verifiable proof`, in one transaction. Nothing lands that violates its shape. Each change carries **PROV-O** provenance and a proof anyone can re-verify.
-- **Self-governing.** A kernel changes its *own* types by consensus — `propose → vote → apply` — so the very next write is bound by a quorum-approved shape, with a proof chain from proposal to applied epoch.
+- **Self-governing.** A kernel changes its *own* types by agreement — propose, vote, in force — so the very next write is bound by a shape its parties agreed to, with a proof chain from proposal to applied epoch.
 
 This is the **Concept Kernel Protocol** (CKP, v3.12 wave). The root ontology ships **in this repository** at [`ontology/v3.12/core.ttl`](ontology/v3.12/core.ttl), pinned by a per-revision `.sha256` sidecar beside it — so the law a release enforces is a file you can hash yourself:
 
@@ -31,40 +31,61 @@ bash examples/hello-kernel/run.sh
 
 ```
 ① activate the kernel                CK.activate(kernel, { wssEndpoint, token })
-② land sealed, proof-chained state   create(Project) → proof_digest, verified
+② land sealed, proof-chained state   create(Book) → proof_digest, verified
 ③ read it back + re-verify the proof verify · query
 ④ PROVE enforcement is real          incomplete → REFUSED · anonymous → REFUSED
 ⑤ relate + traverse                  link → reach
 ```
 
-And here's what your app (or browser, or agent) actually writes — cklib over NATS-WSS, nothing else. Types are the root ontology's own (always full IRIs on the wire):
+And here's what your app (or browser, or agent) actually writes — cklib over NATS-WSS, nothing else. Types are full IRIs on the wire:
 
 ```js
 import { CK } from 'cklib';
-// realm-connected (quick-install door ②): your token is verified AT the door,
-// and the seal derives who-you-are from the wire — identity is never payload
+// your token is verified AT the door, and the seal derives who-you-are from the wire —
+// identity is never payload. Your workspace's first connection created the kernel 'demo'.
 const k = await CK.activate('demo', { wssEndpoint: 'wss://host/wss', token });
 
-const Project = 'https://conceptkernel.org/ontology/v3.11/core#Project';
-const p = await k.create(Project, { label: 'hello', projectKind: 'personal',
-                                    ownedBy: 'urn:ckp:participant:you' });
-//   ownedBy is DOMAIN data — any IRI you designate. WHO SEALED IT is not yours
-//   to claim: createdBy is stamped from your verified connection.
+// a type of your own, in your own kernel. Proposing is agreeing, and at first your
+// agent's yes is enough — so this is in force when the call returns
+const Book = 'urn:ckp:demo/type/Book';
+await k.propose('add_class', { class: Book,
+                               properties: [{ path: 'urn:ckp:demo/type/title', minCount: 1 }] });
+//   → { ok: true, state: 'applied', epoch: 1 }
+
+const p = await k.create(Book, { title: 'Hello' });
 //   → { ok: true, id, verified: true, proof_digest }   — sealed + proof-chained in one
 //     transaction, stamped createdBy / producedBy / sealedAtEpoch / conformsToShape
 
-await k.create(Project, { label: 'incomplete' });   // omit shape-required fields
+await k.create(Book, {});                      // leave out what the type requires
 //   → { ok: false }   — REFUSED at the seal, with every violated clause named
 
-// and on the ANONYMOUS bundle (door ①), this same create refuses too:
+// and on an ANONYMOUS connection the same create refuses too:
 //   → 'unattributed write refused' — there are no anonymous facts, only
 //     anonymous readers. A fact belonging to nobody never lands.
 
 await k.verify(p.id);                          // independently re-checks the proof chain
-await k.reach(p.id, '…/core#ownedBy');         // traverse the links you've sealed
+await k.query(Book);                           // the records of this type
 ```
 
 Every step asserts. The client holds exactly one capability — `ckp.dispatch` — and **cannot** run SQL, reach the query engine, or land a fact that did not pass its shape gate and mint a proof. That is the point: the door is the only surface, the engine is invisible. *(Full runnable example: [oci-germination `hello-kernel`](https://github.com/sporaxis-com/oci-germination/tree/main/examples/hello-kernel).)*
+
+## Whose kernel it is, and who has to agree
+
+- **A workspace gets its kernel by connecting.** Nobody has to set it up first. `kernel.germinate` with a name makes one by hand.
+- **Its owner is a person** on the door below: the one whose key the workspace connects with. The agents of the workspace act for them. On a door with realm logins the agent itself is the owner at first.
+- **A kernel goes to a new owner** only with the present owner's own yes.
+- **One rule says who has to agree to a change**, and the owner can change it:
+
+  | Rule | A change takes effect when |
+  |---|---|
+  | `bot` (at first) | the kernel's own agent agrees |
+  | `bot+bot` | an agent of another workspace agrees as well |
+  | `bot+human` | the kernel's own agent and its person agree |
+  | `human` | its person agrees |
+
+  Under the first two rules, the person's own yes is enough as well.
+- **Proposing is the first yes.** A change that needs nobody else is in force when the call returns. Otherwise the reply says who is still missing, in `waitingFor`.
+- **A type is changed only where it is declared.** The shared law, a module and another project's types are not yours to change. You make types of your own beside them.
 
 ## What a concept kernel means
 
@@ -103,8 +124,8 @@ gh attestation verify oci://ghcr.io/styk-tv/pgck:0.4.109-pg18-amd64 --repo styk-
 - **Governed write + proof** — `validate → seal → HMAC-chained ledger → verifiable proof`, atomic, SHACL-gated against the kernel's own shape. `instance.verify` re-checks the chain independently; `instance.retire` is a retraction seal.
 - **Kernel-derived typed surface** — generic typed `create` against the kernel's *declared* shape; `query` / `update` / `validate` over declared properties (full SHACL `ValidationReport`); per-kernel sealed transition maps; governed `concept.match`; declared-predicate `link` / `reach` that **traverses** participant links (by bare id or `@id`).
 - **A workspace remembers, and settles things with others** — `decision.record` keeps what was decided, why, and how it was agreed: by agents, on a quote of yours, or by your own login. A decision can name other workspaces: it waits for each of them and then holds for all.
-- **Self-changing types** — `propose → vote → apply` mutates the kernel shape by quorum; the next seal is bound by it, with a full proof chain from proposal to applied epoch. Quorum is a count of *distinct accountable parties*; a `shared` kernel refuses a quorum of one, and says so.
-- **Ownership is immovable, not merely checked** — `ckp:ownedBy` cannot be patched by anyone, owner included, and neither can the kernel's quorum policy. There is deliberately **no ownership-transfer verb yet**: a lawful hand-over must itself be governed, and until it exists, ownership simply does not move.
+- **Self-changing types** — a proposal that its kernel's rule settles changes the kernel's shape; the next seal is bound by it, with a full proof chain from proposal to applied epoch. Every tool and chat of one workspace counts as *one voice*.
+- **Ownership moves only by agreement** — `ckp:ownedBy` cannot be patched by anyone, owner included, and neither can the rule of a kernel. Both change through a proposal, and a new owner needs the present owner's own yes.
 - **Authority narrows, never widens** — in-kernel roles can only *restrict* what a participant may do per action; they can never grant beyond the substrate floor, and an owner cannot be narrowed out of their own kernel.
 - **Acting on behalf of someone is a server-derived fact** — an agent's seal carries `onBehalfOf` stamped from the verified connection; a client that puts it in the payload has it **stripped**, not honoured.
 - **Rules can be scoped to a named set** — a law bound to a `ckp:Scope` binds its members and no one else, so a kernel can hold several regimes at once without them leaking into each other.
@@ -178,7 +199,7 @@ The local loop runs in Docker. On a Mac that is [Colima](https://github.com/abio
 just up          # start pgck-dev, building first if needed
 just build       # after a change: build, deliver, reload pgck-dev
 just psql        # psql into pgck-dev
-just smoke-s4    # governed suite (s4…s98), in its own throwaway stack
+just smoke-s4    # governed suite (s4…s100), in its own throwaway stack
 just smoke-s34   # fresh-install gate (CREATE EXTENSION from zero)
 just test-login  # Rust tests of the login and message path
 just test-door   # the door above with this repo's build in it, on 127.0.0.1:8788, checked and removed

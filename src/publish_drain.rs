@@ -16,8 +16,7 @@
 //! Failures (SPI errors, channel-send errors) log via `pgrx::log!` and
 //! continue — never panic, never fail-stop the bgworker. Rows that were
 //! drained by the DELETE but failed to enqueue into the nats_client
-//! thread are lost (matches the publish-edge lossy model per
-//! `SPEC.CKP.v3.8-rc-09-nats §4.2`).
+//! thread are lost: the publish edge is lossy by design.
 
 use pgrx::bgworkers::BackgroundWorker;
 use pgrx::log;

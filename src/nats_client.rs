@@ -5,8 +5,7 @@
 //! bundled / cluster `nats-server` (per `pgck.nats_url` GUC), and
 //! exposes a synchronous publish API the LISTEN/NOTIFY drain calls into.
 //!
-//! Architecture per SPEC.PGCK.NATS-BIDIRECTIONAL.v0.2 §3 / §4 and
-//! TASKS.PGCK.S4-BUNDLED-NATS.v0.1 step 2:
+//! Architecture:
 //!
 //!   pgrx side (any PG backend thread)
 //!     │
@@ -62,8 +61,7 @@ static RELAY_STARTED: OnceLock<()> = OnceLock::new();
 // The kernel segment is a WILDCARD, not a literal. Hardcoding `pgCK` here made the
 // relay a second policy point: the callout mints grants per `pgck.kernels`, but a
 // kernel it granted was never subscribed, so every non-pgCK kernel was silently
-// unreachable (measured PASS-27: CK-dev, pgCK.MCP, CK.Lib.Js, and `Dictionary`,
-// which held a grant and no listener). Subscription is TRANSPORT; the callout grant
+// unreachable: it held a grant and had no listener. Subscription is TRANSPORT; the callout grant
 // is POLICY. `*` matches exactly one token, and the grant filter already forbids
 // NATS metacharacters in a kernel name, so a dotted name can never widen this.
 const RELAY_IN_SUBJECT: &str = "input.kernel.*.action.>";
@@ -76,7 +74,7 @@ const RELAY_OUT_PREFIX: &str = "event.kernel.pgCK.";
 const RELAY_ID_SUBJECT: &str = "input.kernel.*.id.*.action.>";
 
 /// The NATS auth-callout request subject pgCK answers on when it owns admittance
-/// (`pgck.nats_account_seed` set). SPEC.OAUTH2 §3.2.
+/// (`pgck.nats_account_seed` set).
 const CALLOUT_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
 
 /// Material the relay thread needs to serve the pgCK-owned auth-callout responder.
@@ -111,7 +109,7 @@ pub fn init(url: String, js_stream: Option<String>) {
 ///
 /// `headers` is a slice of `(name, value)` pairs that get serialised
 /// into a NATS header block (`HPUB` wire form on async-nats's side).
-/// pgCK always stamps at least `Ck-Seq: <ledger.seq>` per CK.Lib.Js v1.3
+/// pgCK always stamps at least `Ck-Seq: <ledger.seq>` for the browser client
 /// client-side dedup.
 pub fn publish(subject: &str, payload: &[u8], headers: &[(String, String)]) -> Result<(), String> {
     let handle = CLIENT.get().ok_or("nats client not initialised")?;
@@ -154,7 +152,7 @@ pub fn publish_js(
 /// on `result.kernel.pgCK.<verb>`. Independent of the publish thread (`init`).
 ///
 /// When `callout` is provided, the same connection also serves the pgCK-owned
-/// auth-callout responder on `$SYS.REQ.USER.AUTH` (SPEC.OAUTH2 §3.2) — verify
+/// auth-callout responder on `$SYS.REQ.USER.AUTH` — verify
 /// the CONNECT token, mint the scoped user-JWT, sign with the account key.
 pub fn init_relay(url: String, callout: Option<CalloutContext>) {
     if RELAY_STARTED.get().is_some() {
@@ -231,11 +229,11 @@ async fn connect_with_retry(who: &str, url: &str) -> async_nats::Client {
 struct RoutedInbound {
     /// The kernel segment the caller addressed. Carried through to `ckp.project`
     /// so the seal is gated by the caller's own surface. Dropping it is what made
-    /// every door-sealed fact resolve to project `demo` and pass ungated (PASS-27).
+    /// every door-sealed fact resolve to project `demo` and pass ungated.
     kernel: String,
     /// `Some(sub)` when routed from `input.kernel.<K>.id.<sub>.action.<verb>` —
     /// the callout granted publish ONLY on the connection's own `<sub>` segment,
-    /// so the value is broker-enforced (subject-scoping, SPEC.SECURITY hop 4).
+    /// so the value is broker-enforced (subject-scoping).
     identity: Option<String>,
     verb: String,
     result_subject: String,
@@ -356,10 +354,10 @@ fn run_relay_thread(url: String, callout: Option<CalloutContext>) {
     });
 }
 
-/// The auth-callout responder loop (SPEC.OAUTH2 §3.2, hop 3). Pure per-request:
+/// The auth-callout responder loop. Pure per-request:
 /// decode → verify (in-memory JWK, no egress) → mint scoped user-JWT → signed
 /// AuthorizationResponse to the request's reply inbox. Fail-open-to-anonymous,
-/// never-to-admitted (SPEC.SECURITY §7.2).
+/// never-to-admitted.
 async fn run_callout(client: async_nats::Client, ctx: CalloutContext) {
     use futures_util::StreamExt;
 
@@ -573,27 +571,27 @@ mod tests {
         assert_eq!(r.result_subject, "result.kernel.pgCK.task.create");
     }
 
-    /// PASS-27's defect, as a test that fails if the kernel segment is ever
+    /// An older defect, as a test that fails if the kernel segment is ever
     /// hardcoded again: a NON-pgCK kernel must route, and must carry its own
     /// segment through to `ckp.project` and its own reply subject. Before the fix
     /// this returned `None` — every non-pgCK kernel was silently unreachable, and
     /// every pgCK write was gated by project `demo`.
     #[test]
     fn route_inbound_carries_a_non_pgck_kernel_segment() {
-        let r = route_inbound("input.kernel.CK-dev.action.instance.query").expect("routes");
-        assert_eq!(r.kernel, "CK-dev");
+        let r = route_inbound("input.kernel.my-app.action.instance.query").expect("routes");
+        assert_eq!(r.kernel, "my-app");
         assert_eq!(r.identity, None);
         assert_eq!(r.verb, "instance.query");
-        assert_eq!(r.result_subject, "result.kernel.CK-dev.instance.query");
+        assert_eq!(r.result_subject, "result.kernel.my-app.instance.query");
 
         let sub = "some-verified-sub"; // synthetic — never a captured identity
         let r = route_inbound(&format!(
-            "input.kernel.CK-dev.id.{sub}.action.instance.create"
+            "input.kernel.my-app.id.{sub}.action.instance.create"
         ))
         .expect("routes");
-        assert_eq!(r.kernel, "CK-dev");
+        assert_eq!(r.kernel, "my-app");
         assert_eq!(r.identity.as_deref(), Some(sub));
-        assert_eq!(r.result_subject, "result.kernel.CK-dev.instance.create");
+        assert_eq!(r.result_subject, "result.kernel.my-app.instance.create");
     }
 
     /// The kernel segment stays ONE token. A name carrying a dot would otherwise
@@ -601,9 +599,9 @@ mod tests {
     /// such names, and this asserts the parser agrees rather than trusting it.
     #[test]
     fn route_inbound_kernel_is_exactly_one_token() {
-        // `CK.Lib.Js` — the parser must read kernel `CK`, then fail to find
+        // `My.App` — the parser must read kernel `My`, then fail to find
         // `action.`/`id.` after it, rather than silently accepting a dotted name.
-        assert_eq!(route_inbound("input.kernel.CK.Lib.Js.action.x"), None);
+        assert_eq!(route_inbound("input.kernel.My.App.action.x"), None);
         // empty kernel token
         assert_eq!(route_inbound("input.kernel..action.x"), None);
     }

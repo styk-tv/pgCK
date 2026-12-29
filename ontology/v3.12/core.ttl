@@ -400,7 +400,7 @@ ckp:realizes a owl:ObjectProperty ;
 
 ckp:runOf a owl:ObjectProperty ;
   rdfs:domain ckp:Run ; rdfs:range ckp:Affordance ;
-  rdfs:comment "The affordance this run realizes. LOCALITY-LIMITED REFERENCE, and stating that is the point of this comment: the instance gate checks nodeKind and cardinality only — that a well-formed IRI is present, NEVER that anything answers to it. Do not read RunShape's minCount 1 as a guarantee the affordance exists. Measured 2026-08-22 (superaiharness3000, finding-1787389837394731000): a successful apply seals ZERO ckp:Affordance fleet-wide — 37 registered routes, 2 Materializations, 0 Affordances, ckp.register_derived_affordance with no call sites — so on this substrate TODAY every conforming runOf necessarily names a referent that does not exist, and the only way to satisfy the constraint is to cite a phantom. superaiharness3000 refused to do so rather than fake the link, which is the correct reading. This is the exact mirror of wave:ruledAtPass, which is typed xsd:integer and so CANNOT name the Pass instance it was ruled at: one required reference points at nothing, the other cannot point at something real. Same chain, specified in prose and typed twice from opposite ends. An existence check belongs with the release that makes apply seal the Affordance (#56); until then this reference is a claim by its author, not a fact the gate established." .
+  rdfs:comment "The affordance this run realizes. The gate checks only that a well-formed IRI is given, not that an affordance of that name exists, so this is what the author of the run says." .
 
 ckp:startedAt a owl:DatatypeProperty ;
   rdfs:domain ckp:Run ; rdfs:range xsd:dateTime .
@@ -780,7 +780,7 @@ ckp:KernelShape a sh:NodeShape ;
   sh:property [ sh:path ckp:declaresAffordance ; sh:nodeKind sh:IRI ] ;
 
   # ── THE SEVEN CONSTANTS (v3.12 RC1) ───────────────────────────────────────
-  # Filed against RC1 by sporaxis: declared, and reached by NO sh:path — so
+  # These were declared, and reached by NO sh:path — so
   # each was minted onto whatever sent it, with no datatype, range or
   # cardinality. The fourth declaration-with-no-reader of the 2026-08-22 pass,
   # after projectKind, ckp:plane and derivedBy — and the largest, because the
@@ -1014,7 +1014,7 @@ ckp:TransitionShape a sh:NodeShape ;
   sh:property [ sh:path ckp:fromState ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:toState   ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] .
 
-# RC2: intoProject added, filed by sporaxis — Adoption is per-project, so a
+# RC2: intoProject added — Adoption is per-project, so a
 # Supersession removing one had nothing scoping it to the sealer.
 #
 # DELIBERATELY NOT minCount 1, and this is not timidity. Supersession is the ONLY
@@ -1184,7 +1184,7 @@ ckp:ScoreShape a sh:NodeShape ;
   sh:property [ sh:path ckp:computedAtEpoch ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
   sh:property [ sh:path ckp:wasGeneratedBy  ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] .
 
-# RC2: targetClass -> targetSubjectsOf. Filed by sporaxis as "cannot compel an
+# RC2: targetClass -> targetSubjectsOf. The complaint was "cannot compel an
 # executable affordance to carry a body". True, but blanket minCount was the
 # wrong cure: this shape targeted ckp:Affordance — the SAME target as
 # AffordanceShape — so requiring sparqlBody would have made EVERY affordance

@@ -1,4 +1,4 @@
-//! NATS auth-callout responder — pgCK-owned admittance (SPEC.OAUTH2 §3.2/§3.3).
+//! NATS auth-callout responder — pgCK-owned admittance.
 //!
 //! pgCK IS the verifier (Option A). On each connection NATS publishes an
 //! authorization request to `$SYS.REQ.USER.AUTH`; this module:
@@ -67,8 +67,7 @@ fn subject_token(sub: &str) -> String {
     }
 }
 
-/// Governance-derived admittance permissions (SPEC.OAUTH2 §5 Tier 2, subject-scoped
-/// per SPEC.SECURITY hop 4), minted over the deployment's configured kernel set
+/// Governance-derived admittance permissions (subject-scoped), minted over the deployment's configured kernel set
 /// `kernels` — NEVER a hardcoded `pgCK` literal (pgCK#30). A `demo` or
 /// `Dictionary` deployment thus grants on its OWN kernel's subjects. The set is
 /// the kernels the DEPLOYMENT hosts; narrowing to the kernels a given identity is
@@ -813,7 +812,7 @@ mod tests {
 
         let sub = "e2e-verified-sub"; // synthetic
         let issuer = "https://pgck-e2e.invalid/realms/e2e"; // .invalid — never routable
-        let audience = "account"; // the resource aud shape (SPEC.SECURITY §3)
+        let audience = "account"; // the resource aud shape
         let kid = "e2e";
 
         let realm = fresh_ed25519();
