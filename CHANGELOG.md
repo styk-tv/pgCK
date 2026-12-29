@@ -3,6 +3,31 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.5.1 — in progress
+
+**Layout**
+
+- The Rust crate, with its SQL, is `src/`. Support scripts are in `tools/`, the example kernel is
+  in `tests/examples/`.
+- `compose/` is one small stack: a builder and a database that share a folder. `just up` starts
+  `pgck-dev`. `just build` builds, delivers, reloads it, and fails if the running build is not the
+  one delivered.
+- Removed: the local NATS-WSS stack, the auth-callout test stack, `smoke-s3`, `smoke-s5`,
+  `PROVENANCE.md` and `RELEASE_NOTES.md`. This file is the record of changes.
+
+**Fixes made as 0.4.113, which was never tagged**
+
+- The orbit tick seals its Runs under the kernel it computes for, not the one the worker last
+  served (s92).
+- `kernel.germinate` accepts a label with an apostrophe (s93).
+- A verb handed to a tool now routes: `add_affordance {verb, delegate:true}` registers and declares
+  it in one act, and a call to it is sealed and carried on `event.kernel.<k>.<verb>` (s94).
+- `validate` and `create` report undeclared keys instead of minting them silently (s95).
+- An upgrade hardens new functions exactly as a fresh install does (s96).
+
+**Tests:** smoke-s4 (88 tests), smoke-s34, the Rust tests, and an upgrade from 0.4.113.
+
+
 ## 0.4.88 — germination stamps its own transport segment
 
 **Emission and shape move in one act — this release is that act.** The root revision
