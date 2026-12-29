@@ -49,6 +49,14 @@ All notable changes to `pgCK` are logged here.
 - Fixed: one such change on `ckp:Vote` or `ckp:Decision` could lock a kernel, because nothing could be agreed or
   decided after it.
 
+**A new law is not damage**
+
+- `surface.check` compares each part of the surface with its own record: the shared law with what `ckp.boot()`
+  loaded, a module with what was adopted, the kernel's own types with what was sealed. The findings are
+  `LAW DRIFT`, `MODULE DRIFT` and `SOURCE DRIFT`.
+- Fixed: after an update of the shared law, or after adopting a module, a kernel reported `healthy: false` and
+  `SURFACE DRIFT` although nothing was wrong. `note` now says that the law was updated or a module was adopted.
+
 **Through which client**
 
 - `decision.record`, `kernel.vote` and `kernel.propose_change` take `client`, for example `pgck-mcp 0.5.17`.

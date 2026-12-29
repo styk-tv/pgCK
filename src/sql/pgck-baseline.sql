@@ -721,6 +721,9 @@ BEGIN
   IF v_shapes = 0 THEN
     RAISE EXCEPTION 'ckp.boot: core ontology at % loaded 0 sh:NodeShape — refusing to run with an unenforced core', p_core_ttl_path;
   END IF;
+  -- 0.5.5: which law was loaded, so that surface.check can tell a new law from a changed one
+  INSERT INTO ckp.config(k,v) VALUES ('core_digest', ckp._structural_digest(v_core))
+    ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v;
   -- Ring repair (fresh install, measured 2026-08-08): the per-graph tables
   -- this boot just created belong to the CALLING superuser — boot cannot be a
   -- ck_substrate definer because pg_read_file is superuser-gated — while every
@@ -4789,6 +4792,9 @@ DECLARE
   v_n      int;
   v_find   jsonb := '[]'::jsonb;
   v_state  text;
+  v_law    text := (SELECT v FROM ckp.config WHERE k = 'core_digest');   -- NULL: loaded before 0.5.5
+  v_pin    text;
+  v_known  boolean;   -- every part of the surface has a record of its own
 BEGIN
   -- 0.4.81 — CORE-ONLY SHORT-CIRCUIT. With no kernel named there is no kernel
   -- graph to name, and building 'urn:ckp:'||NULL||'/kernel/ck' produced a NULL
@@ -4844,13 +4850,23 @@ BEGIN
     FROM pgrdf.sparql(format('PREFIX sh:<http://www.w3.org/ns/shacl#> SELECT ?s WHERE { GRAPH <%s> { ?s a sh:NodeShape } }',
                              (SELECT iri FROM pgrdf._pgrdf_graphs WHERE graph_id = v_comp)));
 
-  -- Every adopted module: present and non-empty, or named as missing.
+  v_known := v_law IS NOT NULL AND v_pin_src IS NOT NULL;
+
+  -- Every adopted module: present, non-empty and as adopted, or named.
   FOREACH v_iri IN ARRAY ckp._adopted_graphs(v_proj) LOOP
     SELECT count(*) INTO v_n
       FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } }', v_iri));
     v_mods := v_mods || jsonb_build_array(jsonb_build_object('iri', v_iri, 'quads', v_n, 'present', v_n > 0));
     IF v_n = 0 THEN
       v_find := v_find || jsonb_build_array('adopted module is ABSENT or EMPTY: '||v_iri);
+      CONTINUE;
+    END IF;
+    v_pin := (SELECT p.structural_digest FROM ckp.adoption_pins p WHERE p.graph_iri = v_iri);
+    IF v_pin IS NULL THEN
+      v_known := false;
+    ELSIF v_pin <> ckp._structural_digest(pgrdf.graph_id(v_iri)) THEN
+      v_find := v_find || jsonb_build_array(format(
+        'MODULE DRIFT: %s is not what it was when it was adopted. An update arrives as a new Adoption and a Supersession.', v_iri));
     END IF;
   END LOOP;
 
@@ -4903,11 +4919,18 @@ BEGIN
   --   never pinned, epoch 0   -> pre-governance. A STATE. Not a finding.
   --   never pinned, epoch > 0 -> a real fault: an apply advanced without sealing.
   --   pinned, and differs     -> real drift, both digests named.
+  --
+  -- 0.5.5 — EACH PART IS COMPARED WITH ITS OWN RECORD. The surface is the law, the kernel's own
+  -- graph and its modules. A new law or an adoption changes it without the kernel, and every
+  -- kernel of the door then reported damage nobody had done. So the law is compared with what
+  -- ckp.boot() loaded, a module with what was adopted, and the kernel's graph with what its
+  -- Materialization sealed. When all three are as recorded, a different whole is no finding; when
+  -- one has no record, it still is.
   IF v_pin_surf IS NULL AND v_state = 'germinated' AND v_epoch > 0 THEN
     v_find := v_find || jsonb_build_array(format(
       'epoch %s is in force but no ckp:Epoch seals its digest — an apply advanced the epoch without recording the surface, so drift is undetectable',
       v_epoch));
-  ELSIF v_pin_surf IS NOT NULL AND v_pin_surf IS DISTINCT FROM v_act_surf THEN
+  ELSIF NOT v_known AND v_pin_surf IS NOT NULL AND v_pin_surf IS DISTINCT FROM v_act_surf THEN
     -- format(), never `||`: format renders a NULL argument as the empty string,
     -- so a missing digest degrades the message rather than annihilating it.
     v_find := v_find || jsonb_build_array(format(
@@ -4915,6 +4938,10 @@ BEGIN
       'Either the surface changed outside a governed apply (adoption, a direct graph write, or a wipe), '
       'or an apply failed to reseal. Pinned %s… actual %s…',
       v_epoch, left(v_pin_surf,12), COALESCE(left(v_act_surf,12),'(none)')));
+  END IF;
+  IF v_law <> ckp._structural_digest(pgrdf.graph_id('urn:ckp:core')) THEN
+    v_find := v_find || jsonb_build_array(
+      'LAW DRIFT: the shared law is not what ckp.boot() loaded. Something wrote to its graph directly; CALL ckp.boot() loads it again.');
   END IF;
   IF v_pin_src IS NOT NULL AND v_pin_src IS DISTINCT FROM v_act_src THEN
     v_find := v_find || jsonb_build_array(format(
@@ -4960,7 +4987,10 @@ BEGIN
     'note', CASE v_state
       WHEN 'core-only'  THEN 'no kernel named: the law is loaded and readable, sealing refuses on M2. A complete state, not a fault.'
       WHEN 'named'      THEN 'a project resolves but no ckp:Kernel is sealed — germination is the open next act.'
-      ELSE 'a ckp:Kernel is sealed for this project.' END,
+      ELSE 'a ckp:Kernel is sealed for this project.'
+        || CASE WHEN v_pin_surf <> v_act_surf AND v_find = '[]'::jsonb
+                THEN format(' Since its epoch %s the shared law was updated or a module was adopted; its own types are as sealed.', v_epoch)
+                ELSE '' END END,
     'healthy', jsonb_array_length(v_find) = 0);
 END;
 $function$

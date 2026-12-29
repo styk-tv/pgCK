@@ -101,10 +101,70 @@ BEGIN
     RAISE EXCEPTION 's72 FAIL (d): the absolute IRI was ALSO refused — the guard refuses everything, not prefixes: %', v_iri;
   END IF;
   IF v_iri->'declared' = '{}'::jsonb THEN
-    RAISE EXCEPTION 's72 FAIL (d): the IRI answered with an EMPTY contract — core#Project declares projectKind/ownedBy/label, so this is the vacuous answer wearing a different hat.';
+    RAISE EXCEPTION 's72 FAIL (d): the IRI answered with an EMPTY contract — core#Project declares ownedBy/label, so this is the vacuous answer wearing a different hat.';
   END IF;
   RAISE NOTICE 's72 (c)(d) PASS — CURIE refused, IRI answers with % declared propert(ies)',
     (SELECT count(*) FROM jsonb_object_keys(v_iri->'declared'));
 END $$;
+
+-- (e) to (h): each part of the surface is compared with its own record (0.5.5). A law that
+-- was updated and a module that was adopted are no damage; a graph that somebody wrote to is.
+CREATE TEMP TABLE s72 (k text PRIMARY KEY, r jsonb);
+CREATE FUNCTION pg_temp.look(p_k text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('ckp.project', 's72-own', true), set_config('ckp.requester', 's72-own', true);
+  INSERT INTO s72 VALUES (p_k, ckp.surface_check('s72-own'));
+END $$;
+CREATE FUNCTION pg_temp.want(p_step text, p_k text, p_cond text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_ok boolean; v_r jsonb := (SELECT r - 'roster' - 'storage' FROM s72 WHERE k = p_k);
+BEGIN
+  EXECUTE 'SELECT '||p_cond||' FROM (SELECT $1 AS r) x' INTO v_ok USING v_r;
+  IF v_ok IS NOT TRUE THEN RAISE EXCEPTION 's72 FAIL %: wanted % — got %', p_step, p_cond, v_r; END IF;
+  RAISE NOTICE 's72 % PASS', p_step;
+END $$;
+-- a law file like the installed one, with one class more
+DO $$
+DECLARE o oid := lo_from_bytea(0, convert_to(pg_read_file('/ontology/v3.12/core.ttl')
+                   ||E'\nckp:S72New a rdfs:Class ; rdfs:label "S72New" .\n', 'UTF8'));
+BEGIN
+  PERFORM lo_export(o, '/tmp/s72-law.ttl');
+  PERFORM lo_unlink(o);
+END $$;
+
+CALL ckp.boot();
+SELECT ckp.arrive('s72-own', 'bot', NULL, 's72-own', NULL)->>'created' = 'true' AS made;
+SELECT set_config('ckp.project', 's72-own', false), set_config('ckp.requester', 's72-own', false);
+-- its first governed change records the surface
+SELECT ckp._dispatch_safe('kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s72-own/type/Card"}}')->>'state' = 'applied' AS applied;
+SELECT pg_temp.look('new');
+SELECT pg_temp.want('(e) a kernel after a change is healthy', 'new', $$r->>'healthy' = 'true' AND r->'surface'->>'match' = 'true' AND r->>'note' NOT LIKE '%updated%'$$);
+CALL ckp.boot('/tmp/s72-law.ttl');
+SELECT pg_temp.look('law');
+SELECT pg_temp.want('(e) and still is after a law update, which it is told', 'law',
+  $$r->>'healthy' = 'true' AND r->'findings' = '[]' AND r->'surface'->>'match' = 'false' AND r->>'note' LIKE '%the shared law was updated%'$$);
+CALL ckp.boot();
+SELECT pg_temp.look('back');
+SELECT pg_temp.want('(e) the same law loaded once more is no change', 'back', $$r->>'healthy' = 'true'$$);
+
+SELECT pgrdf.parse_turtle('<https://example.org/s72#Sneaked> a <http://www.w3.org/2002/07/owl#Class> .', pgrdf.graph_id('urn:ckp:core')::int, 'urn:x') > 0 AS wrote;
+SELECT pg_temp.look('law-touched');
+SELECT pg_temp.want('(f) a law somebody wrote to is found', 'law-touched', $$r->>'healthy' = 'false' AND r->'findings'->>0 LIKE 'LAW DRIFT%' AND jsonb_array_length(r->'findings') = 1$$);
+CALL ckp.boot();
+
+SELECT pgrdf.parse_turtle('<https://example.org/s72#Part> a <http://www.w3.org/2002/07/owl#Class> .', pgrdf.add_graph('urn:ckp:module:s72'), 'urn:x') > 0 AS loaded;
+SELECT ckp.seal('s72-adoption', jsonb_build_object('type', C||'Adoption', '@id', 'ckp://Adoption#s72', C||'adopts', 'urn:ckp:module:s72',
+         C||'intoProject', 'urn:ckp:project:s72-own', C||'intoEpoch', 1, C||'sourceDigest', repeat('0', 64))) IS NOT NULL AS adopted
+  FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) c;
+SELECT pg_temp.look('adopted');
+SELECT pg_temp.want('(g) an adoption is no damage', 'adopted',
+  $$r->>'healthy' = 'true' AND r->'surface'->>'match' = 'false' AND r->'modules'->0->>'iri' = 'urn:ckp:module:s72'$$);
+SELECT pgrdf.parse_turtle('<https://example.org/s72#More> a <http://www.w3.org/2002/07/owl#Class> .', pgrdf.graph_id('urn:ckp:module:s72')::int, 'urn:x') > 0 AS wrote;
+SELECT pg_temp.look('module-touched');
+SELECT pg_temp.want('(g) a module that changed under it is', 'module-touched', $$r->>'healthy' = 'false' AND r->'findings'->>0 LIKE 'MODULE DRIFT: urn:ckp:module:s72%'$$);
+
+SELECT pgrdf.parse_turtle('<https://example.org/s72#Own> a <http://www.w3.org/2002/07/owl#Class> .', pgrdf.graph_id('urn:ckp:s72-own/kernel/ck')::int, 'urn:x') > 0 AS wrote;
+SELECT pg_temp.look('own-touched');
+SELECT pg_temp.want('(h) and so is the kernel''s own graph', 'own-touched', $$r->'findings' @? '$[*] ? (@ starts with "SOURCE DRIFT")'$$);
+RESET ckp.project; RESET ckp.requester;
 
 SELECT 's72_state_is_not_health: PASS';
