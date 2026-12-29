@@ -13,10 +13,8 @@ CREATE INDEX IF NOT EXISTS instances_name_idx ON ckp.instances USING hash ((body
 CREATE INDEX IF NOT EXISTS instances_type_idx ON ckp.instances ((body->>'type'));
 
 -- The built-in verbs. A workspace called `pgck` could replace one for every kernel, by itself or by
--- having the name before the verb was built in. Such a row becomes the built-in one again. Nothing
--- else is touched.
-DELETE FROM ckp.plans p USING ckp.affordance_registry r
- WHERE p.kernel = 'pgck' AND p.verb = 'concept.match' AND p.epoch > 1 AND r.kernel = 'pgck' AND r.verb = p.verb AND r.plane = 'query';
+-- having the name before the verb was built in. Such a row becomes the built-in one again, with the
+-- plan that belongs to it. A verb with a new name stays.
 INSERT INTO ckp.affordance_registry (kernel, verb, in_topic, plane) VALUES
   ('pgck','surface.check',       'input.kernel.pgck.action.surface.check',       'instance'),
   ('pgck','orbit.next',          'input.kernel.pgck.action.orbit.next',          'instance'),
@@ -66,8 +64,23 @@ INSERT INTO ckp.affordance_registry (kernel, verb, in_topic, plane) VALUES
   ('pgck','wave.leave',           'input.kernel.pgck.action.wave.leave',           'instance'),
   ('pgck','wave.close',           'input.kernel.pgck.action.wave.close',           'instance'),
   ('pgck','wave.status',          'input.kernel.pgck.action.wave.status',          'instance')
-ON CONFLICT (kernel, verb) DO UPDATE SET in_topic = EXCLUDED.in_topic, out_topic = NULL, plane = EXCLUDED.plane, delegate = false, refreshed_at = now()
+ON CONFLICT (kernel, verb) DO UPDATE SET affordance_iri = EXCLUDED.affordance_iri, in_topic = EXCLUDED.in_topic, out_topic = EXCLUDED.out_topic,
+  in_shape = EXCLUDED.in_shape, plane = EXCLUDED.plane, epoch = EXCLUDED.epoch, delegate = EXCLUDED.delegate, refreshed_at = now()
  WHERE affordance_registry.plane <> EXCLUDED.plane OR COALESCE(affordance_registry.delegate, false);
+DELETE FROM ckp.plans WHERE kernel = 'pgck' AND verb = 'concept.match';
+INSERT INTO ckp.plans(kernel, verb, epoch, plan)
+VALUES ('pgck', 'concept.match', 1, jsonb_build_object(
+  'kind', 'sparql',
+  'params', jsonb_build_array('term'),
+  'statement',
+    'PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> '
+    || 'SELECT ?id ?label WHERE { GRAPH <$graph$> { ?id rdfs:label ?label . '
+    || 'FILTER(CONTAINS(LCASE(STR(?label)), LCASE("$term$"))) } } ORDER BY ?label'))
+ON CONFLICT (kernel, verb, epoch) DO UPDATE SET plan = EXCLUDED.plan, compiled_at = now();
+-- A kernel that had replaced a verb it is changed with could not be changed any more.
+DELETE FROM ckp.affordance_registry r USING ckp.affordance_registry b
+ WHERE b.kernel = 'pgck' AND b.verb = r.verb AND (b.plane = 'governance' OR b.verb = 'kernel.germinate')
+   AND r.kernel <> 'pgck' AND (r.plane = 'query' OR COALESCE(r.delegate, false));
 
 INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('not_an_iri',               '22023', 'a record, a type and a property are named by an IRI: no space, and none of < > " { } | \ ^ `'),
@@ -722,7 +735,7 @@ BEGIN
       v_rows := v_rows || jsonb_build_object('iri', v_iri, 'exists', false, 'asserted', 0, 'inferred', 0); CONTINUE; END IF;
     v_rows := v_rows || (
       SELECT jsonb_build_object(
-        'iri', v_iri,
+        'iri', v_iri, 'exists', true,
         'asserted',        count(*),
         -- 0.4.76 — the entailed plane, reported rather than filtered away. Every
         -- other count here is asserted-only BY DESIGN; this one is its complement,
@@ -3091,6 +3104,73 @@ AS $function$
     AND r.kernel IN (p_kernel, 'pgck')
   ORDER BY (r.kernel = p_kernel) DESC
   LIMIT 1;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.registry_refresh()
+ RETURNS integer
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  r          record;
+  v_kernel   text;
+  v_verb     text;
+  v_epoch    integer;
+  v_delegate boolean;
+  v_count    integer := 0;
+BEGIN
+  FOR r IN
+    SELECT j->>'a'  AS iri,
+           j->>'it' AS in_topic,
+           j->>'ot' AS out_topic,
+           j->>'is' AS in_shape,
+           j->>'pl' AS plane,
+           j->>'ep' AS epoch,
+           j->>'dg' AS delegate
+    FROM pgrdf.sparql($q$
+      PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#>
+      SELECT ?a ?it ?ot ?is ?pl ?ep ?dg WHERE {
+        GRAPH ?g {
+          ?a a ckp:Affordance ; ckp:inTopic ?it .
+          OPTIONAL { ?a ckp:outTopic ?ot }
+          OPTIONAL { ?a ckp:inShape  ?is }
+          OPTIONAL { ?a ckp:plane    ?pl }
+          OPTIONAL { ?a ckp:epoch    ?ep }
+          OPTIONAL { ?a ckp:delegate ?dg }
+        } }
+    $q$) AS j
+  LOOP
+    -- derive kernel + verb from inTopic: input.kernel.<Kernel>.action.<verb>
+    v_kernel := substring(r.in_topic FROM '^input\.kernel\.([^.]+)\.action\.');
+    v_verb   := regexp_replace(r.in_topic, '^input\.kernel\.[^.]+\.action\.', '');
+    CONTINUE WHEN v_kernel IS NULL OR v_verb IS NULL OR v_verb = r.in_topic OR v_verb = '';
+    CONTINUE WHEN ckp._verb_refusal(v_kernel, v_verb) IS NOT NULL;   -- 0.6.0: the record of a replaced one may still be there
+
+    -- typed-literal-safe parses (strip any ^^<datatype> suffix the engine may carry)
+    v_epoch    := COALESCE(NULLIF(split_part(COALESCE(r.epoch,    ''), '^', 1), '')::integer, 1);
+    v_delegate := COALESCE(NULLIF(split_part(COALESCE(r.delegate, ''), '^', 1), '')::boolean, false);
+
+    INSERT INTO ckp.affordance_registry
+      (kernel, verb, affordance_iri, in_topic, out_topic, in_shape, plane, epoch, delegate, refreshed_at)
+    VALUES
+      (v_kernel, v_verb, r.iri, r.in_topic, r.out_topic, r.in_shape,
+       COALESCE(NULLIF(split_part(COALESCE(r.plane,''),'^',1),''), 'instance'),
+       v_epoch, v_delegate, now())
+    ON CONFLICT (kernel, verb) DO UPDATE SET
+      affordance_iri = EXCLUDED.affordance_iri,
+      in_topic   = EXCLUDED.in_topic,
+      out_topic  = EXCLUDED.out_topic,
+      in_shape   = EXCLUDED.in_shape,
+      plane      = EXCLUDED.plane,
+      epoch      = EXCLUDED.epoch,
+      delegate   = EXCLUDED.delegate,
+      refreshed_at = EXCLUDED.refreshed_at;
+    v_count := v_count + 1;
+  END LOOP;
+  RETURN v_count;
+END;
 $function$
 ;
 

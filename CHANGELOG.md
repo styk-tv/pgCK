@@ -42,7 +42,8 @@ All notable changes to `pgCK` are logged here.
   now. A title with a backslash or a line break is kept as well, which was refused before.
 - A verb that every kernel has cannot be replaced by the kernel `pgck`, whose rows those verbs are, nor by anybody when it is
   one a kernel is changed with (`verb_is_built_in`). A workspace that was called `pgck` could change `decision.record` for
-  everybody. The update makes a replaced one the built-in one again.
+  everybody. The update makes a replaced one the built-in one again, and also a verb that a kernel is changed with where a
+  kernel had replaced it for itself: such a kernel could not be changed any more.
 - How a record changes, `instance.transition`, is said by the kernel it was made in and what that kernel adopted. A step that
   stood in any other graph counted too.
 - A type that is not an IRI is refused by name wherever it is sent, with `not_an_iri`, or `type_must_be_iri` for a plain word.
@@ -52,7 +53,8 @@ All notable changes to `pgCK` are logged here.
 
 - `instance.verify` and `instance.explain` find a record by its `@id` as well. `instance.verify` answered `verified: false`
   for a sound record that was named that way.
-- `surface.grounding` no longer makes the graph it is asked about. A graph that is not there has `exists: false`.
+- `surface.grounding` no longer makes the graph it is asked about. Each graph has `exists`, `false` when
+  it is not there.
 - `instance.create` says so when it was sent an `@id`: a new record is named by the door (`id_not_used` in `warnings`).
 - `concept.match` finds a record whose label has a line break.
 - `ckp.boot()` takes the store's lock before it empties the law, like every call that writes. After an update from an older

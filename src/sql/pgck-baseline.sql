@@ -2430,7 +2430,7 @@ BEGIN
       v_rows := v_rows || jsonb_build_object('iri', v_iri, 'exists', false, 'asserted', 0, 'inferred', 0); CONTINUE; END IF;
     v_rows := v_rows || (
       SELECT jsonb_build_object(
-        'iri', v_iri,
+        'iri', v_iri, 'exists', true,
         'asserted',        count(*),
         -- 0.4.76 — the entailed plane, reported rather than filtered away. Every
         -- other count here is asserted-only BY DESIGN; this one is its complement,
@@ -10930,6 +10930,7 @@ BEGIN
     v_kernel := substring(r.in_topic FROM '^input\.kernel\.([^.]+)\.action\.');
     v_verb   := regexp_replace(r.in_topic, '^input\.kernel\.[^.]+\.action\.', '');
     CONTINUE WHEN v_kernel IS NULL OR v_verb IS NULL OR v_verb = r.in_topic OR v_verb = '';
+    CONTINUE WHEN ckp._verb_refusal(v_kernel, v_verb) IS NOT NULL;   -- 0.6.0: the record of a replaced one may still be there
 
     -- typed-literal-safe parses (strip any ^^<datatype> suffix the engine may carry)
     v_epoch    := COALESCE(NULLIF(split_part(COALESCE(r.epoch,    ''), '^', 1), '')::integer, 1);
