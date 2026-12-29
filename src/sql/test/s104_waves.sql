@@ -171,6 +171,12 @@ SELECT pg_temp.act('c22', 'kay-s104-two_c', 'wave.status');
 SELECT pg_temp.want('C22 a window that starts over takes its name along, the seat stays', 'c22', $$(SELECT s->>'state' = 'taken' AND NOT s ? 'name' FROM jsonb_array_elements(r->'seats') s WHERE s->>'chat' = 'a')
   AND (SELECT name = 'Alpha 2' FROM ckp.chats WHERE session = 'z' AND workspace = 's104-one')$$);
 
+SELECT pg_temp.act('c23', 'kay-s104-one_a', 'wave.invite', '{"wave":"s104 Wave","workspace":"s104-two","chat":"c2","quote":"q"}');
+SELECT pg_temp.act('c24', 'kay', 'wave.leave', '{"wave":"s104 Wave","chat":"c2","workspace":"s104-two","reason":"I changed my mind"}', 's104-one');
+SELECT pg_temp.want('C24 the person ends any seat of theirs', 'c24', $$r->'seat' @> '{"state":"left","endedBy":{"person":true}}' AND pg_temp.told('c24') = 'one:a:left two:c2:left'$$);
+SELECT pg_temp.act('c25', 'lou', 'wave.leave', '{"wave":"s104 Wave","chat":"d","workspace":"s104-three","reason":"x"}', 's104-lee');
+SELECT pg_temp.want('C25 and nobody else''s', 'c25', $$r->>'ok' = 'false' AND r->>'error' IN ('unknown_workspace', 'no_seat')$$);
+
 -- ── D. one wave for each chat ─────────────────────────────────────────────────
 SELECT pg_temp.act('d1', 'kay-s104-two_c', 'wave.open', '{"name":"s104 other"}');
 SELECT pg_temp.act('d2', 'kay-s104-one_a', 'wave.join', '{"wave":"s104 other","quote":"zebra other"}');
@@ -221,6 +227,7 @@ SELECT pg_temp.want('E18 a workspace is asked until its last chat has left', 'e1
 SELECT pg_temp.act('e19', 'kay-s104-two_c', 'wave.leave', '{"chat":"c2","reason":"done"}');
 SELECT pg_temp.want('E19 another chat of the workspace can end the seat, and the claim is the workspace''s own', 'e19', $$pg_temp.told('e19') = 'two:c2:left'
   AND r->'settled'->0->>'topic' = 'size' AND pg_temp.now_('e17') = 'settled -'$$);
+SELECT pg_temp.want('E19b what a workspace has agreed to still binds it', 'e19', $$pg_temp.now_('e12') = 'waiting three,two'$$);
 SELECT pg_temp.act('e20', 'kay-s104-one_b', 'decision.record', pg_temp.d('alone', 'We decide'));
 SELECT pg_temp.want('E20 with one workspace in the wave it is an ordinary claim', 'e20', $$pg_temp.now_('e20') = 'settled -' AND r->'decision'->'wave'->>'name' = 's104 Wave'$$);
 SELECT pg_temp.act('e21', 'kay-s104-two_c', 'wave.join', '{"wave":"s104 Wave","quote":"q"}');
@@ -260,3 +267,99 @@ SELECT pg_temp.want('F14 every wave, seat and claim of this test is proved', 'f3
   WHERE body->>'type' ~ '#(Wave|Seat|Decision)$' AND body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' LIKE 'urn:ckp:s104-%')$$);
 UPDATE ckp.quotes SET quote = 'something else' WHERE decision = substring(pg_temp.seat('b2') from '#(.*)$')||'#task';
 SELECT pg_temp.want('F15 but not once somebody changed a task', 'b2', $$NOT pg_temp.proved(r->'seat'->>'id')$$);
+
+-- ── G. who is asked, and who reads the words ──────────────────────────────────
+-- mia has four workspaces
+INSERT INTO s104 SELECT 'mia', ckp.arrive('local-mia', 'human', NULL, NULL, NULL);
+INSERT INTO s104 SELECT 'in-'||w||c, ckp.arrive('local-mia-s104-'||w||'_'||c, 'bot', 'local-mia', 's104-'||w, 'x/s104-'||w)
+  FROM (VALUES ('ga','a'), ('ga','a2'), ('gb','b'), ('gc','c'), ('gc','c2'), ('gd','d')) x(w, c);
+SELECT pg_temp.act('g0', 'mia-s104-ga_a', 'wave.open', '{"name":"s104 Kept"}');
+SELECT pg_temp.act('g0'||w, 'mia-s104-'||w, 'wave.join', '{"wave":"s104 Kept","quote":"q"}') FROM (VALUES ('ga_a'), ('gb_b'), ('gc_c')) x(w);
+
+SELECT pg_temp.act('g1', 'mia-s104-ga_a', 'decision.record', pg_temp.d('fmt', 'Format is A', '{"with":["s104-gc"]}'));
+SELECT pg_temp.act('g1v', 'mia-s104-gc_c', 'kernel.vote', pg_temp.v('g1'));
+SELECT pg_temp.act('g2', 'mia-s104-gc_c', 'decision.record', pg_temp.d('own', 'Three says A', '{"with":["s104-ga"]}'));
+SELECT pg_temp.act('g2v', 'mia-s104-ga_a', 'kernel.vote', pg_temp.v('g2'));
+SELECT pg_temp.act('g3', 'mia-s104-ga_a', 'decision.record', pg_temp.d('fmt', 'Format is B', jsonb_build_object('wave', true, 'replaces', pg_temp.id('g1'))));
+SELECT pg_temp.act('g4', 'mia-s104-ga_a', 'decision.record', pg_temp.d('own', 'One says B', jsonb_build_object('wave', true, 'replaces', pg_temp.id('g2'))));
+SELECT pg_temp.act('g3v', 'mia-s104-gb_b', 'kernel.vote', pg_temp.v('g3'));
+SELECT pg_temp.act('g4v', 'mia-s104-gb_b', 'kernel.vote', pg_temp.v('g4'));
+SELECT pg_temp.act('g6', 'mia-s104-ga_a', 'decision.record', pg_temp.d('dir', 'Direction X'));
+SELECT pg_temp.act('g6v', 'mia-s104-gc_c', 'kernel.vote', pg_temp.v('g6', 'reject'));
+SELECT pg_temp.act('g7', 'mia-s104-gc_c', 'wave.leave', '{"reason":"done"}');
+SELECT pg_temp.want('G1 leaving releases nobody from a claim they agreed to: the one that replaces it still asks them', 'g7',
+  $$r->'settled' = '[]' AND pg_temp.now_('g3') = 'waiting gb,gc' AND pg_temp.now_('g1') = 'settled gc'$$);
+SELECT pg_temp.want('G2 nor from their own', 'g7', $$pg_temp.now_('g4') = 'waiting gb,gc' AND pg_temp.now_('g2') = 'settled ga'$$);
+SELECT pg_temp.act('g8', 'mia-s104-gc_c', 'kernel.vote', pg_temp.v('g3'));
+SELECT pg_temp.want('G3 their yes, from outside the wave, puts it in force', 'g8', $$pg_temp.now_('g3') = 'settled gb,gc' AND pg_temp.now_('g1') = 'replaced gc'$$);
+
+SELECT pg_temp.act('g9', 'mia-s104-gd_d', 'wave.join', '{"wave":"s104 Kept","quote":"q"}');
+SELECT pg_temp.act('g10', 'mia-s104-ga_a', 'decision.record', pg_temp.d('dir', 'Direction Y', jsonb_build_object('replaces', pg_temp.id('g6'))));
+SELECT pg_temp.want('G4 a new text for a claim of the wave asks who has a seat now', 'g10', $$pg_temp.now_('g10') = 'waiting gb,gd' AND r->'decision'->'wave'->>'name' = 's104 Kept'$$);
+SELECT pg_temp.act('g11', 'mia-s104-ga_a', 'decision.record', pg_temp.d('own', 'One says C', jsonb_build_object('replaces', pg_temp.id('g4'))));
+SELECT pg_temp.want('G5 and whoever holds to the one it is to replace', 'g11', $$pg_temp.now_('g11') = 'waiting gb,gc,gd' AND pg_temp.now_('g2') = 'settled ga'$$);
+SELECT pg_temp.act('g11v', 'mia-s104-gc_c', 'kernel.vote', pg_temp.v('g11', 'reject'));
+SELECT pg_temp.want('G5b whose no counts, although they are not in the wave', 'g11v', $$r->>'ok' = 'true' AND ckp._agreement(pg_temp.id('g11'))->>'state' = 'contested'$$);
+
+SELECT pg_temp.act('g12', 'mia-s104-gc_c', 'kernel.vote', pg_temp.v('g10', 'reject'));
+SELECT pg_temp.want('G6 who is not asked does not stop a claim', 'g12', $$r @> '{"ok":false,"error":"not_asked"}' AND r->>'hint' LIKE '%s104-ga%'
+  AND ckp._agreement(pg_temp.id('g10'))->>'state' = 'waiting'$$);
+SELECT pg_temp.act('g13', 'mia-s104-ga_a', 'decision.record', pg_temp.d('plain', 'Plain', '{"with":["s104-gb"]}'));
+SELECT pg_temp.act('g14', 'mia-s104-gd_d', 'kernel.vote', pg_temp.v('g13', 'reject'));
+SELECT pg_temp.want('G7 in a wave or not', 'g14', $$r->>'error' = 'not_asked'$$);
+SELECT pg_temp.act('g14b', 'lou', 'kernel.vote', pg_temp.v('g13', 'reject'), 's104-lee');
+SELECT pg_temp.want('G8 nor does somebody else''s person', 'g14b', $$r->>'error' = 'not_asked'$$);
+SELECT pg_temp.act('g15', 'mia-s104-gd_d', 'kernel.propose_change', '{"about":"urn:ckp:s104-gd/kernel/ck","op":"set_kernel_policy","detail":{"field":"agreement","value":"bot+bot"}}');
+SELECT pg_temp.act('g16', 'mia-s104-gd_d', 'decision.record', pg_temp.d('pair', 'Two agree', '{}'));
+SELECT pg_temp.act('g17', 'mia-s104-gc_c', 'kernel.vote', pg_temp.v('g16', 'reject'));
+SELECT pg_temp.want('G9 a kernel that asks any other agent hears any other agent', 'g17', $$r->>'ok' = 'true' AND ckp._agreement(pg_temp.id('g16'))->>'state' = 'contested'$$);
+
+-- one invitation has one author
+SELECT pg_temp.act('g20', 'mia-s104-ga_a', 'wave.invite', '{"wave":"s104 Kept","workspace":"s104-gc","chat":"c2","quote":"zebra said in ga","task":"giraffe one"}');
+SELECT pg_temp.act('g21', 'mia-s104-gb_b', 'wave.invite', '{"wave":"s104 Kept","workspace":"s104-gc","chat":"c2","quote":"zebra said in gb","task":"giraffe two"}');
+SELECT pg_temp.want('G10 a second workspace invites the same chat: the first invitation stands', 'g21', $$r->>'already' = 'true' AND r->>'hint' LIKE '%s104-ga%'
+  AND r->'seat' @> '{"state":"offered","task":"giraffe one","quoted":true,"invitedBy":{"workspace":"s104-ga"}}' AND NOT r->'seat' ? 'quote'$$);
+SELECT pg_temp.act('g22', 'mia-s104-ga_a2', 'wave.status', '{"wave":"s104 Kept"}');
+SELECT pg_temp.want('G11 so nobody reads words that were said elsewhere', 'g22', $$NOT r::text LIKE '%said in gb%'
+  AND (SELECT s->>'quote' = 'zebra said in ga' FROM jsonb_array_elements(r->'seats') s WHERE s->>'chat' = 'c2')$$);
+SELECT pg_temp.act('g23', 'mia', 'wave.invite', '{"wave":"s104 Kept","workspace":"s104-gc","chat":"c2","quote":"zebra by hand"}', 's104-gb');
+SELECT pg_temp.want('G12 the person can stand behind it, and its words stay', 'g23', $$r->'seat' @> '{"basis":"user-confirmed","quote":"zebra said in ga","task":"giraffe one"}' AND pg_temp.proved(r->'seat'->>'id')$$);
+SELECT pg_temp.act('g24', 'mia-s104-gc_c2', 'wave.join', '{"wave":"s104 Kept","quote":"zebra said in gc","task":"giraffe mine"}');
+SELECT pg_temp.want('G13 words said where it joins do not go to the workspace that invited it', 'g24', $$r->'seat' @> '{"state":"taken","task":"giraffe mine","quote":"zebra said in ga"}'
+  AND r->>'hint' LIKE '%s104-ga%' AND NOT EXISTS (SELECT 1 FROM ckp.quotes WHERE quote = 'zebra said in gc')$$);
+SELECT pg_temp.act('g25', 'mia-s104-gc_c', 'wave.invite', '{"wave":"s104 Kept","workspace":"s104-gb","chat":"b","quote":"zebra late","task":"giraffe late"}');
+SELECT pg_temp.want('G14 inviting a chat that is in it changes nothing, and says so', 'g25', $$r->>'already' = 'true' AND r->>'hint' LIKE '%SendMessage%' AND NOT r->'seat' ? 'task'$$);
+SELECT pg_temp.act('g26', 'mia-s104-ga_a', 'wave.invite', '{"wave":"s104 Kept","chat":"a2","quote":"zebra a2"}');
+SELECT pg_temp.act('g27', 'mia-s104-ga_a2', 'wave.join', '{"wave":"s104 Kept","quote":"zebra a2 again"}');
+SELECT pg_temp.want('G15 inside one workspace the newer words are kept', 'g27', $$r->'seat' @> '{"state":"taken","quote":"zebra a2 again"}' AND NOT r ? 'hint'$$);
+
+-- two waves, the same words
+SELECT pg_temp.act('g30', 'mia-s104-ga_a', 'decision.record', pg_temp.d('same', 'Same words'));
+SELECT pg_temp.act('g31', 'mia-s104-gb_b', 'wave.open', '{"name":"s104 Next"}');
+SELECT pg_temp.act('g32', 'mia-s104-ga_a2', 'wave.join', '{"wave":"s104 Next","quote":"q"}');
+SELECT pg_temp.act('g33', 'mia-s104-gd_d', 'wave.join', '{"wave":"s104 Next","quote":"q"}');
+SELECT pg_temp.act('g34', 'mia-s104-ga_a2', 'decision.record', pg_temp.d('same', 'Same words'));
+SELECT pg_temp.want('G16 the same words in another wave do not take the first claim away', 'g34', $$r->>'error' = 'topic_decided' AND r->>'hint' LIKE '%s104 Kept%'
+  AND r->'current'->>'id' = pg_temp.id('g30') AND pg_temp.now_('g30') LIKE 'waiting %'$$);
+SELECT pg_temp.act('g35', 'mia-s104-ga_a2', 'decision.record', pg_temp.d('same', 'Same words', jsonb_build_object('wave', true, 'replaces', pg_temp.id('g30'))));
+SELECT pg_temp.want('G17 unless that is said', 'g35', $$r->'decision'->'wave'->>'name' = 's104 Next' AND pg_temp.now_('g35') = 'waiting gd' AND pg_temp.now_('g30') LIKE 'withdrawn %'$$);
+
+-- a workspace that is retired, and one too many
+SELECT pg_temp.act('g42', 'mia', 'instance.retire', '{"id":"urn:ckp:s104-gd/kernel","reason":"done"}', 's104-gd');
+SELECT pg_temp.want('G18 (a workspace is retired)', 'g42', $$r->>'ok' = 'true'$$);
+SELECT pg_temp.act('g43', 'mia-s104-ga_a2', 'decision.record', pg_temp.d('late', 'After retiring'));
+SELECT pg_temp.want('G19 a retired workspace is not asked, although its seat is there', 'g43', $$pg_temp.now_('g43') = 'settled -'$$);
+SELECT pg_temp.act('g44', 'mia-s104-ga_a', 'wave.invite', '{"wave":"s104 Kept","workspace":"s104-gd","chat":"d","quote":"q"}');
+SELECT pg_temp.want('G20 nor invited', 'g44', $$r->>'error' = 'unknown_workspace'$$);
+SELECT ckp.arrive('local-mia-s104-h'||chr(96+n)||'_n', 'bot', 'local-mia', 's104-h'||chr(96+n), 'x/s104-h'||chr(96+n)) FROM generate_series(1, 9) n \g /dev/null
+SELECT pg_temp.act('g45'||n, 'mia-s104-h'||chr(96+n)||'_n', 'wave.join', '{"wave":"s104 Next","quote":"q"}') FROM generate_series(1, 9) n;
+SELECT pg_temp.act('g46', 'mia-s104-ga_a2', 'decision.record', pg_temp.d('many', 'Many'));
+SELECT pg_temp.want('G21 more than eight are too many, and the reply says what to do', 'g46', $$r->>'error' = 'too_many_workspaces' AND r->>'hint' LIKE '%`with`%' AND jsonb_array_length(r->'with') = 9$$);
+
+-- once the wave is over
+SELECT pg_temp.act('g50', 'mia-s104-ga_a', 'decision.record', pg_temp.d('end', 'End X'));
+SELECT pg_temp.act('g51', 'mia-s104-ga_a', 'wave.close', '{"wave":"s104 Kept","reason":"released"}');
+SELECT pg_temp.act('g52', 'mia-s104-ga_a', 'decision.record', pg_temp.d('end', 'End Y', jsonb_build_object('replaces', pg_temp.id('g50'))));
+SELECT pg_temp.want('G22 a new text for a claim of a closed wave asks the same ones', 'g52', $$pg_temp.now_('g50') = 'withdrawn gb,gc' AND pg_temp.now_('g52') = 'waiting gb,gc'$$);
+SELECT pg_temp.want('G23 every seat and claim of this part is proved', 'g52', $$(SELECT bool_and(ckp.verify(id)) AND count(*) > 30 FROM ckp.instances
+  WHERE body->>'type' ~ '#(Wave|Seat|Decision)$' AND body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' LIKE 'urn:ckp:s104-g%')$$);

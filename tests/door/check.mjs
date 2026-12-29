@@ -327,13 +327,47 @@ await check('what replaces a shared claim is heard, and records arrive in the or
   a.listen(`event.kernel.${ka}.>`); b.listen(`event.kernel.${kb}.claim`);
   const d = await a.call(ka, 'decision.record', { ...claim, for: 'person', quote: 'small steps', replaces: old.id });
   await a.call(ka, 'kernel.propose_change', klass(ka, 'Pen'));
-  await sleep(600);
+  for (let t = Date.now(); Date.now() - t < 5000 && !(b.got.some((m) => m.subject.endsWith('.claim')) && a.got.filter((m) => m.subject.endsWith('.sealed')).length > 4);) await sleep(20);
+  await sleep(400);                                    // and nothing more comes after it
   const told = b.got.filter((m) => m.subject.endsWith('.claim'));
   must(told.length === 1 && told[0].data.id === d.id && told[0].data.replaces === old.id, told);
   const made = a.got.filter((m) => m.subject.endsWith('.sealed')).map((m) => m.seq);
   must(made.length > 4 && made.every((n, i) => !i || n > made[i - 1]), made);
   me.close(); me = await connect(person(ann));       // it ends with this check
   must((await me.call(ka, 'kernel.vote', { about: d.id, value: 'reject' })).decision?.state === 'rejected', 'the person could not end it');
+});
+await check('chats join a wave by name, and a claim of the wave asks who is in it', async () => {
+  const [ka, kb] = [`wave-a-${run}`, `wave-b-${run}`], wave = `check ${run}`;
+  const [one, two, three] = await Promise.all([[ka, 'one'], [ka, 'two'], [kb, 'three']].map(([k, chat]) => connect(bot(ann, k, chat, `check/${k}`))));
+  await Promise.all([one.call(ka, 'authority.mine', { threadName: 'Alpha' }), two.call(ka, 'authority.mine'), three.call(kb, 'authority.mine', { threadName: 'Gamma' })]);
+  for (const [c, k] of [[one, ka], [two, ka], [three, kb]]) c.listen(`event.kernel.${k}.>`);
+  const heard = async (c, chat, state) => {
+    for (let t = Date.now(); ; await sleep(20)) {
+      const m = c.got.find((x) => x.subject.endsWith('.wave') && x.data.chat === chat && x.data.state === state);
+      if (m) return m.data;
+      must(Date.now() - t < 5000, `${chat} was not told "${state}" in 5 s`);
+    }
+  };
+  must((await one.call(ka, 'wave.open', { name: wave, goal: 'try it' })).wave?.state === 'open', 'not opened');
+  must((await one.call(ka, 'wave.join', { wave })).error === 'wave_needs_word', 'it joined without the word of the person');
+  must((await one.call(ka, 'wave.join', { wave, quote: 'first words', task: 'the law' })).seat?.state === 'taken', 'no seat');
+  const seat = (await one.call(ka, 'wave.invite', { wave, workspace: kb, chat: 'gamma', quote: 'second words', task: 'the client' })).seat;
+  must((await heard(three, 'three', 'offered')).id === seat?.id, seat);
+  const [asked] = (await three.call(kb, 'authority.mine')).invitations;
+  must(asked?.id === seat.id && asked.task === 'the client' && asked.quote === 'second words' && asked.invitedBy.name === 'Alpha', asked);
+  must((await three.call(kb, 'wave.join', { wave })).seat?.state === 'taken', 'the invited chat could not join');
+  must((await heard(one, 'one', 'taken')).seat.name === 'Gamma', 'no answer to the invitation');
+  await two.call(ka, 'wave.join', { wave, quote: 'third words' });
+  const now_ = await three.call(kb, 'wave.status');
+  must(now_.seats.length === 3 && now_.seats.some((x) => x.task === 'the law' && x.quoted) && !JSON.stringify(now_).includes('first words'), now_);
+  const d = await one.call(ka, 'decision.record', { topic: 'format', decision: 'One format', reason: 'r', wave: true });
+  must(d.decision?.wave.name === wave && d.agreement.waitingFor.join() === `workspace:${kb}`, d);
+  const gone = await three.call(kb, 'wave.leave', { reason: 'done' });
+  must(gone.settled?.[0]?.id === d.id, gone);
+  for (let t = Date.now(); !one.got.some((x) => x.subject.endsWith('.claim') && x.data.left === kb && x.data.state === 'settled'); await sleep(20)) must(Date.now() - t < 5000, 'the proposer was not told');
+  must((await one.call(ka, 'wave.close', { wave, reason: 'checked' })).seats?.length === 2, 'not closed');
+  await heard(two, 'two', 'ended');
+  must(![one, two, three].some((c) => /(first|second|third) words|the client|the law/.test(JSON.stringify(c.got.filter((m) => m.subject.startsWith('event.'))))), 'an event has the words or the task');
 });
 await check('another workspace may not change a record, unless its type is shared', async () => {
   const [ka, kb] = [`with-a-${run}`, `with-b-${run}`];
