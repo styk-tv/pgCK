@@ -52,11 +52,16 @@ BEGIN
     RAISE EXCEPTION 's83 (e) FAIL — a bucket named core exists: urn:ckp:core leaked out of the substrate bucket'; END IF;
   RAISE NOTICE 's83 (e) PASS — substrate bucket present (%), core stays inside it', s->'perKernel'->'substrate'->>'graphs';
 
-  -- (f) the instruments are door-reachable: surface.check carries both.
-  s := ckp.surface_check();
-  IF s->'engineIdentity' IS NULL OR s->'storage'->'perKernel' IS NULL THEN
-    RAISE EXCEPTION 's83 (f) FAIL — surface.check does not carry engineIdentity + storage.perKernel: a check that is not a verb does not exist'; END IF;
-  RAISE NOTICE 's83 (f) PASS — surface.check carries engineIdentity and storage.perKernel';
+  -- (f) the instruments are door-reachable: surface.check carries both. 0.6.0: what each kernel
+  -- takes only when it is asked for, because measuring every graph on disk takes most of the call.
+  PERFORM set_config('ckp.requester', 'svc:s83', true);
+  s := ckp.dispatch('surface.check', '{"perKernel": true}');
+  IF s->'engineIdentity' IS NULL OR s->'storage'->'perKernel'->'substrate'->'bytes' IS NULL THEN
+    RAISE EXCEPTION 's83 (f) FAIL — surface.check does not carry engineIdentity + storage.perKernel: a check that is not a verb does not exist: %', left(s::text, 400); END IF;
+  s := ckp.dispatch('surface.check', '{}');
+  IF s->'storage' ? 'perKernel' OR s->'storage'->'graphs' IS NULL OR s->'storage'->>'note' !~ 'perKernel' THEN
+    RAISE EXCEPTION 's83 (f) FAIL — unasked, surface.check should leave perKernel out and say how to get it: %', left(s->>'storage', 400); END IF;
+  RAISE NOTICE 's83 (f) PASS — surface.check carries engineIdentity, and storage.perKernel when asked';
 END $$;
 
 \echo 's83 PASS — identity triple detects and refuses; storage attributes per kernel with a named substrate bucket'

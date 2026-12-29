@@ -2,7 +2,7 @@
 --
 -- Nobody waits for what others are writing, and a write takes less time.
 
-
+DROP FUNCTION IF EXISTS ckp.surface_check(text);
 
 
 CREATE TABLE IF NOT EXISTS ckp.composed (
@@ -11,6 +11,114 @@ CREATE TABLE IF NOT EXISTS ckp.composed (
 );
 CREATE INDEX IF NOT EXISTS instances_name_idx ON ckp.instances USING hash ((body->>'@id'));
 CREATE INDEX IF NOT EXISTS instances_type_idx ON ckp.instances ((body->>'type'));
+
+INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
+  ('not_an_iri',               '22023', 'a record, a type and a property are named by an IRI: no space, and none of < > " { } | \ ^ `')
+ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDED.teaches;
+UPDATE ckp.refusal_registry SET plane = 'procedural'
+ WHERE plane IS NULL AND sqlstate IN ('22004','42501','42601','55000','2BP01');
+
+CREATE OR REPLACE FUNCTION ckp._is_iri(p text)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT p ~ '^[A-Za-z][A-Za-z0-9+.-]*:.' AND p !~ '[[:space:][:cntrl:]"<>{}|\\^`]' $function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._body_to_ttl(p_body jsonb, p_subj text)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT ckp._body_to_ttl(p_body, p_subj, NULL) $function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._body_to_ttl(p_body jsonb, p_subj text, p_shapes_graph integer)
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_type text := p_body->>'type';
+  v_ttl text; v_key text; v_val jsonb; v_obj text; s text;
+  v_dt jsonb := '{}'::jsonb; j jsonb; v_giri text; v_d text;
+BEGIN
+  -- 0.6.0: the names in it are IRIs, or there is no record. Values that are none are texts.
+  SELECT x.what||' "'||left(x.said, 80)||'"' INTO s FROM (
+      SELECT 0 n, 'the record' what, p_subj said WHERE p_subj ~ '[[:space:][:cntrl:]"<>{}|\\^`]'
+      UNION ALL SELECT 1, 'the @id', p_body->>'@id' WHERE p_body->>'@id' ~ '[[:space:][:cntrl:]"<>{}|\\^`]'
+      UNION ALL SELECT 2, 'the type', v_type WHERE v_type ~ '[[:space:][:cntrl:]"<>{}|\\^`]'
+      UNION ALL SELECT 3, 'the property', k FROM jsonb_object_keys(p_body) k WHERE position(':' in k) > 0 AND NOT ckp._is_iri(k)) x
+   ORDER BY x.n LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'ckp.seal: not_an_iri — '||s; END IF;
+  IF p_shapes_graph IS NOT NULL THEN
+    SELECT iri INTO v_giri FROM pgrdf._pgrdf_graphs WHERE graph_id = p_shapes_graph;
+    FOR j IN SELECT * FROM pgrdf.sparql(format($q$
+        PREFIX sh: <http://www.w3.org/ns/shacl#>
+        SELECT ?path ?dt WHERE { GRAPH <%s> { ?s sh:property ?p . ?p sh:path ?path ; sh:datatype ?dt } }
+      $q$, v_giri))
+    LOOP
+      v_dt := v_dt || jsonb_build_object(j->>'path', j->>'dt');
+    END LOOP;
+  END IF;
+
+  v_ttl := '<'||p_subj||'> a <'||COALESCE(v_type,'urn:ckp:Unknown')||'> .'||chr(10);
+  FOR v_key, v_val IN SELECT key, value FROM jsonb_each(p_body)
+  LOOP
+    CONTINUE WHEN v_key IN ('type','@id','participant','participant_display_name','participant_email');
+    CONTINUE WHEN position(':' in v_key) = 0;
+    v_d := v_dt->>v_key;
+    IF    jsonb_typeof(v_val) = 'number'  THEN v_obj := v_val::text;
+    ELSIF jsonb_typeof(v_val) = 'boolean' THEN v_obj := v_val::text;
+    ELSIF jsonb_typeof(v_val) = 'string'  THEN
+      s := v_val #>> '{}';
+      IF s ~ '^[a-z]' AND ckp._is_iri(s) AND (v_d IS NULL OR v_d = '') THEN
+        v_obj := '<'||s||'>';
+      ELSE
+        v_obj := '"'||replace(replace(replace(replace(s,'\','\\'),'"','\"'),chr(10),'\n'),chr(13),'\r')||'"';
+        -- declared datatype wins; xsd:string is the default and needs no tag
+        IF v_d IS NOT NULL AND v_d <> 'http://www.w3.org/2001/XMLSchema#string' THEN
+          v_obj := v_obj||'^^<'||v_d||'>';
+        END IF;
+      END IF;
+    ELSIF jsonb_typeof(v_val) = 'array' THEN
+      -- A multi-valued property emits one triple per element. Without this arm
+      -- arrays were silently dropped, so no sealed instance could carry a
+      -- repeated property -- which made ckp:Kernel unsealable, since it
+      -- requires three organs: germinate refused with hasOrgan MinCount(3)
+      -- while the body carried all three. Same value rules as the scalar arm,
+      -- applied per element. NOTE this is the 3-arg overload, the one ckp.seal
+      -- actually calls; fixing only the 2-arg sibling changes nothing.
+      FOR s IN SELECT jsonb_array_elements_text(v_val) LOOP
+        IF s ~ '^[a-z]' AND ckp._is_iri(s) AND (v_d IS NULL OR v_d = '') THEN
+          v_ttl := v_ttl || '<'||p_subj||'> <'||v_key||'> <'||s||'> .'||chr(10);
+        ELSE
+          v_obj := '"'||replace(replace(replace(replace(s,'\','\\'),'"','\"'),chr(10),'\n'),chr(13),'\r')||'"';
+          IF v_d IS NOT NULL AND v_d <> 'http://www.w3.org/2001/XMLSchema#string' THEN
+            v_obj := v_obj||'^^<'||v_d||'>';
+          END IF;
+          v_ttl := v_ttl || '<'||p_subj||'> <'||v_key||'> '||v_obj||' .'||chr(10);
+        END IF;
+      END LOOP;
+      CONTINUE;
+    ELSE CONTINUE;
+    END IF;
+    v_ttl := v_ttl || '<'||p_subj||'> <'||v_key||'> '||v_obj||' .'||chr(10);
+  END LOOP;
+  RETURN v_ttl;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._store_first()
+ RETURNS void
+ LANGUAGE sql
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT pg_advisory_xact_lock(1885827684) $function$
+;
 
 CREATE OR REPLACE FUNCTION ckp._graph_marks(p_iris text[])
  RETURNS text
@@ -23,7 +131,8 @@ DECLARE
   v_iri  text;
   v_id   bigint;
   v_mark text;
-  v_all  text := ckp.version()||' '||(SELECT extversion FROM pg_extension WHERE extname = 'pgrdf');
+  v_all  text := concat_ws(' ', ckp.version(), pgrdf.version(),
+                           (SELECT string_agg(extversion, ' ' ORDER BY extname) FROM pg_extension WHERE extname IN ('pgck', 'pgrdf')));
 BEGIN
   -- One graph at a time, by its number. Asked for several at once, PostgreSQL opens every graph
   -- of the door: 530 ms with 2,000 of them, instead of 1. So does a plan that is kept for any graph.
@@ -49,7 +158,9 @@ DECLARE
   v_core int; v_kernel int; v_comp int; v_mod int;
   v_iri  text;
   v_cnt  int;
-  v_all  text[];   -- every graph that is part of it, and itself
+  v_self text := format('urn:ckp:%s/shapes/composed', p_project);
+  v_mods text[];   -- the modules that belong to it
+  v_from text;     -- what the parts say
 BEGIN
   -- 0.4.79 -- CORE-ONLY IS A REAL STATE. Composition is the act of unioning a
   -- kernel's own graph and its sealed Adoptions INTO core. With no kernel there
@@ -59,15 +170,16 @@ BEGIN
   IF p_project IS NULL OR btrim(p_project) = '' THEN
     RETURN pgrdf.add_graph('urn:ckp:core');
   END IF;
-  -- 0.6.0: made once, and again when a part or the result says something else than it did then.
-  v_all := ARRAY['urn:ckp:core', format('urn:ckp:%s/kernel/ck', p_project), format('urn:ckp:%s/shapes/composed', p_project)]
-           || array_remove(ckp._adopted_graphs(p_project), p_exclude);
-  SELECT g.graph_id INTO v_comp FROM ckp.composed c JOIN pgrdf._pgrdf_graphs g ON g.iri = v_all[3]
-   WHERE c.project = p_project AND c.made_of = ckp._graph_marks(v_all);
+  PERFORM ckp._store_first();
+  -- Made once, and again when a part or the result says something else than it did then.
+  v_mods := array_remove(ckp._adopted_graphs(p_project), p_exclude);
+  v_from := ckp._graph_marks(ARRAY['urn:ckp:core', format('urn:ckp:%s/kernel/ck', p_project)] || v_mods);
+  SELECT g.graph_id INTO v_comp FROM ckp.composed c JOIN pgrdf._pgrdf_graphs g ON g.iri = v_self
+   WHERE c.project = p_project AND c.made_of = v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]);
   IF FOUND THEN RETURN v_comp; END IF;
   v_core   := pgrdf.add_graph('urn:ckp:core');
   v_kernel := pgrdf.add_graph(format('urn:ckp:%s/kernel/ck', p_project));
-  v_comp   := pgrdf.add_graph(format('urn:ckp:%s/shapes/composed', p_project));
+  v_comp   := pgrdf.add_graph(v_self);
   PERFORM pgrdf.clear_graph(v_comp);
   PERFORM pgrdf.copy_graph(v_core,   v_comp);
   PERFORM pgrdf.copy_graph(v_kernel, v_comp);
@@ -75,7 +187,7 @@ BEGIN
   -- Module-IRI-is-graph-IRI: the adopts value IS the graph. Fail CLOSED on a
   -- dangling or empty reference — a vanished module silently narrowing the
   -- gate is un-enforcement nobody would see.
-  FOREACH v_iri IN ARRAY ckp._adopted_graphs(p_project) LOOP
+  FOREACH v_iri IN ARRAY v_mods LOOP
     -- 0.4.73 — THE CURE IS EXEMPT FROM THE POISON IT REMOVES. p_exclude names
     -- the ONE graph a core#Supersession being sealed right now is about to
     -- un-adopt (derived by ckp.seal from the candidate itself, never caller-
@@ -87,7 +199,7 @@ BEGIN
     -- skipping a graph the Supersession removes narrows nothing the resulting
     -- surface should still carry — and for the dangling case the graph is
     -- empty anyway. Fail-closed stands for every other seal.
-    CONTINUE WHEN p_exclude IS NOT NULL AND v_iri = p_exclude;
+    -- (0.6.0: it is taken out of v_mods above.)
     v_mod := pgrdf.add_graph(v_iri);
     SELECT count(*) INTO v_cnt
       FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } } LIMIT 1', v_iri));
@@ -157,14 +269,72 @@ BEGIN
   -- Entailment is per-graph and pgrdf.validate does not entail, so the closure
   -- is computed HERE, once, rather than depended on at validate time.
   PERFORM pgrdf.materialize(v_comp);
-  INSERT INTO ckp.composed AS c (project, made_of) VALUES (p_project, ckp._graph_marks(v_all))
+  -- What the parts said BEFORE they were copied. If one of them grew meanwhile, this is no longer
+  -- true, and the next call joins them again.
+  INSERT INTO ckp.composed AS c (project, made_of) VALUES (p_project, v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]))
   ON CONFLICT (project) DO UPDATE SET made_of = EXCLUDED.made_of;
   RETURN v_comp;
 END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp._project_instance_spine(p_id text, p_body jsonb, p_project text)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_g    bigint;
+  v_subj text;
+  v_ttl  text := '';
+  v_key  text;
+  v_val  jsonb;
+  v_el   jsonb;
+  v_type text := p_body->>'type';
+BEGIN
+  v_subj := COALESCE(NULLIF(p_body->>'@id',''), '');
+  IF NOT ckp._is_iri(v_subj) THEN
+    v_subj := 'urn:ckp:'||p_project||'/inst/'||ckp._slug(p_id);
+  END IF;
+  IF ckp._is_iri(v_type) THEN
+    v_ttl := v_ttl || format('<%s> a <%s> .%s', v_subj, v_type, chr(10));
+  END IF;
+  FOR v_key, v_val IN SELECT key, value FROM jsonb_each(p_body) LOOP
+    CONTINUE WHEN v_key !~ '^(https?://|urn:)' OR NOT ckp._is_iri(v_key);
+    IF jsonb_typeof(v_val) = 'array' THEN
+      FOR v_el IN SELECT * FROM jsonb_array_elements(v_val) LOOP
+        v_ttl := v_ttl || ckp._spine_triple(v_subj, v_key, v_el);
+      END LOOP;
+    ELSIF jsonb_typeof(v_val) IN ('string','number','boolean') THEN
+      v_ttl := v_ttl || ckp._spine_triple(v_subj, v_key, v_val);
+    END IF;   -- objects are payload structure, not spine
+  END LOOP;
+  IF v_ttl = '' THEN RETURN; END IF;
+  -- 0.4.64 — SAME deterministic id as project_instance_label's trigger. Two
+  -- registration paths for one IRI meant first-writer-wins: when a seal's spine
+  -- projection auto-registered <p>/instances at a low id first, the trigger's
+  -- deterministic add_graph raised, its swallow hid it, and the label search
+  -- index silently went dark (s32: governed match found 0 of 3). One IRI, one
+  -- id formula, both writers.
+  v_g := 1300000000 + (abs(hashtext(format('urn:ckp:%s/instances', p_project))) % 90000000);
+  PERFORM pgrdf.add_graph(v_g, format('urn:ckp:%s/instances', p_project));
+  PERFORM pgrdf.parse_turtle(v_ttl, v_g, 'urn:ckp:spine#');
+EXCEPTION WHEN OTHERS THEN
+  RAISE WARNING 'ckp._project_instance_spine: % (instance % sealed and ledgered; the RDF mirror is behind — run wave.project to rebuild)', SQLERRM, p_id;
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.storage()
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT ckp._storage(true) $function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._storage(p_per_kernel boolean)
  RETURNS jsonb
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
@@ -195,6 +365,7 @@ BEGIN
   SELECT (SELECT jsonb_object_agg(m, c) FROM (SELECT COALESCE(materialization,'unknown') m, count(*) c FROM inv GROUP BY 1) s),
          (SELECT count(*) FROM inv),
          (SELECT count(*) FROM inv WHERE iri LIKE 'urn:ckp:validate-scratch%'),
+         CASE WHEN p_per_kernel THEN
          (SELECT jsonb_object_agg(k, jsonb_build_object('graphs', gs, 'asserted', a, 'bytes', b))
             FROM (SELECT COALESCE(substring(g.iri from '^urn:ckp:([a-z0-9-]+)/'), 'substrate') k,
                          count(*) gs,
@@ -203,7 +374,7 @@ BEGIN
                     FROM pgrdf._pgrdf_graphs g
                     LEFT JOIN inv ON inv.iri = g.iri
                     LEFT JOIN pg_class p ON p.relnamespace = 'pgrdf'::regnamespace AND p.relname = '_pgrdf_quads_g'||g.graph_id
-                   GROUP BY 1) t)
+                   GROUP BY 1) t) END
     INTO v_fresh, v_graphs, v_scratch, v_perk;
 
   RETURN jsonb_build_object(
@@ -212,13 +383,242 @@ BEGIN
     'pretty', pg_size_pretty(pg_database_size(current_database())),
     'graphs', COALESCE(v_graphs,0),
     'materialization', COALESCE(v_fresh,'{}'::jsonb),
-    'perKernel', COALESCE(v_perk,'{}'::jsonb),
     'orphanPartitions', v_orph,
     'scratchGraphs', v_scratch,
     'note', 'materialization states are pgRDF''s vocabulary, adopted rather than re-minted: '
             '`never` and `unknown` are STATES, only `stale` is a warning, and orphanPartitions '
             'warns only when non-zero. scratchGraphs counts validation leftovers — if that '
-            'number grows without validations being run, a schedule is leaking, not a user.');
+            'number grows without validations being run, a schedule is leaking, not a user.'
+            || CASE WHEN p_per_kernel THEN '' ELSE ' {"perKernel": true} adds what each kernel takes.' END)
+    || CASE WHEN p_per_kernel THEN jsonb_build_object('perKernel', COALESCE(v_perk,'{}'::jsonb)) ELSE '{}'::jsonb END;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.surface_check(p_project text DEFAULT NULL, p_per_kernel boolean DEFAULT false)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  N        text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_proj   text := COALESCE(p_project, ckp._project());
+  v_kiri   text;
+  v_epoch  int;
+  v_ep_iri text;
+  v_pin_surf text;
+  v_pin_src  text;
+  v_comp   int;
+  v_act_surf text;
+  v_act_src  text;
+  v_kquads int;
+  v_shapes int;
+  v_mods   jsonb := '[]'::jsonb;
+  v_iri    text;
+  v_n      int;
+  v_find   jsonb := '[]'::jsonb;
+  v_state  text;
+  v_law    text := (SELECT v FROM ckp.config WHERE k = 'core_digest');   -- NULL: loaded before 0.5.5
+  v_pin    text;
+  v_known  boolean;   -- every part of the surface has a record of its own
+BEGIN
+  -- 0.4.81 — CORE-ONLY SHORT-CIRCUIT. With no kernel named there is no kernel
+  -- graph to name, and building 'urn:ckp:'||NULL||'/kernel/ck' produced a NULL
+  -- IRI that reached pgrdf.sparql as a parse error — the check crashed on
+  -- exactly the state it was taught to call healthy. (Caught by s72, which is
+  -- the argument for writing the gate with the change rather than after it.)
+  IF v_proj IS NULL THEN
+    v_comp := ckp._composed_shapes(NULL);          -- the surface IS core
+    RETURN jsonb_build_object(
+      'ok', true, 'kernel', NULL, 'state', 'core-only', 'epoch', 0,
+      'epoch_resource', NULL,
+      'surface', jsonb_build_object('pinned', NULL, 'actual', ckp._surface_digest(v_comp), 'match', NULL),
+      'source',  jsonb_build_object('pinned', NULL, 'actual', NULL, 'match', NULL),
+      'kernel_graph', NULL,
+      'composed_nodeshapes', (SELECT count(*) FROM pgrdf.sparql(format(
+         'PREFIX sh: <http://www.w3.org/ns/shacl#> SELECT ?s WHERE { GRAPH <%s> { ?s a sh:NodeShape } }',
+         pgrdf.graph_iri(v_comp)))),
+      'modules', '[]'::jsonb,
+      'roster', ckp.roster(),          -- 0.4.90 Q-1
+      'storage', ckp._storage(p_per_kernel),   -- 0.4.91
+      'engineIdentity', ckp.identity_triple(),   -- 0.4.103 C-17
+      'findings', '[]'::jsonb,
+      'note', 'no kernel named: the law is loaded and readable (surface.declared, surface.typecheck, instance.validate all answer), and sealing refuses on M2. A complete state, not a fault.',
+      'healthy', true);
+  END IF;
+
+  v_kiri  := 'urn:ckp:'||v_proj||'/kernel/ck';
+  v_epoch := COALESCE((SELECT epoch FROM ckp.kernel_epoch WHERE kernel = v_proj), 0);
+
+  -- What the ledger says the surface was, at the epoch in force.
+  SELECT i.body->>'@id', i.body->>(N||'surfaceDigest')
+    INTO v_ep_iri, v_pin_surf
+  FROM ckp.instances i
+  WHERE i.body->>'type' = N||'Epoch'
+    AND i.body->>(N||'producedBy') = v_kiri
+    AND (i.body->>(N||'epoch'))::int = v_epoch
+  ORDER BY i.ts_created DESC LIMIT 1;
+
+  SELECT i.body->>(N||'sourceDigest') INTO v_pin_src
+  FROM ckp.instances i
+  WHERE i.body->>'type' = N||'Materialization'
+    AND i.body->>(N||'producesEpoch') = v_ep_iri
+  ORDER BY i.ts_created DESC LIMIT 1;
+
+  -- What it is now.
+  v_comp     := ckp._composed_shapes(v_proj);
+  v_act_surf := ckp._surface_digest(v_comp);
+  v_act_src  := ckp._surface_digest(pgrdf.add_graph(v_kiri));
+
+  SELECT count(*) INTO v_kquads
+    FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } }', v_kiri));
+  SELECT count(*) INTO v_shapes
+    FROM pgrdf.sparql(format('PREFIX sh:<http://www.w3.org/ns/shacl#> SELECT ?s WHERE { GRAPH <%s> { ?s a sh:NodeShape } }',
+                             (SELECT iri FROM pgrdf._pgrdf_graphs WHERE graph_id = v_comp)));
+
+  v_known := v_law IS NOT NULL AND v_pin_src IS NOT NULL;
+
+  -- Every adopted module: present, non-empty and as adopted, or named.
+  FOREACH v_iri IN ARRAY ckp._adopted_graphs(v_proj) LOOP
+    SELECT count(*) INTO v_n
+      FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } }', v_iri));
+    v_mods := v_mods || jsonb_build_array(jsonb_build_object('iri', v_iri, 'quads', v_n, 'present', v_n > 0));
+    IF v_n = 0 THEN
+      v_find := v_find || jsonb_build_array('adopted module is ABSENT or EMPTY: '||v_iri);
+      CONTINUE;
+    END IF;
+    v_pin := (SELECT p.structural_digest FROM ckp.adoption_pins p WHERE p.graph_iri = v_iri);
+    IF v_pin IS NULL THEN
+      v_known := false;
+    ELSIF v_pin <> ckp._structural_digest(pgrdf.graph_id(v_iri)) THEN
+      v_find := v_find || jsonb_build_array(format(
+        'MODULE DRIFT: %s is not what it was when it was adopted. An update arrives as a new Adoption and a Supersession.', v_iri));
+    END IF;
+  END LOOP;
+
+  -- Findings. Each names what was measured, never a guess at the cause.
+  -- 0.4.81 — STATE IS NOT HEALTH, and an empty kernel graph means different
+  -- things in each state. A brand-new install reported `healthy:false` with a
+  -- "wipe signature" on a machine where nothing had ever happened: the check
+  -- could not tell NEVER EXISTED from WAS DESTROYED, and a diagnostic that is
+  -- false on every correct day-one install is the twin of one that can never
+  -- fail — nobody trusts it, so it cannot do its job.
+  --
+  --   core-only   no kernel named. The surface IS core. Complete and correct:
+  --               the law is readable, sealing refuses on M2. NOT a fault.
+  --   named       a project resolves but no ckp:Kernel is sealed. Germination
+  --               is the open next act.
+  --   germinated  a Kernel is sealed. NOW an empty graph is a real wipe.
+  IF v_proj IS NULL THEN
+    v_state := 'core-only';
+  ELSIF EXISTS (SELECT 1 FROM ckp.instances
+                 WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Kernel'
+                   AND body->>'@id'  = 'urn:ckp:'||v_proj||'/kernel') THEN
+    v_state := 'germinated';
+  ELSE
+    v_state := 'named';
+  END IF;
+
+  IF v_kquads = 0 AND v_state = 'germinated' THEN
+    v_find := v_find || jsonb_build_array(
+      'kernel graph '||v_kiri||' is EMPTY while a ckp:Kernel IS sealed for this project — '||
+      'the enforcement surface is composed WITHOUT the kernel''s own shapes. This is the '||
+      '2026-08-10 wipe signature: something that existed is gone.');
+  END IF;
+  IF v_shapes = 0 THEN
+    v_find := v_find || jsonb_build_array(
+      'composed surface carries ZERO NodeShapes — every gate is vacuous; refuse to trust any conformance result');
+  END IF;
+  -- 0.4.89 — NEVER-PINNED IS NOT DRIFT, AND A FINDING IS NEVER NULL.
+  -- 0.4.81 guarded the FIRST branch with `v_epoch > 0` and left the ELSIF
+  -- unguarded, so the case it deliberately excluded fell straight through:
+  -- with v_pin_surf NULL, `NULL IS DISTINCT FROM <digest>` is TRUE, the drift
+  -- message concatenated `left(NULL,12)`, and in SQL one NULL operand makes
+  -- the WHOLE string NULL. jsonb_build_array(NULL) is `[null]`, so a freshly
+  -- germinated kernel at epoch 0 accused itself with a finding nobody could
+  -- read. Two independent routes agree on this root cause: the mechanical
+  -- trace above, and SPORE §5.3's measurement — "findings:[null] appears
+  -- specifically in the NEVER-PINNED case, not generally."
+  --
+  -- The three states are now explicit and mutually exclusive, so no branch can
+  -- be reached by falling out of another:
+  --   never pinned, epoch 0   -> pre-governance. A STATE. Not a finding.
+  --   never pinned, epoch > 0 -> a real fault: an apply advanced without sealing.
+  --   pinned, and differs     -> real drift, both digests named.
+  --
+  -- 0.5.5 — EACH PART IS COMPARED WITH ITS OWN RECORD. The surface is the law, the kernel's own
+  -- graph and its modules. A new law or an adoption changes it without the kernel, and every
+  -- kernel of the door then reported damage nobody had done. So the law is compared with what
+  -- ckp.boot() loaded, a module with what was adopted, and the kernel's graph with what its
+  -- Materialization sealed. When all three are as recorded, a different whole is no finding; when
+  -- one has no record, it still is.
+  IF v_pin_surf IS NULL AND v_state = 'germinated' AND v_epoch > 0 THEN
+    v_find := v_find || jsonb_build_array(format(
+      'epoch %s is in force but no ckp:Epoch seals its digest — an apply advanced the epoch without recording the surface, so drift is undetectable',
+      v_epoch));
+  ELSIF NOT v_known AND v_pin_surf IS NOT NULL AND v_pin_surf IS DISTINCT FROM v_act_surf THEN
+    -- format(), never `||`: format renders a NULL argument as the empty string,
+    -- so a missing digest degrades the message rather than annihilating it.
+    v_find := v_find || jsonb_build_array(format(
+      'SURFACE DRIFT: the composed surface differs from the digest epoch %s sealed. '
+      'Either the surface changed outside a governed apply (adoption, a direct graph write, or a wipe), '
+      'or an apply failed to reseal. Pinned %s… actual %s…',
+      v_epoch, left(v_pin_surf,12), COALESCE(left(v_act_surf,12),'(none)')));
+  END IF;
+  IF v_law <> ckp._structural_digest(pgrdf.graph_id('urn:ckp:core')) THEN
+    v_find := v_find || jsonb_build_array(
+      'LAW DRIFT: the shared law is not what ckp.boot() loaded. Something wrote to its graph directly; CALL ckp.boot() loads it again.');
+  END IF;
+  IF v_pin_src IS NOT NULL AND v_pin_src IS DISTINCT FROM v_act_src THEN
+    v_find := v_find || jsonb_build_array(format(
+      'SOURCE DRIFT: the kernel graph differs from the sourceDigest its Materialization sealed. '
+      'Pinned %s… actual %s…',
+      left(v_pin_src,12), COALESCE(left(v_act_src,12),'(none)')));
+  END IF;
+
+  -- 0.4.89 — THE FLOOR UNDER ALL OF THE ABOVE. Every finding is built by
+  -- concatenation somewhere in this function and in integrity_check, and any
+  -- NULL operand silently produces a JSON null. A check that reports a fault
+  -- it cannot NAME is worse than no check: it is unfalsifiable by the reader.
+  -- Rather than trust every call site forever, strip nulls here and, if one
+  -- ever occurs, say so LOUDLY as a pgCK defect rather than as a substrate
+  -- condition — the two must never be confused.
+  IF v_find @> 'null'::jsonb THEN
+    v_find := (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb)
+                 FROM jsonb_array_elements(v_find) e
+                WHERE jsonb_typeof(e) <> 'null')
+              || jsonb_build_array(
+                 'INTERNAL DEFECT (pgck): a finding was constructed NULL and has been '
+                 'dropped. This is a bug in surface_check, NOT a condition of this '
+                 'kernel. Report it — the substrate must never emit findings:[null].');
+  END IF;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'kernel', v_proj,
+    'state', v_state,
+    'epoch', v_epoch,
+    'epoch_resource', v_ep_iri,
+    'surface', jsonb_build_object('pinned', v_pin_surf, 'actual', v_act_surf,
+                                  'match', v_pin_surf IS NOT DISTINCT FROM v_act_surf),
+    'source',  jsonb_build_object('pinned', v_pin_src,  'actual', v_act_src,
+                                  'match', v_pin_src IS NOT DISTINCT FROM v_act_src),
+    'kernel_graph', jsonb_build_object('iri', v_kiri, 'quads', v_kquads, 'empty', v_kquads = 0),
+    'composed_nodeshapes', v_shapes,
+    'modules', v_mods,
+    'roster', ckp.roster(),            -- 0.4.90 Q-1
+    'storage', ckp._storage(p_per_kernel),     -- 0.4.91
+    'engineIdentity', ckp.identity_triple(),     -- 0.4.103 C-17
+    'findings', v_find,
+    'note', CASE v_state
+      WHEN 'core-only'  THEN 'no kernel named: the law is loaded and readable, sealing refuses on M2. A complete state, not a fault.'
+      WHEN 'named'      THEN 'a project resolves but no ckp:Kernel is sealed — germination is the open next act.'
+      ELSE 'a ckp:Kernel is sealed for this project.'
+        || CASE WHEN v_pin_surf <> v_act_surf AND v_find = '[]'::jsonb
+                THEN format(' Since its epoch %s the shared law was updated or a module was adopted; its own types are as sealed.', v_epoch)
+                ELSE '' END END,
+    'healthy', jsonb_array_length(v_find) = 0);
 END;
 $function$
 ;
@@ -229,6 +629,7 @@ CREATE OR REPLACE FUNCTION ckp._dispatch_safe(p_verb text, p_payload jsonb)
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE
   v_out jsonb;
@@ -268,12 +669,65 @@ EXCEPTION
 END;
 $function$;
 
+CREATE OR REPLACE FUNCTION ckp.orbit_drain(p_max integer DEFAULT 4)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  r record; v_res jsonb; v_done int := 0; v_failed int := 0; v_report jsonb := '[]'::jsonb;
+BEGIN
+  -- 0.4.109 (C-11) — BOUNDED, ATTEMPT-COUNTED, FAIR. At most p_max jobs per
+  -- drain and AT MOST ONE PER KERNEL — round-robin, so the wait scales with
+  -- how many kernels are busy, never with how much the busiest one queued
+  -- (SUBSTRATE-SCOPE §4.2). A failing job counts its attempts and at five is
+  -- parked as 'failed' with its last error — re-selected-forever presents as
+  -- THE LOOP WORKING (0.4.80), and a parked job is visible where a spinning
+  -- one is not. The work itself is the DRAFT-only score tick: even executed,
+  -- a crossing seals no vote and applies nothing.
+  FOR r IN
+    SELECT DISTINCT ON (kernel) id, kernel, crossing_at, attempt_count
+      FROM ckp.orbit_job
+     WHERE state = 'queued'
+     ORDER BY kernel, crossing_at
+     LIMIT GREATEST(p_max, 1)
+  LOOP
+    BEGIN
+      PERFORM 1 FROM ckp.orbit_job WHERE id = r.id FOR UPDATE SKIP LOCKED;
+      IF NOT FOUND THEN CONTINUE; END IF;
+      PERFORM ckp._store_first();
+      v_res := ckp.score_tick(r.kernel);
+      IF (v_res->>'ok')::boolean IS TRUE THEN
+        UPDATE ckp.orbit_job SET state='done', done_at=now(), attempt_count=attempt_count+1 WHERE id = r.id;
+        v_done := v_done + 1;
+        v_report := v_report || jsonb_build_object('kernel', r.kernel, 'job', r.id, 'state', 'done',
+                                                   'drafted', v_res->'drafted');
+      ELSE
+        RAISE EXCEPTION '%', COALESCE(v_res->>'error','score_tick refused');
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      UPDATE ckp.orbit_job
+         SET attempt_count = attempt_count + 1,
+             last_error = SQLERRM,
+             state = CASE WHEN attempt_count + 1 >= 5 THEN 'failed' ELSE 'queued' END
+       WHERE id = r.id;
+      v_failed := v_failed + 1;
+      v_report := v_report || jsonb_build_object('kernel', r.kernel, 'job', r.id, 'state', 'attempt_failed', 'error', SQLERRM);
+    END;
+  END LOOP;
+  RETURN jsonb_build_object('ok', true, 'done', v_done, 'failed', v_failed, 'report', v_report);
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.orbit_tick()
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE v_q int; v_d jsonb; v_prev text := current_setting('ckp.requester', true);
 BEGIN
@@ -448,7 +902,7 @@ BEGIN
   WHEN 'score.tick' THEN
     res := ckp.score_tick(COALESCE(p_payload->>'kernel', v_proj));
   WHEN 'surface.check' THEN
-    res := ckp.surface_check(v_proj);
+    res := ckp.surface_check(v_proj, p_payload->'perKernel' = 'true');
 
   -- B3: the store-level G-1 audit — the cross-node integrity body locality puts
   -- beyond the instance gate (§4.5). B1a: authority resolved by traversal, with
@@ -792,6 +1246,21 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp._only_looks(p_verb text)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE(p_verb = ANY (ARRAY[
+    'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'instance.get',
+    'instance.query', 'instance.reach', 'instance.verify', 'instances.count', 'instances.last',
+    'instances.list', 'kernels.list', 'project.resolve', 'provenance', 'snapshot.board',
+    'surface.check', 'surface.declared', 'surface.explain', 'surface.refusals', 'surface.typecheck',
+    'surface.unshaped', 'wave.signals', 'wave.status']), false);
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.dispatch(p_verb text, p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -799,8 +1268,10 @@ CREATE OR REPLACE FUNCTION ckp.dispatch(p_verb text, p_payload jsonb)
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET jit TO 'off'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 BEGIN
+  IF NOT ckp._only_looks(p_verb) THEN PERFORM ckp._store_first(); END IF;
   RETURN ckp._refusal_envelope(COALESCE(ckp._enter(p_verb), ckp._dispatch_route(p_verb, p_payload)));
 END;
 $function$;
@@ -841,12 +1312,14 @@ CREATE OR REPLACE FUNCTION ckp.materialize_drain_once()
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE j record; giri text; wm bigint;
 BEGIN
   SELECT concept, scope, formula, epoch INTO j
   FROM ckp.materialize_job ORDER BY enqueued_at LIMIT 1 FOR UPDATE SKIP LOCKED;
   IF NOT FOUND THEN RETURN 0; END IF;
+  PERFORM ckp._store_first();
   wm   := ckp._source_watermark(j.scope);
   giri := ckp._epsilon_materialize(j.concept, j.scope, j.formula, j.epoch);
   PERFORM ckp._phenotype_publish(j.concept, giri, j.epoch, wm, now()+interval '1 hour');
@@ -862,6 +1335,7 @@ CREATE OR REPLACE FUNCTION ckp.arrive(p_sub text, p_kind text, p_person text, p_
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET jit TO 'off'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE
   C          text := 'https://conceptkernel.org/ontology/v3.11/core#';
@@ -904,6 +1378,7 @@ BEGIN
      AND NOT EXISTS (SELECT 1 FROM ckp.instances
                       WHERE body->>'@id' = 'urn:ckp:'||p_kernel||'/kernel' AND body->>'type' = C||'Kernel') THEN
     BEGIN
+      PERFORM ckp._store_first();
       PERFORM set_config('ckp.requester', v_me, true);
       PERFORM set_config('ckp.connection', p_sub, true);
       PERFORM set_config('ckp.project', p_kernel, true);
@@ -968,6 +1443,7 @@ DECLARE
   v_res    TEXT;
   v_gref   TEXT;
 BEGIN
+  PERFORM ckp._store_first();
   IF v_type IS NULL THEN
     RAISE EXCEPTION 'ckp.seal: body has no "type"';
   END IF;

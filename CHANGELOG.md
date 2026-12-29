@@ -21,6 +21,16 @@ All notable changes to `pgCK` are logged here.
   half the time it took once the worker had been running for a while, and `wave.status` a tenth.
 - A record takes two checks instead of three or more: one by its kernel's rules, and one by the law for its ledger entry
   and all its proofs together. A refusal still names the one that failed.
+- A change of a type takes less than half the time. It refreshed the statistics of the whole store seven times.
+- `surface.check` no longer measures what each kernel takes on disk, which was half of its time and most of its reply.
+  `{"perKernel": true}` adds it, as `storage.perKernel`.
+
+**What is judged is what is kept**
+
+- A text that only began like an IRI could add statements to the check of its own record, so that a required property
+  seemed to be there. Such a text is judged as text now, and kept as it was sent. The names of a record, a type and a
+  property are IRIs or the record is refused, with the new `not_an_iri`. Every version before this one is affected.
+  Two doors with 5,700 records had none of that kind.
 
 **Smaller**
 

@@ -7,6 +7,8 @@
 -- Part A: unchanged, nothing is written, so a question can be answered in a read-only transaction.
 -- Part B: every way in which a part can change is noticed, also those that pass by the door.
 -- Part C: what is kept is what a new join would give.
+-- Part D: a part that grows while it is being joined is noticed (found by reading, pgck-6f).
+-- Part E: another session is waited for before any graph is read.
 \set ON_ERROR_STOP 1
 \set QUIET 1
 
@@ -99,3 +101,81 @@ SELECT pgrdf.clear_graph(pg_temp.g('urn:s106:module')) \g /dev/null
 SELECT pg_temp.ok('an adopted module that is empty is refused', r->>'error' ~ 'absent or empty', r::text) FROM (SELECT pg_temp.pen('ink','other') r) x;
 SELECT pg_temp.ok('and no record passes meanwhile', NOT COALESCE((r->>'ok')::boolean, false), r::text)
   FROM (SELECT pg_temp.act('instance.create', '{"type":"urn:ckp:s106-one/type/Pen","urn:s106:name":"x","urn:s106:ink":"x","urn:s106:other":"x"}') r) x;
+
+-- D. The first join of a module writes a note of it. In that moment, after the law was copied,
+-- somebody loads a statement into the law.
+SELECT ckp.arrive('local-kay-s106-two_a', 'bot', 'local-kay', 's106-two', 'x/s106-two') \g /dev/null
+CREATE FUNCTION pg_temp.act2(p_verb text, p_payload jsonb DEFAULT '{}') RETURNS jsonb LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('ckp.requester', 'local-kay-s106-two_a', true), set_config('ckp.on_behalf_of', '', true), set_config('ckp.project', 's106-two', true);
+  RETURN ckp._dispatch_safe(p_verb, p_payload);
+END $$;
+SELECT pgrdf.add_graph('urn:s106:second') \g /dev/null
+SELECT pgrdf.parse_turtle('<urn:s106:second:Thing> a <http://www.w3.org/2002/07/owl#Class> .', pg_temp.g('urn:s106:second')) \g /dev/null
+CREATE FUNCTION public.s106_meanwhile() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM pgrdf.parse_turtle('<urn:s106:Late> a <http://www.w3.org/2002/07/owl#Class> .', (SELECT graph_id FROM pgrdf._pgrdf_graphs WHERE iri = 'urn:ckp:core'));
+  RETURN NEW;
+END $$;
+CREATE TRIGGER s106_meanwhile BEFORE INSERT ON ckp.adoption_pins FOR EACH ROW EXECUTE FUNCTION public.s106_meanwhile();
+SELECT pg_temp.ok('a second module is adopted', (r->>'ok')::boolean, r::text) FROM (SELECT pg_temp.act2('instance.create', jsonb_build_object(
+  'type', 'https://conceptkernel.org/ontology/v3.11/core#Adoption',
+  'https://conceptkernel.org/ontology/v3.11/core#adopts', 'urn:s106:second',
+  'https://conceptkernel.org/ontology/v3.11/core#intoProject', 'urn:ckp:project:s106-two',
+  'https://conceptkernel.org/ontology/v3.11/core#sourceDigest', repeat('a',64),
+  'https://conceptkernel.org/ontology/v3.11/core#intoEpoch', 0)) r) x;
+DROP TRIGGER s106_meanwhile ON ckp.adoption_pins;
+DROP FUNCTION public.s106_meanwhile();
+SELECT ckp._composed_shapes('s106-two') \g /dev/null
+SELECT pg_temp.ok('what came into the law meanwhile is in the joined graph', count(*) > 0, count(*)::text)
+  FROM pgrdf.sparql('SELECT ?t WHERE { GRAPH <urn:ckp:s106-two/shapes/composed> { <urn:s106:Late> a ?t } }');
+SELECT pg_temp.ok('the marks name both extensions and both libraries',
+  split_part(made_of, E'\n', 1) = concat_ws(' ', ckp.version(), pgrdf.version(), (SELECT string_agg(extversion, ' ' ORDER BY extname) FROM pg_extension WHERE extname IN ('pgck','pgrdf'))), split_part(made_of, E'\n', 1))
+  FROM ckp.composed WHERE project = 's106-two';
+
+-- E. Whoever creates a graph has pgRDF's lock for the whole store. A call that read graphs first
+-- and wanted that lock afterwards could wait for somebody who waits for it.
+CREATE EXTENSION IF NOT EXISTS dblink;
+SELECT public.dblink_connect('other', 'dbname='||current_database()||' user='||current_user),
+       public.dblink_connect('door',  'dbname='||current_database()||' user='||current_user) \g /dev/null
+SELECT public.dblink_exec('other', 'BEGIN') \g /dev/null
+SELECT * FROM public.dblink('other', $$SELECT pgrdf.add_graph('urn:s106:held')$$) t(g bigint) \g /dev/null
+SELECT pg_temp.ok('creating a graph takes the lock that a call through the door takes', count(*) = 1, count(*)::text)
+  FROM pg_locks WHERE locktype = 'advisory' AND granted AND classid = 0 AND objid = 1885827684
+   AND pid = (SELECT pid FROM public.dblink('other', 'SELECT pg_backend_pid()') t(pid int));
+CREATE TEMP TABLE door AS SELECT pid FROM public.dblink('door', 'SELECT pg_backend_pid()') t(pid int);
+DO $$
+DECLARE v_verb text; v_n int; v_r text;
+BEGIN
+  FOREACH v_verb IN ARRAY ARRAY['affordances', 'surface.explain', 'surface.typecheck', 'surface.unshaped', 'surface.check', 'instance.validate',
+                                  'decision.record', 'instance.create', 'instance.update', 'kernel.propose_change', 'wave.open', 'kernel.germinate'] LOOP
+    PERFORM public.dblink_exec('door', 'BEGIN');
+    PERFORM * FROM public.dblink('door', $q$SELECT set_config('ckp.requester', 'local-kay-s106-two_a', true)||set_config('ckp.project', 's106-two', true)$q$) t(x text);
+    PERFORM public.dblink_send_query('door', format('SELECT ckp._dispatch_safe(%L, %L)', v_verb, CASE v_verb
+      WHEN 'decision.record' THEN '{"topic":"waits","decision":"d","reason":"r"}'
+      WHEN 'kernel.propose_change' THEN '{"op":"add_class","detail":{"class":"urn:ckp:s106-two/type/Waits"}}'
+      WHEN 'wave.open' THEN '{"name":"s106-wave","goal":"g"}'
+      WHEN 'instance.update' THEN '{"id":"no-such-record","patch":{"urn:x":"y"}}'
+      ELSE '{"type":"https://conceptkernel.org/ontology/v3.11/core#Task"}' END));
+    FOR i IN 1..100 LOOP
+      EXIT WHEN public.dblink_is_busy('door') = 0 OR EXISTS (SELECT 1 FROM pg_locks l JOIN door d USING (pid) WHERE l.locktype = 'advisory' AND NOT l.granted);
+      PERFORM pg_sleep(0.02);
+    END LOOP;
+    IF public.dblink_is_busy('door') = 1 THEN
+      SELECT count(DISTINCT c.oid) INTO v_n FROM pg_locks l JOIN door d USING (pid) JOIN pg_class c ON c.oid = l.relation
+       WHERE c.relkind = 'r' AND c.relname ~ '^_pgrdf_quads_g[0-9]+$' AND l.granted;
+      PERFORM public.dblink_exec('other', 'COMMIT');
+      IF v_n > 0 THEN RAISE EXCEPTION 's106 FAIL: % waits for the store while it holds % graphs', v_verb, v_n; END IF;
+      RAISE NOTICE 's106 PASS (% waits before it has read a graph)', v_verb;
+      PERFORM public.dblink_exec('other', 'BEGIN');
+    ELSE
+      RAISE NOTICE 's106 PASS (% does not need the store''s lock)', v_verb;
+      PERFORM public.dblink_exec('other', 'COMMIT'); PERFORM public.dblink_exec('other', 'BEGIN');
+    END IF;
+    PERFORM * FROM public.dblink_get_result('door') t(x text); PERFORM * FROM public.dblink_get_result('door') t(x text);
+    PERFORM public.dblink_exec('door', 'ROLLBACK');
+    PERFORM * FROM public.dblink('other', format('SELECT pgrdf.add_graph(%L)', 'urn:s106:held:'||v_verb)) t(g bigint);
+  END LOOP;
+  PERFORM public.dblink_exec('other', 'ROLLBACK'); PERFORM public.dblink_disconnect('door'); PERFORM public.dblink_disconnect('other');
+END $$;
+DROP EXTENSION dblink;

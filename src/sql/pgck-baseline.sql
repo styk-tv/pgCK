@@ -1225,60 +1225,24 @@ AS $function$
 $function$
 ;
 
+-- 0.6.0 — WHAT IS JUDGED IS WHAT IS KEPT. For the check a record is written out as statements, and
+-- <...> ends at the first >. A text that only began like an IRI was written there unread, so it
+-- could end its statement and begin another: the check saw a property the record does not have.
+-- These are the characters Turtle does not allow between < and >.
+CREATE OR REPLACE FUNCTION ckp._is_iri(p text)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT p ~ '^[A-Za-z][A-Za-z0-9+.-]*:.' AND p !~ '[[:space:][:cntrl:]"<>{}|\\^`]' $function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._body_to_ttl(p_body jsonb, p_subj text)
  RETURNS text
- LANGUAGE plpgsql
- IMMUTABLE SECURITY DEFINER
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
-AS $function$
-DECLARE
-  v_type text := p_body->>'type';
-  v_ttl  text;
-  v_key  text;
-  v_val  jsonb;
-  v_obj  text;
-  s      text;
-BEGIN
-  v_ttl := '<'||p_subj||'> a <'||COALESCE(v_type, 'urn:ckp:Unknown')||'> .'||chr(10);
-  FOR v_key, v_val IN SELECT key, value FROM jsonb_each(p_body)
-  LOOP
-    -- control keys + non-IRI keys are not RDF properties.
-    CONTINUE WHEN v_key IN ('type','@id','participant','participant_display_name','participant_email');
-    CONTINUE WHEN position(':' in v_key) = 0;
-    IF    jsonb_typeof(v_val) = 'number'  THEN v_obj := v_val::text;            -- xsd:integer / decimal
-    ELSIF jsonb_typeof(v_val) = 'boolean' THEN v_obj := v_val::text;            -- xsd:boolean
-    ELSIF jsonb_typeof(v_val) = 'string'  THEN
-      s := v_val #>> '{}';
-      IF s ~ '^[a-z][a-z0-9+.-]*:[^ ]' THEN
-        v_obj := '<'||s||'>';                                                   -- IRI node (nodeKind sh:IRI)
-      ELSE
-        v_obj := '"'||replace(replace(replace(s,'\','\\'),'"','\"'),chr(10),'\n')||'"';  -- xsd:string literal
-      END IF;
-    ELSIF jsonb_typeof(v_val) = 'array' THEN
-      -- 0.4.43: ARRAYS EXPAND INTO ONE TRIPLE PER ELEMENT. They were silently
-      -- dropped here, so NO sealed instance could carry a multi-valued property —
-      -- which made ckp:Kernel unsealable, because KernelShape requires
-      -- hasOrgan minCount 3. That is the whole reason "pgCK cannot create a concept
-      -- kernel" was true: not a design decision, a serializer gap. Measured:
-      -- germinate refused with MinCount(3) not satisfied while the body carried all
-      -- three organs. Same value rules as the scalar arm, per element.
-      FOR s IN SELECT jsonb_array_elements_text(v_val) LOOP
-        IF s ~ '^[a-z][a-z0-9+.-]*:[^ ]' THEN
-          v_ttl := v_ttl||'<'||p_subj||'> <'||v_key||'> <'||s||'> .'||chr(10);
-        ELSE
-          v_ttl := v_ttl||'<'||p_subj||'> <'||v_key||'> "'||
-                   replace(replace(replace(s,'\\','\\\\'),'"','\\"'),chr(10),'\\n')||'" .'||chr(10);
-        END IF;
-      END LOOP;
-      CONTINUE;
-    ELSE
-      CONTINUE;                                                                 -- objects: not simple values
-    END IF;
-    v_ttl := v_ttl || '<'||p_subj||'> <'||v_key||'> '||v_obj||' .'||chr(10);
-  END LOOP;
-  RETURN v_ttl;
-END;
-$function$
+AS $function$ SELECT ckp._body_to_ttl(p_body, p_subj, NULL) $function$
 ;
 
 CREATE OR REPLACE FUNCTION ckp._body_to_ttl(p_body jsonb, p_subj text, p_shapes_graph integer)
@@ -1292,6 +1256,15 @@ DECLARE
   v_ttl text; v_key text; v_val jsonb; v_obj text; s text;
   v_dt jsonb := '{}'::jsonb; j jsonb; v_giri text; v_d text;
 BEGIN
+  -- 0.6.0: the names in it are IRIs, or there is no record. Values that are none are texts.
+  SELECT x.what||' "'||left(x.said, 80)||'"' INTO s FROM (
+      SELECT 0 n, 'the record' what, p_subj said WHERE p_subj ~ '[[:space:][:cntrl:]"<>{}|\\^`]'
+      UNION ALL SELECT 1, 'the @id', p_body->>'@id' WHERE p_body->>'@id' ~ '[[:space:][:cntrl:]"<>{}|\\^`]'
+      UNION ALL SELECT 2, 'the type', v_type WHERE v_type ~ '[[:space:][:cntrl:]"<>{}|\\^`]'
+      UNION ALL SELECT 3, 'the property', k FROM jsonb_object_keys(p_body) k WHERE position(':' in k) > 0 AND NOT ckp._is_iri(k)) x
+   ORDER BY x.n LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'ckp.seal: not_an_iri — '||s; END IF;
   IF p_shapes_graph IS NOT NULL THEN
     SELECT iri INTO v_giri FROM pgrdf._pgrdf_graphs WHERE graph_id = p_shapes_graph;
     FOR j IN SELECT * FROM pgrdf.sparql(format($q$
@@ -1313,10 +1286,10 @@ BEGIN
     ELSIF jsonb_typeof(v_val) = 'boolean' THEN v_obj := v_val::text;
     ELSIF jsonb_typeof(v_val) = 'string'  THEN
       s := v_val #>> '{}';
-      IF s ~ '^[a-z][a-z0-9+.-]*:[^ ]' AND (v_d IS NULL OR v_d = '') THEN
+      IF s ~ '^[a-z]' AND ckp._is_iri(s) AND (v_d IS NULL OR v_d = '') THEN
         v_obj := '<'||s||'>';
       ELSE
-        v_obj := '"'||replace(replace(replace(s,'\','\\'),'"','\"'),chr(10),'\n')||'"';
+        v_obj := '"'||replace(replace(replace(replace(s,'\','\\'),'"','\"'),chr(10),'\n'),chr(13),'\r')||'"';
         -- declared datatype wins; xsd:string is the default and needs no tag
         IF v_d IS NOT NULL AND v_d <> 'http://www.w3.org/2001/XMLSchema#string' THEN
           v_obj := v_obj||'^^<'||v_d||'>';
@@ -1331,10 +1304,10 @@ BEGIN
       -- applied per element. NOTE this is the 3-arg overload, the one ckp.seal
       -- actually calls; fixing only the 2-arg sibling changes nothing.
       FOR s IN SELECT jsonb_array_elements_text(v_val) LOOP
-        IF s ~ '^[a-z][a-z0-9+.-]*:[^ ]' AND (v_d IS NULL OR v_d = '') THEN
+        IF s ~ '^[a-z]' AND ckp._is_iri(s) AND (v_d IS NULL OR v_d = '') THEN
           v_ttl := v_ttl || '<'||p_subj||'> <'||v_key||'> <'||s||'> .'||chr(10);
         ELSE
-          v_obj := '"'||replace(replace(replace(s,'\','\\'),'"','\"'),chr(10),'\n')||'"';
+          v_obj := '"'||replace(replace(replace(replace(s,'\','\\'),'"','\"'),chr(10),'\n'),chr(13),'\r')||'"';
           IF v_d IS NOT NULL AND v_d <> 'http://www.w3.org/2001/XMLSchema#string' THEN
             v_obj := v_obj||'^^<'||v_d||'>';
           END IF;
@@ -1410,10 +1383,23 @@ BEGIN
 END;
 $function$
 ;
+-- 0.6.0 — THE STORE'S LOCK COMES BEFORE ANY GRAPH IS READ. pgRDF has one lock for creating and
+-- copying graphs, and takes it before it touches one. Who reads a graph first and wants that lock
+-- later can wait for somebody who has it and waits for the graph, ckp.boot() for one. PostgreSQL
+-- then ends one of the two. So everything that may write takes it at the beginning, and so does
+-- the joining of graphs. Nobody waits longer for it: every write needed that lock before as well.
+-- The number is pgRDF's own (partition.rs), s106 checks that it still is.
+CREATE OR REPLACE FUNCTION ckp._store_first()
+ RETURNS void
+ LANGUAGE sql
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT pg_advisory_xact_lock(1885827684) $function$
+;
 -- 0.6.0 — A MARK OF WHAT GRAPHS SAY: for each one its number of statements and a sum over all of
 -- them. It reads the statements themselves and trusts no note that somebody changed them, so a
--- load by hand or an UPDATE past the door is seen too. It takes about 1 ms. The
--- versions are part of it, because a new one may join or infer differently.
+-- load by hand or an UPDATE past the door is seen too. It takes about 1 ms. The versions are part
+-- of it, because a new one may join or infer differently: of both extensions, and of both libraries,
+-- which are not the same between an ALTER EXTENSION and the next start.
 CREATE OR REPLACE FUNCTION ckp._graph_marks(p_iris text[])
  RETURNS text
  LANGUAGE plpgsql
@@ -1425,7 +1411,8 @@ DECLARE
   v_iri  text;
   v_id   bigint;
   v_mark text;
-  v_all  text := ckp.version()||' '||(SELECT extversion FROM pg_extension WHERE extname = 'pgrdf');
+  v_all  text := concat_ws(' ', ckp.version(), pgrdf.version(),
+                           (SELECT string_agg(extversion, ' ' ORDER BY extname) FROM pg_extension WHERE extname IN ('pgck', 'pgrdf')));
 BEGIN
   -- One graph at a time, by its number. Asked for several at once, PostgreSQL opens every graph
   -- of the door: 530 ms with 2,000 of them, instead of 1. So does a plan that is kept for any graph.
@@ -1453,7 +1440,9 @@ DECLARE
   v_core int; v_kernel int; v_comp int; v_mod int;
   v_iri  text;
   v_cnt  int;
-  v_all  text[];   -- every graph that is part of it, and itself
+  v_self text := format('urn:ckp:%s/shapes/composed', p_project);
+  v_mods text[];   -- the modules that belong to it
+  v_from text;     -- what the parts say
 BEGIN
   -- 0.4.79 -- CORE-ONLY IS A REAL STATE. Composition is the act of unioning a
   -- kernel's own graph and its sealed Adoptions INTO core. With no kernel there
@@ -1463,15 +1452,16 @@ BEGIN
   IF p_project IS NULL OR btrim(p_project) = '' THEN
     RETURN pgrdf.add_graph('urn:ckp:core');
   END IF;
-  -- 0.6.0: made once, and again when a part or the result says something else than it did then.
-  v_all := ARRAY['urn:ckp:core', format('urn:ckp:%s/kernel/ck', p_project), format('urn:ckp:%s/shapes/composed', p_project)]
-           || array_remove(ckp._adopted_graphs(p_project), p_exclude);
-  SELECT g.graph_id INTO v_comp FROM ckp.composed c JOIN pgrdf._pgrdf_graphs g ON g.iri = v_all[3]
-   WHERE c.project = p_project AND c.made_of = ckp._graph_marks(v_all);
+  PERFORM ckp._store_first();
+  -- Made once, and again when a part or the result says something else than it did then.
+  v_mods := array_remove(ckp._adopted_graphs(p_project), p_exclude);
+  v_from := ckp._graph_marks(ARRAY['urn:ckp:core', format('urn:ckp:%s/kernel/ck', p_project)] || v_mods);
+  SELECT g.graph_id INTO v_comp FROM ckp.composed c JOIN pgrdf._pgrdf_graphs g ON g.iri = v_self
+   WHERE c.project = p_project AND c.made_of = v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]);
   IF FOUND THEN RETURN v_comp; END IF;
   v_core   := pgrdf.add_graph('urn:ckp:core');
   v_kernel := pgrdf.add_graph(format('urn:ckp:%s/kernel/ck', p_project));
-  v_comp   := pgrdf.add_graph(format('urn:ckp:%s/shapes/composed', p_project));
+  v_comp   := pgrdf.add_graph(v_self);
   PERFORM pgrdf.clear_graph(v_comp);
   PERFORM pgrdf.copy_graph(v_core,   v_comp);
   PERFORM pgrdf.copy_graph(v_kernel, v_comp);
@@ -1479,7 +1469,7 @@ BEGIN
   -- Module-IRI-is-graph-IRI: the adopts value IS the graph. Fail CLOSED on a
   -- dangling or empty reference — a vanished module silently narrowing the
   -- gate is un-enforcement nobody would see.
-  FOREACH v_iri IN ARRAY ckp._adopted_graphs(p_project) LOOP
+  FOREACH v_iri IN ARRAY v_mods LOOP
     -- 0.4.73 — THE CURE IS EXEMPT FROM THE POISON IT REMOVES. p_exclude names
     -- the ONE graph a core#Supersession being sealed right now is about to
     -- un-adopt (derived by ckp.seal from the candidate itself, never caller-
@@ -1491,7 +1481,7 @@ BEGIN
     -- skipping a graph the Supersession removes narrows nothing the resulting
     -- surface should still carry — and for the dangling case the graph is
     -- empty anyway. Fail-closed stands for every other seal.
-    CONTINUE WHEN p_exclude IS NOT NULL AND v_iri = p_exclude;
+    -- (0.6.0: it is taken out of v_mods above.)
     v_mod := pgrdf.add_graph(v_iri);
     SELECT count(*) INTO v_cnt
       FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } } LIMIT 1', v_iri));
@@ -1561,7 +1551,9 @@ BEGIN
   -- Entailment is per-graph and pgrdf.validate does not entail, so the closure
   -- is computed HERE, once, rather than depended on at validate time.
   PERFORM pgrdf.materialize(v_comp);
-  INSERT INTO ckp.composed AS c (project, made_of) VALUES (p_project, ckp._graph_marks(v_all))
+  -- What the parts said BEFORE they were copied. If one of them grew meanwhile, this is no longer
+  -- true, and the next call joins them again.
+  INSERT INTO ckp.composed AS c (project, made_of) VALUES (p_project, v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]))
   ON CONFLICT (project) DO UPDATE SET made_of = EXCLUDED.made_of;
   RETURN v_comp;
 END;
@@ -1777,14 +1769,14 @@ DECLARE
   v_type text := p_body->>'type';
 BEGIN
   v_subj := COALESCE(NULLIF(p_body->>'@id',''), '');
-  IF v_subj !~ '^[A-Za-z][A-Za-z0-9+.-]*:' THEN
+  IF NOT ckp._is_iri(v_subj) THEN
     v_subj := 'urn:ckp:'||p_project||'/inst/'||ckp._slug(p_id);
   END IF;
-  IF v_type IS NOT NULL AND position(':' in v_type) > 0 THEN
+  IF ckp._is_iri(v_type) THEN
     v_ttl := v_ttl || format('<%s> a <%s> .%s', v_subj, v_type, chr(10));
   END IF;
   FOR v_key, v_val IN SELECT key, value FROM jsonb_each(p_body) LOOP
-    CONTINUE WHEN v_key !~ '^(https?://|urn:)';
+    CONTINUE WHEN v_key !~ '^(https?://|urn:)' OR NOT ckp._is_iri(v_key);
     IF jsonb_typeof(v_val) = 'array' THEN
       FOR v_el IN SELECT * FROM jsonb_array_elements(v_val) LOOP
         v_ttl := v_ttl || ckp._spine_triple(v_subj, v_key, v_el);
@@ -4615,6 +4607,16 @@ $function$
 
 CREATE OR REPLACE FUNCTION ckp.storage()
  RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT ckp._storage(true) $function$
+;
+
+-- 0.6.0 — what each kernel takes is measured on disk graph by graph, half of what surface.check
+-- cost on a door with 2,000 graphs, and a long list in every reply. It is given to who asks for it.
+CREATE OR REPLACE FUNCTION ckp._storage(p_per_kernel boolean)
+ RETURNS jsonb
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
@@ -4644,6 +4646,7 @@ BEGIN
   SELECT (SELECT jsonb_object_agg(m, c) FROM (SELECT COALESCE(materialization,'unknown') m, count(*) c FROM inv GROUP BY 1) s),
          (SELECT count(*) FROM inv),
          (SELECT count(*) FROM inv WHERE iri LIKE 'urn:ckp:validate-scratch%'),
+         CASE WHEN p_per_kernel THEN
          (SELECT jsonb_object_agg(k, jsonb_build_object('graphs', gs, 'asserted', a, 'bytes', b))
             FROM (SELECT COALESCE(substring(g.iri from '^urn:ckp:([a-z0-9-]+)/'), 'substrate') k,
                          count(*) gs,
@@ -4652,7 +4655,7 @@ BEGIN
                     FROM pgrdf._pgrdf_graphs g
                     LEFT JOIN inv ON inv.iri = g.iri
                     LEFT JOIN pg_class p ON p.relnamespace = 'pgrdf'::regnamespace AND p.relname = '_pgrdf_quads_g'||g.graph_id
-                   GROUP BY 1) t)
+                   GROUP BY 1) t) END
     INTO v_fresh, v_graphs, v_scratch, v_perk;
 
   RETURN jsonb_build_object(
@@ -4661,13 +4664,14 @@ BEGIN
     'pretty', pg_size_pretty(pg_database_size(current_database())),
     'graphs', COALESCE(v_graphs,0),
     'materialization', COALESCE(v_fresh,'{}'::jsonb),
-    'perKernel', COALESCE(v_perk,'{}'::jsonb),
     'orphanPartitions', v_orph,
     'scratchGraphs', v_scratch,
     'note', 'materialization states are pgRDF''s vocabulary, adopted rather than re-minted: '
             '`never` and `unknown` are STATES, only `stale` is a warning, and orphanPartitions '
             'warns only when non-zero. scratchGraphs counts validation leftovers — if that '
-            'number grows without validations being run, a schedule is leaking, not a user.');
+            'number grows without validations being run, a schedule is leaking, not a user.'
+            || CASE WHEN p_per_kernel THEN '' ELSE ' {"perKernel": true} adds what each kernel takes.' END)
+    || CASE WHEN p_per_kernel THEN jsonb_build_object('perKernel', COALESCE(v_perk,'{}'::jsonb)) ELSE '{}'::jsonb END;
 END;
 $function$
 ;
@@ -4726,7 +4730,7 @@ END;
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp.surface_check(p_project text DEFAULT NULL)
+CREATE OR REPLACE FUNCTION ckp.surface_check(p_project text DEFAULT NULL, p_per_kernel boolean DEFAULT false)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -4772,7 +4776,7 @@ BEGIN
          pgrdf.graph_iri(v_comp)))),
       'modules', '[]'::jsonb,
       'roster', ckp.roster(),          -- 0.4.90 Q-1
-      'storage', ckp.storage(),        -- 0.4.91
+      'storage', ckp._storage(p_per_kernel),   -- 0.4.91
       'engineIdentity', ckp.identity_triple(),   -- 0.4.103 C-17
       'findings', '[]'::jsonb,
       'note', 'no kernel named: the law is loaded and readable (surface.declared, surface.typecheck, instance.validate all answer), and sealing refuses on M2. A complete state, not a fault.',
@@ -4939,7 +4943,7 @@ BEGIN
     'composed_nodeshapes', v_shapes,
     'modules', v_mods,
     'roster', ckp.roster(),            -- 0.4.90 Q-1
-    'storage', ckp.storage(),          -- 0.4.91
+    'storage', ckp._storage(p_per_kernel),     -- 0.4.91
     'engineIdentity', ckp.identity_triple(),     -- 0.4.103 C-17
     'findings', v_find,
     'note', CASE v_state
@@ -5178,6 +5182,7 @@ CREATE OR REPLACE FUNCTION ckp._dispatch_safe(p_verb text, p_payload jsonb)
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE
   v_out jsonb;
@@ -5503,6 +5508,7 @@ BEGIN
     BEGIN
       PERFORM 1 FROM ckp.orbit_job WHERE id = r.id FOR UPDATE SKIP LOCKED;
       IF NOT FOUND THEN CONTINUE; END IF;
+      PERFORM ckp._store_first();
       v_res := ckp.score_tick(r.kernel);
       IF (v_res->>'ok')::boolean IS TRUE THEN
         UPDATE ckp.orbit_job SET state='done', done_at=now(), attempt_count=attempt_count+1 WHERE id = r.id;
@@ -5533,6 +5539,7 @@ CREATE OR REPLACE FUNCTION ckp.orbit_tick()
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE v_q int; v_d jsonb; v_prev text := current_setting('ckp.requester', true);
 BEGIN
@@ -6041,7 +6048,7 @@ BEGIN
   WHEN 'score.tick' THEN
     res := ckp.score_tick(COALESCE(p_payload->>'kernel', v_proj));
   WHEN 'surface.check' THEN
-    res := ckp.surface_check(v_proj);
+    res := ckp.surface_check(v_proj, p_payload->'perKernel' = 'true');
 
   -- B3: the store-level G-1 audit — the cross-node integrity body locality puts
   -- beyond the instance gate (§4.5). B1a: authority resolved by traversal, with
@@ -6453,6 +6460,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('invalid_profile',          '22023', '`profile` is one of rdfs, owl-rl'),
   ('invalid_to_state',         '22023', 'send `to_state`: the name of the next state'),
   ('type_is_a_curie',          '22023', 'write the type as a full IRI. Prefixes are not expanded here'),
+  ('not_an_iri',               '22023', 'a record, a type and a property are named by an IRI: no space, and none of < > " { } | \ ^ `'),
   ('type_must_be_iri',         '22023', '`type` is the full IRI of the class, as the kernel declares it'),
   ('detail_projects_nothing',  '22023', '`detail` lacks what this operation changes, so nothing would happen'),
   ('op_has_no_projector',      '22023', 'the governed ops project SHAPE and LAW changes only. ADOPTION is not one of them: a module is adopted by sealing a core#Adoption through instance.create {type, adopts, intoProject, intoEpoch, sourceDigest} — learn the declared keys from surface.declared, take sourceDigest from the loader''s record (adoption.check: sourceRecorded), never from doctrine. Affordance registration is the op add_affordance'),
@@ -6716,12 +6724,33 @@ AS $function$
   FROM ckp.instances i WHERE i.id = p_id), '{}'::jsonb);
 $function$;
 
+-- 0.6.0 — the verbs that only look. The worker answers them before the writes that wait, by its
+-- own copy of this list (inbound_dispatch.rs), and a test there keeps the two alike.
+CREATE OR REPLACE FUNCTION ckp._only_looks(p_verb text)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE(p_verb = ANY (ARRAY[
+    'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'instance.get',
+    'instance.query', 'instance.reach', 'instance.verify', 'instances.count', 'instances.last',
+    'instances.list', 'kernels.list', 'project.resolve', 'provenance', 'snapshot.board',
+    'surface.check', 'surface.declared', 'surface.explain', 'surface.refusals', 'surface.typecheck',
+    'surface.unshaped', 'wave.signals', 'wave.status']), false);
+$function$
+;
+
 -- No JIT behind the door: the planner overrates queries over functions that return sets, and
 -- compiling one then takes hundreds of milliseconds where running it takes a few.
 -- 0.6.0 — plan_cache_mode: PostgreSQL makes a plan for the graph that is asked for. Left to itself
 -- it changes to a plan for any graph at the sixth use of a kept query, and that one opens every
 -- graph of the door. The worker is one long session, so with 2,000 graphs each claim took 330 ms
 -- more. Set on every way in from the worker: dispatch, _dispatch_safe, arrive and the upkeep.
+--
+-- And pgrdf.auto_analyze is off there. After it infers something, pgRDF refreshes the statistics of
+-- the whole store. That is right for a bulk load, and boot and import_module keep it. A change of a
+-- type did it seven times, 190 ms each with 2,000 graphs.
 CREATE OR REPLACE FUNCTION ckp.dispatch(p_verb text, p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -6729,8 +6758,10 @@ CREATE OR REPLACE FUNCTION ckp.dispatch(p_verb text, p_payload jsonb)
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET jit TO 'off'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 BEGIN
+  IF NOT ckp._only_looks(p_verb) THEN PERFORM ckp._store_first(); END IF;
   RETURN ckp._refusal_envelope(COALESCE(ckp._enter(p_verb), ckp._dispatch_route(p_verb, p_payload)));
 END;
 $function$;
@@ -6866,12 +6897,14 @@ CREATE OR REPLACE FUNCTION ckp.materialize_drain_once()
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE j record; giri text; wm bigint;
 BEGIN
   SELECT concept, scope, formula, epoch INTO j
   FROM ckp.materialize_job ORDER BY enqueued_at LIMIT 1 FOR UPDATE SKIP LOCKED;
   IF NOT FOUND THEN RETURN 0; END IF;
+  PERFORM ckp._store_first();
   wm   := ckp._source_watermark(j.scope);
   giri := ckp._epsilon_materialize(j.concept, j.scope, j.formula, j.epoch);
   PERFORM ckp._phenotype_publish(j.concept, giri, j.epoch, wm, now()+interval '1 hour');
@@ -9513,6 +9546,7 @@ CREATE OR REPLACE FUNCTION ckp.arrive(p_sub text, p_kind text, p_person text, p_
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET jit TO 'off'
  SET plan_cache_mode TO 'force_custom_plan'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE
   C          text := 'https://conceptkernel.org/ontology/v3.11/core#';
@@ -9555,6 +9589,7 @@ BEGIN
      AND NOT EXISTS (SELECT 1 FROM ckp.instances
                       WHERE body->>'@id' = 'urn:ckp:'||p_kernel||'/kernel' AND body->>'type' = C||'Kernel') THEN
     BEGIN
+      PERFORM ckp._store_first();
       PERFORM set_config('ckp.requester', v_me, true);
       PERFORM set_config('ckp.connection', p_sub, true);
       PERFORM set_config('ckp.project', p_kernel, true);
@@ -11065,6 +11100,7 @@ DECLARE
   v_res    TEXT;
   v_gref   TEXT;
 BEGIN
+  PERFORM ckp._store_first();
   IF v_type IS NULL THEN
     RAISE EXCEPTION 'ckp.seal: body has no "type"';
   END IF;

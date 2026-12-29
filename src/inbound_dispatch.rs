@@ -57,7 +57,7 @@ const MAX_QUEUE: usize = 1000;
 /// question like `instance.explain`. A chat's own order holds either way: an entry that does
 /// not belong here could make others wait, but not give anybody a wrong answer.
 /// `authority.mine` notes when the chat was last seen and is here all the same, because every
-/// chat begins with it.
+/// chat begins with it. The database has the same list in `ckp._only_looks`.
 const READS: &[&str] = &[
     "affordances",
     "authority.mine",
@@ -471,6 +471,21 @@ mod tests {
                 vec!["c my.own.verb"],
             ]
         );
+    }
+
+    /// The database has the same list: what is not on it takes the store's lock first.
+    #[test]
+    fn the_database_knows_the_same_reads() {
+        let sql = include_str!("sql/pgck-baseline.sql");
+        let from = sql.find("FUNCTION ckp._only_looks(").expect("the function is there");
+        let list = &sql[from..];
+        let list = &list[list.find("ARRAY[").expect("its list") + 6..];
+        let list = &list[..list.find("])").expect("its end")];
+        let names: Vec<&str> = list
+            .split(',')
+            .map(|name| name.trim().trim_matches('\''))
+            .collect();
+        assert_eq!(names, READS);
     }
 
     /// `s105` runs every one of them in a transaction that cannot write.
