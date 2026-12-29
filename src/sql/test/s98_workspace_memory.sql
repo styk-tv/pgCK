@@ -227,4 +227,21 @@ SELECT pg_temp.act('e6', 'local-ann-s98-one_claude', 's98-one', 'instance.create
 SELECT pg_temp.want('E6 a message cannot say which chat it came from', 'e6',
   $$r->>'ok' = 'true' AND (SELECT body->>'https://conceptkernel.org/ontology/v3.11/core#session' = 'claude' FROM ckp.instances WHERE id = r->>'id')$$);
 
+-- a closed class refuses every field it does not list, and the door's own stamps are not its business
+SELECT pg_temp.act('e7', 'local-ann-s98-one_claude', 's98-one', 'kernel.propose_change', '{"about":"urn:ckp:s98-one/kernel/ck",
+  "op":"add_class","detail":{"class":"https://example.org/s98-one#Shut","closed":true,"properties":[{"path":"https://example.org/s98-one#size"}]}}');
+SELECT pg_temp.act('e7b', 'local-ann-s98-one_claude', 's98-one', 'instance.create', '{"type":"https://example.org/s98-one#Shut","size":1}');
+SELECT pg_temp.want('E7 a chat can write to a closed class', 'e7b', $$r->>'ok' = 'true'$$);
+SELECT pg_temp.act('e7c', 'local-ann-s98-one_claude', 's98-one', 'instance.create', '{"type":"https://example.org/s98-one#Shut","size":1,"https://example.org/s98-one#other":2}');
+SELECT pg_temp.want('E7a its record says which chat it was, in the store and in the graph', 'e7b',
+  $$(SELECT body->>'https://conceptkernel.org/ontology/v3.11/core#session' = 'claude' FROM ckp.instances WHERE id = r->>'id')
+    AND EXISTS (SELECT 1 FROM pgrdf.sparql(
+      'SELECT ?s WHERE { GRAPH ?g { ?s <https://conceptkernel.org/ontology/v3.11/core#session> "claude" ; a <https://example.org/s98-one#Shut> } }'))$$);
+SELECT pg_temp.want('E7b and it is still closed', 'e7c', $$r->>'ok' = 'false' AND r::text LIKE '%Closed%'$$);
+
+SELECT pg_temp.act('e8', 'local-ann-s98-one_claude', 's98-one', 'kernel.propose_change',
+  '{"about":"urn:ckp:s98-one/kernel/ck","op":"add_class","detail":{"iri":"https://example.org/s98-one#Typo"}}');
+SELECT pg_temp.want('E8 adding a class without naming it is refused, not applied to nothing', 'e8',
+  $$r->>'ok' = 'false' AND r->>'detail' LIKE '%detail.class%'$$);
+
 SELECT 's98 PASS: workspace memory';

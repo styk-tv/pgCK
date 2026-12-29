@@ -35,6 +35,17 @@ All notable changes to `pgCK` are logged here.
 - A key id is lowercase letters and digits only. With a dash in it, one key's workspace could have read as
   another key's person.
 
+**A door on this computer in one command**
+
+- `door.yml` is part of the release: `curl -fsSL …/v0.5.3/door.yml | docker compose -f - up -d --wait` starts a
+  complete door on `http://127.0.0.1:8787`. It needs only Docker and the folder `~/.config/CKDEV/public`. It
+  fetches the released parts by digest and is not reachable from other computers. The same command with a
+  newer version updates it and keeps the data.
+- `just test-door` checks that same file with this repo's build in it. It moved to `127.0.0.1:8788`.
+- The GHCR package also holds the upgrade scripts that lead to this minor version. Before, only the tarball
+  had them, and a database could not be upgraded from the package.
+- Released files need PostgreSQL 18.7. Tested with pgRDF 0.6.44.
+
 **Faster**
 
 - Creating a kernel no longer slows down as the store grows, and five new repos at once are ready in under a
@@ -49,6 +60,9 @@ All notable changes to `pgCK` are logged here.
 - The message envelope (`action`, `timestamp`) is no longer stored in every record.
 - The first answer after a few quiet minutes was lost, and the caller waited for nothing. The connection that
   sends answers did not reply to the broker's pings, so the broker had dropped it.
+- `add_class` without `detail.class` declared the kernel itself as a class and answered `applied`. It is refused.
+- A change that can never take effect is refused when it is proposed, under every rule. Before, one that needed
+  somebody else's agreement was accepted, that person agreed, and only then did it fail and stay pending.
 - The log no longer shows the password in `pgck.nats_url`. If your logs are kept, change that password.
 
 **Law:** `ckp:Decision` and `ckp:session`. After the upgrade run `CALL ckp.boot()` to load them. Until then

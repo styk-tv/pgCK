@@ -1,0 +1,262 @@
+# A pgCK door on this computer, at http://127.0.0.1:8787. Docker is all it needs.
+#
+#   mkdir -p ~/.config/CKDEV/public
+#   docker compose -f door.yml up -d --wait     start it, or bring it to this file's version
+#   docker compose -f door.yml down             stop it; what it knows stays in its volumes
+#
+#   setup   fetches the released parts named below and makes the broker's keys, once, then exits
+#   nats    the broker; pgCK decides every login
+#   db      PostgreSQL with pgCK and pgRDF
+#   law     brings the database to the version of the parts and loads the law, then exits
+#   web     /cklib/ (the client) and /wss (the wire). The only address, and only on this computer
+#
+# Who may sign in: whoever holds a key named in ~/.config/CKDEV/public/local-jwks.json. An
+# agent's MCP server writes its public key there. The file may change at any time, and nothing
+# has to be restarted. No private key ever leaves the user's own folder.
+#
+# This one file is the whole door. The two programs at the end contain no dollar sign,
+# because compose would read it as a variable.
+name: pgck-local
+
+x-parts: &parts
+  # The registry's own digest, or a release tag. ARCH becomes amd64 or arm64.
+  PGCK: ghcr.io/styk-tv/pgck:0.5.3-pg18-nats-ARCH
+  # pgRDF 0.6.44 and CK.Lib.Js 1.6.6
+  PGRDF: ghcr.io/styk-tv/pgrdf-bundle@sha256:1bdc412534c009ac8c4d0242bbb76229b78d51184ec7be7cd5cdb35428014558
+  CKLIB: ghcr.io/conceptkernel/ck-lib-js@sha256:7ac5ac4eebc0e84c0ea141c186bf50a24f584307a974944bcb656648f241d066
+
+services:
+  setup:
+    image: docker.io/library/node:22-slim
+    container_name: pgck-local-setup
+    command: [node, /setup.mjs]
+    environment:
+      <<: *parts
+      PORT: ${PGCK_PORT:-8787}
+    configs: [{ source: setup, target: /setup.mjs }]
+    volumes:
+      - ext:/parts/ext
+      - law:/parts/ontology
+      - cklib:/parts/cklib
+      - conf:/conf
+
+  nats:
+    image: docker.io/library/nats:2.12-alpine
+    container_name: pgck-local-nats
+    command: [--config, /conf/nats.conf]
+    volumes: [conf:/conf:ro]
+    restart: unless-stopped
+    depends_on: { setup: { condition: service_completed_successfully } }
+
+  db:
+    image: docker.io/library/postgres:18.7-trixie
+    container_name: pgck-local-db
+    command: [postgres, -cconfig_file=/conf/postgresql.conf]
+    environment:
+      <<: *parts # so that new parts restart it
+      POSTGRES_USER: pgck
+      POSTGRES_DB: pgck
+      POSTGRES_PASSWORD_FILE: /conf/db-password
+    volumes:
+      - data:/var/lib/postgresql
+      - ext:/ext:ro
+      - law:/ontology:ro
+      - conf:/conf:ro
+      # It has to be there already. Made by Docker it would belong to root, and no client could
+      # write its key into it.
+      - type: bind
+        source: ${PGCK_KEYS:-${HOME}/.config/CKDEV/public}
+        target: /keys
+        read_only: true
+        bind: { create_host_path: false }
+    # Over TCP: the image's first-run setup server only listens on a socket.
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, pgck, -d, pgck]
+      interval: 1s
+      timeout: 3s
+      retries: 90
+    restart: unless-stopped
+    depends_on: { nats: { condition: service_started } }
+
+  law:
+    image: docker.io/library/postgres:18.7-trixie
+    container_name: pgck-local-law
+    entrypoint: [sh, -ec]
+    command:
+      - |
+        PGPASSWORD=$$(cat /conf/db-password) exec psql -h db -U pgck -d pgck -v ON_ERROR_STOP=1 -q \
+          -c 'CREATE EXTENSION IF NOT EXISTS pgck CASCADE' \
+          -c 'ALTER EXTENSION pgrdf UPDATE' -c 'ALTER EXTENSION pgck UPDATE' \
+          -c 'CALL ckp.boot()'
+    environment: { PGOPTIONS: -cclient_min_messages=warning }
+    volumes: [conf:/conf:ro]
+    depends_on: { db: { condition: service_healthy } }
+
+  web:
+    image: docker.io/library/node:22-slim
+    container_name: pgck-local-web
+    command: [node, /web.mjs]
+    ports: ["127.0.0.1:${PGCK_PORT:-8787}:8787"]
+    configs: [{ source: web, target: /web.mjs }]
+    volumes: [cklib:/cklib:ro]
+    init: true
+    # Ready means that pgCK answers logins, not only that a page is served.
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://nats:8222/connz?subs=1').then((r) => r.text()).then((t) => process.exit(t.includes('SYS.REQ.USER.AUTH') ? 0 : 1), () => process.exit(1))"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    restart: unless-stopped
+    depends_on: { law: { condition: service_completed_successfully } }
+
+networks:
+  default:
+    name: ${COMPOSE_PROJECT_NAME}
+
+volumes:
+  # The one that matters: everything the door knows.
+  data:
+  # Made by setup, and made again if they are missing.
+  ext:
+  law:
+  cklib:
+  conf:
+
+configs:
+  setup:
+    content: |
+      // Fetch the released parts and write the settings of the broker and the database.
+      import { execFileSync } from 'node:child_process';
+      import crypto from 'node:crypto';
+      import fs from 'node:fs';
+      import path from 'node:path';
+
+      const { PGCK, PGRDF, CKLIB, PORT, PING = '2m' } = process.env;
+      const arch = process.arch === 'x64' ? 'amd64' : process.arch;
+      const POSTGRES = 999;                       // the user the database runs as
+
+      function put(file, body, mode = 0o644, owner = 0) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file + '.new', body, { mode });
+        fs.chownSync(file + '.new', owner, owner);
+        fs.renameSync(file + '.new', file);       // a running door keeps the file it opened
+      }
+
+      // The files of one released artifact. Each is checked against the digest that names it.
+      async function pull(ref) {
+        const [host, ...rest] = ref.replace('ARCH', arch).split('/');
+        const [repo, id] = rest.join('/').split(ref.includes('@') ? '@' : ':');
+        const { token } = await (await fetch('https://' + host + '/token?scope=repository:' + repo + ':pull')).json();
+        const get = async (kind, name) => {
+          const r = await fetch('https://' + host + '/v2/' + repo + '/' + kind + '/' + name, { headers: {
+            authorization: 'Bearer ' + token,
+            accept: 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' } });
+          if (!r.ok) throw new Error(repo + ' ' + name + ' answered ' + r.status);
+          const body = Buffer.from(await r.arrayBuffer());
+          const is = 'sha256:' + crypto.createHash('sha256').update(body).digest('hex');
+          if (name.startsWith('sha256:') && is !== name) throw new Error(repo + ': ' + name + ' arrived as ' + is);
+          return body;
+        };
+        const title = (layer) => layer.annotations?.['org.opencontainers.image.title'] ?? '';
+        const manifest = async (name) => JSON.parse(await get('manifests', name));
+        let found = await manifest(id);
+        for (const m of found.manifests ?? []) {  // several platforms: named, or only in the file name
+          if (m.platform?.architecture && m.platform.architecture !== arch) continue;
+          const one = await manifest(m.digest);
+          if (one.layers.some((l) => /-(amd64|arm64)\./.test(title(l)) && !title(l).includes('-' + arch + '.'))) continue;
+          found = one;
+          break;
+        }
+        if (!found.layers) throw new Error(repo + ': nothing for ' + arch);
+        return Promise.all(found.layers.map(async (l) => ({ name: title(l), body: await get('blobs', l.digest) })));
+      }
+      const unpack = (body, dir, ...more) => execFileSync('tar', ['xzf', '-', '-C', dir, '--no-same-owner', ...more], { input: body });
+
+      const want = [PGCK, PGRDF, CKLIB].join(' '), have = '/parts/ext/.parts';
+      if (!fs.existsSync(have) || fs.readFileSync(have, 'utf8') !== want) {
+        const [pgck, pgrdf, cklib] = await Promise.all([PGCK, PGRDF, CKLIB].map((ref) => ref ? pull(ref) : []));
+        for (const { name, body } of pgck) put(path.join(name.startsWith('ontology/') ? '/parts' : '/parts/ext', name), body);
+        for (const { body } of pgrdf) unpack(body, '/parts/ext', '--strip-components=1');
+        for (const { body } of cklib) unpack(body, '/parts/cklib');
+        put(have, want);
+        console.log('parts: ' + want);
+      }
+
+      // NATS account key: base32( prefix bytes + key + crc16 ), https://docs.nats.io nkeys
+      function nkey(prefix, key) {
+        const raw = Buffer.concat([Buffer.from(prefix), Buffer.from(key, 'base64url')]);
+        let crc = 0;
+        for (const b of raw) {
+          crc ^= b << 8;
+          for (let i = 0; i < 8; i++) crc = (crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff;
+        }
+        const bits = [...raw, crc & 0xff, crc >> 8].map((b) => b.toString(2).padStart(8, '0')).join('');
+        return bits.match(/.{1,5}/g).map((g) => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[parseInt(g.padEnd(5, '0'), 2)]).join('');
+      }
+
+      // Made once. The database keeps its password, so these must outlive an update.
+      if (!fs.existsSync('/conf/keys.json')) {
+        const { x, d } = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
+        const secret = () => crypto.randomBytes(24).toString('hex');
+        put('/conf/keys.json', JSON.stringify({
+          account: nkey([0], x), seed: nkey([18 << 3, 0], d), worker: secret(), db: secret() }), 0o600);
+      }
+      const keys = JSON.parse(fs.readFileSync('/conf/keys.json', 'utf8'));
+
+      put('/conf/nats.conf', [
+        'server_name: pgck-local',
+        'listen: "0.0.0.0:4222"',
+        'http: "0.0.0.0:8222"',                   // for the health check; not published
+        'ping_interval: "' + PING + '"',
+        'websocket { listen: "0.0.0.0:8080", no_tls: true }',
+        'authorization {',
+        '  auth_callout { issuer: ' + keys.account + ', auth_users: [ pgck_worker ] }',
+        '  users = [ { user: pgck_worker, password: "' + keys.worker + '" } ]',
+        '}', ''].join('\n'), 0o600);
+      put('/conf/db-password', keys.db, 0o600, POSTGRES);
+      put('/conf/postgresql.conf', [
+        "listen_addresses = '*'",                 // the door's own network; no port is published
+        "shared_preload_libraries = 'pgrdf,pgck'",
+        "dynamic_library_path = '/ext/lib:" + String.fromCharCode(36) + "libdir'",
+        "extension_control_path = '/ext/share:" + String.fromCharCode(36) + "system'",
+        "pgck.worker_database = 'pgck'",
+        "pgck.nats_url = 'nats://pgck_worker:" + keys.worker + "@nats:4222'",
+        "pgck.nats_account_seed = '" + keys.seed + "'",
+        'pgck.admit_anonymous = off',
+        "pgck.local_jwks_file = '/keys/local-jwks.json'",
+        "pgck.local_audience = '127.0.0.1:" + PORT + "'",
+        "include_if_exists = '/conf.d/door.conf'", ''].join('\n'), 0o600, POSTGRES);
+  web:
+    content: |
+      // /cklib/ serves the client, /wss passes the websocket to the broker unchanged. There is
+      // no other route and no data path.
+      import { readFile } from 'node:fs/promises';
+      import http from 'node:http';
+      import net from 'node:net';
+
+      const CLIENT = new RegExp('^/cklib/((?:ck|ck-client|ck-store)\\.js|package\\.json|vendor/[a-z.]+\\.js)' + String.fromCharCode(36));
+      const at = (req) => new URL(req.url, 'http://door').pathname;
+
+      const server = http.createServer(async (req, res) => {
+        const file = CLIENT.exec(at(req))?.[1];
+        const body = file && await readFile('/cklib/' + file).catch(() => null);
+        if (!body) return res.writeHead(404).end('not found\n');
+        res.writeHead(200, {
+          'content-type': file.endsWith('.json') ? 'application/json' : 'text/javascript',
+          'cache-control': 'no-store',
+        }).end(body);
+      });
+
+      server.on('upgrade', (req, socket, head) => {
+        if (at(req) !== '/wss') return socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
+        const broker = net.connect(8080, 'nats', () => {
+          const headers = Object.entries(req.headers).map(([k, v]) => k + ': ' + v).join('\r\n');
+          broker.write('GET / HTTP/1.1\r\n' + headers + '\r\n\r\n');
+          broker.write(head);
+          socket.pipe(broker).pipe(socket);
+        });
+        const end = () => { socket.destroy(); broker.destroy(); };
+        for (const s of [socket, broker]) s.on('error', end).on('close', end);
+      });
+
+      server.listen(8787, () => console.log('ready'));

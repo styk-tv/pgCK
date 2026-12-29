@@ -46,7 +46,7 @@ docker --context "$DC" run -d --name "$NAME" \
   -v "$EXT/share/extension/pgck.control":/usr/share/postgresql/18/extension/pgck.control:ro \
   -v "$EXT/share/extension/$PGCK_SQL":"/usr/share/postgresql/18/extension/$PGCK_SQL":ro \
   -v "$ROOT/ontology":/ontology:ro \
-  docker.io/library/postgres:18-trixie \
+  docker.io/library/postgres:18.7-trixie \
   postgres -c shared_preload_libraries=pgrdf,pgck >/dev/null
 
 # first boot initdb's then restarts; wait for STABLE readiness

@@ -280,6 +280,46 @@ SELECT pg_temp.act('c12', 'local-ann-s97-two_claude', 's97-old', 'instance.retir
                    (SELECT jsonb_build_object('id', r->>'proposal', 'reason', 'as before') FROM s97 WHERE k = 'old2'));
 SELECT pg_temp.want('C12 no rule: retiring a proposal works as before', 'c12', $$r->>'ok' = 'true'$$);
 
+-- a change that can never take effect is refused before anybody is asked to agree to it
+CREATE TEMP TABLE s97_impossible (n serial, op text, detail jsonb, says text);
+INSERT INTO s97_impossible (op, detail, says) VALUES
+  ('add_class',            '{"iri":"https://example.org/x#Y"}',                          'detail.class'),
+  ('add_property',         '{"class":"https://example.org/x#Y"}',                        'targetClass'),
+  ('set_transition_map',   '{"targetClass":"https://example.org/x#Y","map":"open"}',     'map must be an object'),
+  ('set_kernel_policy',    '{"value":"bot"}',                                            '{field, value}'),
+  ('set_kernel_policy',    '{"field":"agreement","value":"whoever"}',                    'agreement'),
+  ('set_kernel_policy',    '{"field":"noSuchField","value":1}',                          'undeclared_patch_key'),
+  ('add_affordance',       '{"verb":"Not A Verb","query":"SELECT * WHERE {?s ?p ?o}"}',  'safe dotted name'),
+  ('add_affordance',       '{"verb":"tool.x","delegate":true,"inTopic":"a.>"}',          'literal NATS subject'),
+  ('add_proof_obligation', '{"obligation":"x","targetType":"urn:x","check":"no-such"}',  'fixed registry');
+CREATE TEMP TABLE s97_before AS
+  SELECT (SELECT count(*) FROM ckp.instances) AS i, (SELECT count(*) FROM ckp.ledger) AS l, (SELECT count(*) FROM ckp.outbox) AS o,
+         (SELECT count(*) FROM ckp.affordance_registry) AS a, (SELECT count(*) FROM ckp.proof_obligations) AS p, (SELECT count(*) FROM ckp.plans) AS q;
+SELECT pg_temp.act('no-'||k||'-'||n, 'local-ann-'||k||'_claude', k, 'kernel.propose_change',
+         jsonb_build_object('about', 'urn:ckp:'||k||'/kernel/ck', 'op', op, 'detail', detail))
+  FROM s97_impossible, (VALUES ('s97-two'), ('s97-hum')) w(k);
+SELECT pg_temp.act('no-s97-old-'||n, 'local-bob-s97-old_claude', 's97-old', 'kernel.propose_change',
+         jsonb_build_object('about', 'urn:ckp:s97-old/kernel/ck', 'op', op, 'detail', detail))
+  FROM s97_impossible;
+SELECT pg_temp.want('C13 refused under every rule that needs somebody else, and without a rule', 'no-'||k||'-'||n,
+         format($$r->>'ok' = 'false' AND r->>'note' LIKE '%%nothing was recorded%%' AND NOT r ? 'proposal' AND r::text LIKE %L$$, '%'||says||'%'))
+  FROM s97_impossible, (VALUES ('s97-two'), ('s97-hum'), ('s97-old')) w(k);
+SELECT pg_temp.want('C14 and none of them left a trace', 'no-s97-old-1', $$(SELECT (i, l, o, a, p, q) = (
+    (SELECT count(*) FROM ckp.instances), (SELECT count(*) FROM ckp.ledger), (SELECT count(*) FROM ckp.outbox),
+    (SELECT count(*) FROM ckp.affordance_registry), (SELECT count(*) FROM ckp.proof_obligations), (SELECT count(*) FROM ckp.plans)) FROM s97_before)$$);
+-- while a possible one of the same kind is still only proposed: trying it out changes nothing
+SELECT pg_temp.act('verb', 'local-ann-s97-two_claude', 's97-two', 'kernel.propose_change', jsonb_build_object(
+  'about', 'urn:ckp:s97-two/kernel/ck', 'op', 'add_affordance', 'detail', '{"verb":"s97.names","query":"SELECT ?s WHERE { ?s a ?t }"}'::jsonb));
+SELECT pg_temp.want('C15 a possible change waits as before, and nothing of it is there yet', 'verb',
+  $$r->>'state' = 'pending' AND r->'agreement'->'waitingFor' = '["person"]'
+    AND NOT EXISTS (SELECT 1 FROM ckp.affordance_registry WHERE kernel = 's97-two' AND verb = 's97.names')$$);
+SELECT pg_temp.act('verb2', 'local-ann', 's97-two', 'kernel.vote', pg_temp.on_('verb', 'approve'));
+SELECT pg_temp.want('C16 and takes effect once agreed', 'verb2',
+  $$r->>'state' = 'applied' AND EXISTS (SELECT 1 FROM ckp.affordance_registry WHERE kernel = 's97-two' AND verb = 's97.names')$$);
+SELECT pg_temp.act('rule2', 'local-ann-s97-two_claude', 's97-two', 'kernel.propose_change', pg_temp.rule('s97-two', 'bot'));
+SELECT pg_temp.want('C17 a proposed rule is not in force while it waits', 'rule2',
+  $$r->>'state' = 'pending' AND ckp._agreement_rule('s97-two') = 'bot+human'$$);
+
 -- ── D. the workspace acts, the session is a label ─────────────────────────────
 CREATE FUNCTION pg_temp.sealed(p_id text, p_field text) RETURNS text LANGUAGE sql AS $$
   SELECT body->>('https://conceptkernel.org/ontology/v3.11/core#'||p_field) FROM ckp.instances WHERE id = p_id $$;

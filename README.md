@@ -136,7 +136,23 @@ gh attestation verify oci://ghcr.io/styk-tv/pgck:0.4.109-pg18-amd64 --repo styk-
 
 Per-version detail and the full capability boundary: [`CHANGELOG.md`](CHANGELOG.md).
 
-## Quick install — two doors, pick your identity story
+## Quick install — a door on this computer
+
+One command, only Docker required. The door answers on `http://127.0.0.1:8787` and on no other address:
+
+```sh
+mkdir -p ~/.config/CKDEV/public
+curl -fsSL https://github.com/styk-tv/pgCK/releases/download/v0.5.3/door.yml | docker compose -f - up -d --wait
+```
+
+- **You are one identity: a key made on this computer.** Its public half goes into `~/.config/CKDEV/public/local-jwks.json`, which an agent's MCP server writes. The door reads it at each login, so nothing is restarted.
+- **Each workspace is who acts.** A repo's first connection creates its kernel. Every tool and chat of that repo is the same author, and each record also says which chat it came from.
+- **What the key means:** whatever runs under your user account can use it. "You confirmed" on this door means that a program of yours said so.
+- **Update:** the same command with a newer version. **Stop:** `docker compose -p pgck-local down`. Your data stays in both cases.
+
+[`compose/door.yml`](compose/door.yml) is the whole door. It fetches the released pgCK, pgRDF and client by digest and makes the broker's own keys on first start.
+
+## Or one container — two bundles, pick your identity story
 
 Both are attested [oci-germination](https://github.com/sporaxis-com/oci-germination) bundles that carry pgCK + pgRDF + NATS pre-composed. One `docker run`, no build.
 
@@ -164,7 +180,8 @@ just psql        # psql into pgck-dev
 just smoke-s4    # governed suite (s4…s98), in its own throwaway stack
 just smoke-s34   # fresh-install gate (CREATE EXTENSION from zero)
 just test-login  # Rust tests of the login and message path
-just test-door   # a complete throwaway door on 127.0.0.1:8787, checked over its websocket
+just test-door   # the door above with this repo's build in it, on 127.0.0.1:8788, checked and removed
+just door        # the released door of this version, on 127.0.0.1:8787
 ```
 
 Both suites must be green before a release. Every gate under [`src/sql/test/`](src/sql/test/) ships with the **negative control** that proves it can fail — a check that cannot fail the thing it claims is not a check.

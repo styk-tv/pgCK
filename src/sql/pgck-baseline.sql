@@ -2801,7 +2801,11 @@ BEGIN
 
   ELSIF v_op = 'add_class' THEN
     v_class := COALESCE(v_detail->>'class', v_detail->>'targetClass', p_prop->>(C||'about'));
-    IF v_class IS NULL OR v_class !~ v_iri_re THEN
+    -- 0.5.3: `about` is the kernel in most proposals, so a misspelled field declared the
+    -- kernel itself as a class and answered "applied".
+    IF v_class IS NULL OR v_class ~ '^urn:ckp:[^/]+/kernel(/ck)?$' THEN
+      RAISE EXCEPTION 'add_class: detail.class is required and names the new class'; END IF;
+    IF v_class !~ v_iri_re THEN
       RAISE EXCEPTION 'add_class: class must be an IRI, got %', v_class; END IF;
     -- detail.properties[] WAS ACCEPTED AND SILENTLY DROPPED. The op emitted one
     -- quad (<class> a owl:Class) and reported graph_changed:true, so a caller
@@ -2864,6 +2868,7 @@ BEGIN
       v_fs := ' <http://www.w3.org/1999/02/22-rdf-syntax-ns#type>'
             ||' <'||C||'createdBy> <'||C||'producedBy> <'||C||'sealedAtEpoch>'
             ||' <'||C||'conformsToShape> <'||C||'participant>'
+            ||' <'||C||'onBehalfOf> <'||C||'session>'
             ||' <urn:ckp:board/created_at> <urn:ckp:board/created_by>';
       IF jsonb_typeof(v_detail->'ignoredProperties') = 'array' THEN
         FOR v_path IN SELECT jsonb_array_elements_text(v_detail->'ignoredProperties') LOOP
@@ -3038,14 +3043,13 @@ DECLARE
 BEGIN
   IF p_subj IS NULL OR p_stamps IS NULL OR p_stamps = '{}'::jsonb THEN RETURN ''; END IF;
 
+  -- onBehalfOf and session are left out on purpose. Classes that were closed before these
+  -- stamps existed do not list them, and would refuse every record that carries one.
   IF p_stamps ? (N||'producedBy') THEN
     v_ttl := v_ttl || '<'||p_subj||'> <'||N||'producedBy> <'||(p_stamps->>(N||'producedBy'))||'> .'||chr(10);
   END IF;
   IF p_stamps ? (N||'createdBy') THEN
     v_ttl := v_ttl || '<'||p_subj||'> <'||N||'createdBy> <'||(p_stamps->>(N||'createdBy'))||'> .'||chr(10);
-  END IF;
-  IF p_stamps ? (N||'session') THEN
-    v_ttl := v_ttl || '<'||p_subj||'> <'||N||'session> "'||(p_stamps->>(N||'session'))||'" .'||chr(10);
   END IF;
   IF p_stamps ? (N||'sealedAtEpoch') THEN
     v_ttl := v_ttl || '<'||p_subj||'> <'||N||'sealedAtEpoch> '||(p_stamps->>(N||'sealedAtEpoch'))||' .'||chr(10);
@@ -3384,6 +3388,116 @@ $function$
 
 -- The effect of an agreed proposal, for every rule: change the graph or the policy, advance
 -- the epoch, seal the proposal as applied. Whether it is agreed is the caller's question.
+-- KERNEL POLICY (0.4.95, C-4). No shape projection — _op_to_ttl returns
+-- NULL for this op and the graph is untouched. The policy lives on the SEALED
+-- Kernel instance, so it is applied as a governed patch through the same path a
+-- client would use, and that is the entire point:
+--
+--   NOTHING HERE CHECKS A RANGE. The law already declares every bound —
+--   weightAssent >= 0, weightDissent <= 0, weightImplicit in [0,1],
+--   decayLambda >= 0, thresholdDefer >= 0, and thresholdDiscard sh:lessThan
+--   thresholdPromote, which is the only cross-property invariant of the seven
+--   and the one no per-property constraint can catch. Measured on the composed
+--   surface before this was written: an in-range set conforms, and each of those
+--   four violations is refused. A projector carrying its own copy of the bounds
+--   would be a second implementation of a rule that already exists — the exact
+--   defect D-1 corrected one layer over. You do not enforce your own shape; you
+--   declare it, and the ground refuses what violates it.
+--
+--   update_typed is composed-aware, so an UNDECLARED field is refused by name
+--   (undeclared_patch_key) rather than minted, and ckp.seal runs the gate that
+--   enforces the bounds. Both halves come for free.
+CREATE OR REPLACE FUNCTION ckp._set_kernel_policy(p_prop jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C       text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  -- the sealed body keeps proposalDetail under its BARE key, unlike proposalOp
+  v_field text  := p_prop->'proposalDetail'->>'field';
+  v_val   jsonb := p_prop->'proposalDetail'->'value';
+  v_upd   jsonb;
+BEGIN
+  IF v_field IS NULL OR v_val IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'invalid_patch', 'sqlstate', '22023',
+      'hint', 'set_kernel_policy needs {field, value}');
+  END IF;
+  PERFORM set_config('ckp.governed_act', 'on', true);
+  v_upd := ckp.update_typed(jsonb_build_object(
+             'id', 'urn:ckp:'||p_project||'/kernel',
+             'patch', jsonb_build_object(C||v_field, v_val)));
+  PERFORM set_config('ckp.governed_act', '', true);
+  IF (v_upd->>'ok') IS DISTINCT FROM 'true' THEN
+    -- the refusal travels VERBATIM. A policy refused by the shape gate must
+    -- say which clause refused it, not be flattened into "apply failed".
+    RETURN jsonb_build_object('ok', false, 'error', 'policy_apply_refused', 'sqlstate', '55000',
+      'field', v_field, 'detail', v_upd);
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'policy', jsonb_build_object('field', v_field, 'value', v_val));
+END;
+$function$
+;
+
+-- 0.5.3 — NOBODY IS ASKED TO AGREE TO A CHANGE THAT CAN NEVER TAKE EFFECT. Until now only a
+-- change that settled in the same call was tried out; any other was accepted, somebody agreed
+-- to it, and only then did it fail — and it stayed pending for good.
+--
+-- NULL when the change can be carried out, otherwise the refusal. It runs the very steps that
+-- carry the change out, so there is no second copy of their rules, and undoes them.
+CREATE OR REPLACE FUNCTION ckp._change_refusal(p_prop jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_op     text  := p_prop->>(C||'proposalOp');
+  v_detail jsonb := COALESCE(p_prop->'proposalDetail', '{}'::jsonb);
+  v_error  text  := CASE v_op WHEN 'add_affordance' THEN 'affordance_register_failed'
+                              WHEN 'add_proof_obligation' THEN 'obligation_register_failed'
+                              ELSE 'policy_apply_refused' END;
+  v_res    jsonb;
+  v_told   text;
+BEGIN
+  BEGIN
+    PERFORM ckp._op_to_ttl(p_prop);
+  EXCEPTION WHEN OTHERS THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'op_translate_failed', 'sqlstate', '22023', 'detail', SQLERRM);
+  END;
+  IF v_op NOT IN ('set_kernel_policy', 'add_affordance', 'add_proof_obligation') THEN
+    RETURN NULL;
+  END IF;
+
+  BEGIN
+    PERFORM set_config('ckp.project', p_project, true);
+    v_res := '{"ok": true}';
+    IF v_op = 'set_kernel_policy' THEN
+      v_res := ckp._set_kernel_policy(p_prop, p_project);
+    ELSIF v_op = 'add_proof_obligation' THEN
+      PERFORM ckp.register_proof_obligation(p_prop, p_project, 0);
+    ELSIF COALESCE((v_detail->>'delegate')::boolean, false) THEN
+      PERFORM ckp.register_delegate_affordance(p_prop, p_project, 0);
+    ELSE
+      PERFORM ckp.register_query_affordance(p_prop, p_project, 0);
+    END IF;
+    RAISE EXCEPTION 'tried out' USING ERRCODE = 'CK002', DETAIL = v_res::text;
+  EXCEPTION
+    WHEN SQLSTATE 'CK002' THEN
+      GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
+      v_res := v_told::jsonb;
+    WHEN OTHERS THEN
+      v_res := jsonb_build_object('ok', false, 'error', v_error, 'sqlstate', '55000', 'detail', SQLERRM);
+  END;
+  -- terms first seen inside an undone block are poisoned in the engine's cache (0.4.71)
+  IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+  RETURN CASE WHEN v_res->>'ok' = 'true' THEN NULL ELSE v_res END;
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._enact(p_about text, p_project text, p_approvals integer, p_quorum integer)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -3423,54 +3537,14 @@ BEGIN
     v_applied := jsonb_build_object('graph_changed', true, 'applied_quads', v_ga->'applied_quads');
   END IF;
 
-  -- 4a-bis. KERNEL POLICY (0.4.95, C-4). No shape projection — _op_to_ttl returns
-  -- NULL for this op and the graph is untouched. The policy lives on the SEALED
-  -- Kernel instance, so it is applied as a governed patch through the same path a
-  -- client would use, and that is the entire point:
-  --
-  --   NOTHING HERE CHECKS A RANGE. The law already declares every bound —
-  --   weightAssent >= 0, weightDissent <= 0, weightImplicit in [0,1],
-  --   decayLambda >= 0, thresholdDefer >= 0, and thresholdDiscard sh:lessThan
-  --   thresholdPromote, which is the only cross-property invariant of the seven
-  --   and the one no per-property constraint can catch. Measured on the composed
-  --   surface before this was written: an in-range set conforms, and each of those
-  --   four violations is refused. A projector carrying its own copy of the bounds
-  --   would be a second implementation of a rule that already exists — the exact
-  --   defect D-1 corrected one layer over. You do not enforce your own shape; you
-  --   declare it, and the ground refuses what violates it.
-  --
-  --   update_typed is composed-aware, so an UNDECLARED field is refused by name
-  --   (undeclared_patch_key) rather than minted, and ckp.seal runs the gate that
-  --   enforces the bounds. Both halves come for free.
+  -- 4a-bis. KERNEL POLICY — see ckp._set_kernel_policy. No shape projection: _op_to_ttl
+  -- returns NULL for this op and the graph is untouched.
   IF v_op = 'set_kernel_policy' THEN
-    DECLARE
-      v_kid   text := 'urn:ckp:'||v_proj||'/kernel';
-      -- BARE key, matching every other reader (lines 2381, 3151, 3168). The
-      -- body stores proposalOp under its full IRI and proposalDetail bare; that
-      -- inconsistency is noted at 2441 as a known family and is not mine to fix
-      -- here — but writing C||'proposalDetail' would have silently read NULL and
-      -- refused every policy proposal with "needs {field, value}".
-      v_field text := v_prop->'proposalDetail'->>'field';
-      v_val   jsonb := v_prop->'proposalDetail'->'value';
-      v_upd   jsonb;
-    BEGIN
-      IF v_field IS NULL OR v_val IS NULL THEN
-        RETURN jsonb_build_object('ok', false, 'error', 'invalid_patch', 'sqlstate', '22023',
-          'hint', 'set_kernel_policy needs {field, value}');
-      END IF;
-      PERFORM set_config('ckp.governed_act', 'on', true);
-      v_upd := ckp.update_typed(jsonb_build_object(
-                 'id', v_kid,
-                 'patch', jsonb_build_object(C||v_field, v_val)));
-      PERFORM set_config('ckp.governed_act', '', true);
-      IF (v_upd->>'ok') IS DISTINCT FROM 'true' THEN
-        -- the refusal travels VERBATIM. A policy refused by the shape gate must
-        -- say which clause refused it, not be flattened into "apply failed".
-        RETURN jsonb_build_object('ok', false, 'error', 'policy_apply_refused', 'sqlstate', '55000',
-          'field', v_field, 'detail', v_upd);
-      END IF;
-      v_applied := v_applied || jsonb_build_object('policy', jsonb_build_object('field', v_field, 'value', v_val));
-    END;
+    v_ga := ckp._set_kernel_policy(v_prop, v_proj);
+    IF (v_ga->>'ok') IS DISTINCT FROM 'true' THEN
+      RETURN v_ga;
+    END IF;
+    v_applied := v_applied || jsonb_build_object('policy', v_ga->'policy');
   END IF;
 
   -- 4b. CASCADE — epoch advance, and it MUST produce a sealed Materialization
@@ -7834,6 +7908,7 @@ DECLARE
   v_rule   text := ckp._agreement_rule(v_target);
   v_res    jsonb;
   v_detail_text text;
+  v_note   text := 'The change could not take effect, so nothing was recorded. Correct it and propose again.';
 BEGIN
   -- 1. INJECTION-SAFE FIELD GATE (mirrors ProposalShape; makes step 2's TTL construction safe).
   -- P0-E, SECOND HALF. That the OP has a projector is not enough: the DETAIL must
@@ -7960,6 +8035,11 @@ BEGIN
     'proposalDetail',    COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb)
   );
   IF v_rule IS NULL THEN
+    v_res := ckp._change_refusal(v_body || jsonb_build_object(C||'producedBy', 'urn:ckp:'||ckp._project()||'/kernel/ck'),
+                                 ckp._project());
+    IF v_res IS NOT NULL THEN
+      RETURN v_res || jsonb_build_object('refused', true, 'op', v_op, 'note', v_note);
+    END IF;
     PERFORM ckp.seal(v_pid, v_body);
     RETURN jsonb_build_object('ok', true, 'proposal', v_pid, 'proposal_iri', 'ckp://Proposal#'||v_pid,
                               'state', 'pending', 'op', v_op, 'verified', ckp.verify(v_pid));
@@ -7972,6 +8052,12 @@ BEGIN
     PERFORM ckp.seal(v_pid, v_body);
     PERFORM ckp._cast_vote('ckp://Proposal#'||v_pid, 'approve');
     v_res := ckp._settle('ckp://Proposal#'||v_pid);
+    IF v_res->>'state' = 'pending' AND v_res->>'ok' = 'true' THEN
+      -- somebody else has to agree first: make sure there is something to agree to
+      v_res := COALESCE(ckp._change_refusal(
+                 v_body || jsonb_build_object(C||'producedBy', 'urn:ckp:'||v_target||'/kernel/ck'), v_target)
+                 || '{"refused": true}', v_res);
+    END IF;
     IF (v_res->>'ok') IS DISTINCT FROM 'true' THEN
       RAISE EXCEPTION 'enactment refused' USING ERRCODE = 'CK001', DETAIL = v_res::text;
     END IF;
@@ -7979,7 +8065,7 @@ BEGIN
     GET STACKED DIAGNOSTICS v_detail_text = PG_EXCEPTION_DETAIL;
     IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
     RETURN (v_detail_text::jsonb - 'proposal' - 'state' - 'agreement')
-        || jsonb_build_object('op', v_op, 'note', 'The change could not take effect, so nothing was recorded. Correct it and propose again.');
+        || jsonb_build_object('op', v_op, 'note', v_note);
   END;
   RETURN v_res || jsonb_build_object('proposal', v_pid, 'proposal_iri', 'ckp://Proposal#'||v_pid,
                                      'op', v_op, 'verified', ckp.verify(v_pid));

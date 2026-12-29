@@ -17,7 +17,7 @@ BEGIN
   SET LOCAL ROLE ck_participant;
   BEGIN
     res := ckp.dispatch('kernel.propose_change',
-      '{"op":"add_property","about":"urn:ckp:demo/kernel/board","requires_quorum":2,"detail":{"prop":"ckp:foo"}}'::jsonb);
+      '{"op":"add_property","about":"urn:ckp:demo/kernel/board","requires_quorum":2,"detail":{"targetClass":"urn:ckp:demo/type/S25","path":"urn:ckp:demo/type/s25p"}}'::jsonb);
   EXCEPTION WHEN OTHERS THEN failed := SQLERRM; END;
   RESET ROLE;
   IF failed IS NOT NULL THEN RAISE EXCEPTION 's25 FAIL: propose_change errored: %', failed; END IF;

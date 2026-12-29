@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const DOOR = '127.0.0.1:8787';
+const DOOR = '127.0.0.1:8788';
 const CORE = 'https://conceptkernel.org/ontology/v3.11/core#';
 const dir = process.argv[2];
 const key = (f) => JSON.parse(readFileSync(join(dir, f), 'utf8'));
@@ -38,7 +38,7 @@ async function connect(token) {
   let buf = Buffer.alloc(0), ready, refuse;
   const up = new Promise((res, rej) => { ready = res; refuse = rej; });
   c.gone = new Promise((res) => ws.addEventListener('close', () => { c.closed = true; open.delete(c); refuse(new Error(c.errors[0] ?? 'closed')); res(); }));
-  ws.addEventListener('error', () => {});
+  ws.addEventListener('error', (e) => refuse(new Error(c.errors[0] ?? e.message)));   // nobody there: no close follows
   ws.addEventListener('message', ({ data }) => {
     buf = Buffer.concat([buf, Buffer.from(data)]);
     for (;;) {
@@ -138,13 +138,14 @@ await check('a key written to the key file works without a restart, and stops wh
   const k = crypto.generateKeyPairSync('ed25519').privateKey.export({ format: 'jwk' });
   k.kid = crypto.randomBytes(8).toString('hex');
   const file = join(dir, 'public', 'local-jwks.json');
+  const others = JSON.parse(readFileSync(file, 'utf8')).keys;
   const give = (keys) => { writeFileSync(`${file}.new`, JSON.stringify({ keys })); renameSync(`${file}.new`, file); };
   const letIn = async () => { try { (await connect(person(k))).close(); return true; } catch { return false; } };
   const until = async (want) => { const t = Date.now(); while (await letIn() !== want) { must(Date.now() - t < 60_000, `still ${!want} after 60 s`); await sleep(250); } return Date.now() - t; };
   must(!await letIn(), 'it was let in before the door had the key');
-  give([{ kty: k.kty, crv: k.crv, x: k.x, kid: k.kid }]);
+  give([...others, { kty: k.kty, crv: k.crv, x: k.x, kid: k.kid }]);
   const on = await until(true);
-  give([]);
+  give(others);
   console.log(`        accepted after ${on} ms, refused again after ${await until(false)} ms`);
 });
 

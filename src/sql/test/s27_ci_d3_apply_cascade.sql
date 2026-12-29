@@ -18,7 +18,7 @@ BEGIN
   SET LOCAL ROLE ck_participant;
   r1 := ckp.dispatch('kernel.propose_change', '{"op":"add_class","about":"urn:ckp:demo/kernel/board","requires_quorum":1}'::jsonb);
   PERFORM ckp.dispatch('kernel.vote', jsonb_build_object('about', r1->>'proposal_iri', 'value', 'approve'));
-  r2 := ckp.dispatch('kernel.propose_change', '{"op":"add_property","about":"urn:ckp:demo/kernel/board","requires_quorum":2}'::jsonb);
+  r2 := ckp.dispatch('kernel.propose_change', '{"op":"add_property","about":"urn:ckp:demo/kernel/board","requires_quorum":2,"detail":{"targetClass":"urn:ckp:demo/type/S27","path":"urn:ckp:demo/type/s27p"}}'::jsonb);
   RESET ROLE;
   INSERT INTO s27 VALUES (r1->>'proposal_iri', r2->>'proposal_iri');
 END $$;

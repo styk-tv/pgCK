@@ -1,7 +1,7 @@
 set shell := ["bash", "-uc"]
 export DOCKER_CONTEXT := env_var_or_default("DOCKER_CONTEXT", "colima")
 
-pgrdf_ver := "0.6.34"
+pgrdf_ver := "0.6.44"
 pg := "18"
 arch := "arm64"
 stack := "docker compose -f compose/compose.yml"
@@ -52,6 +52,17 @@ builder out mode="package": colima-up
     tools/wait-for-sync.sh
     CK_EXT_DIR="{{out}}" {{stack}} -p pgck-dev run --rm --name pgck-builder builder {{mode}}
 
+# ---- a door on this computer: http://127.0.0.1:8787 --------------------------------
+
+# Start the released door of this version, or bring a running one to it. Its data stays.
+door: colima-up
+    mkdir -p ~/.config/CKDEV/public
+    docker compose -f compose/door.yml up -d --wait
+
+# Stop it. Its data stays.
+door-down:
+    docker compose -f compose/door.yml down
+
 # ---- the pgck.localhost bench --------------------------------------------------
 
 # Build for the bench. Delivers only: the bench is shared, so it is not reloaded.
@@ -79,17 +90,11 @@ smoke-s34: pgrdf-fetch (builder ext)
 test-login:
     tools/test-login.sh
 
-# A complete throwaway door on http://127.0.0.1:8787: broker, database, web front, real
-# logins. `test-door` checks and removes it. `door` leaves it running, and trusts the public
-# keys in the given files as well.
-test-door: colima-up
-    tools/test-door.sh check
-
-door *jwks: colima-up
-    tools/test-door.sh up {{jwks}}
-
-door-down:
-    tools/test-door.sh down
+# The door a user starts, with this repo's build in it, on http://127.0.0.1:8788: broker,
+# database, web front, real logins. It is checked and removed. `just test-door up` leaves it
+# running, and trusts the public keys in the files named after it. `just test-door down`.
+test-door mode="check" *jwks: colima-up
+    tools/test-door.sh {{mode}} {{jwks}}
 
 # The three-state obligation ledger. A STATUS REPORT, not a gate: it exits 0
 # whatever it finds, so obligations can be watched as they flip. It becomes a

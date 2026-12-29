@@ -45,6 +45,15 @@ jobs:
           # build identity needs the tag history: a depth-1 clone makes
           # `git describe --tags` fall back to a bare sha (SECURITY v3.11 A3).
           fetch-depth: 0
+      # Before anything is built or published: a burned tag cannot be used again.
+      - name: The tag, the crate, the extension and the local door name one version
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          grep -qx "version = \"${VER}\"" src/Cargo.toml
+          grep -qx "default_version = '${VER}'" src/pgck.control
+          grep -qF "ghcr.io/styk-tv/pgck:${VER}-pg18-nats-ARCH" compose/door.yml
+          grep -qE "^## ${VER} — [0-9]{4}-" CHANGELOG.md
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/setup-pgrx
         with: { pg: "${{ matrix.pg }}" }
@@ -133,6 +142,8 @@ jobs:
           echo "${{ secrets.GITHUB_TOKEN }}" \
             | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
           cd "${DIR}"
+          # The install script, and the upgrade scripts that lead to this minor version, so a
+          # database made by an earlier one can be brought here. The tarball has all of them.
           oras push "${REPO}:${TAG}" \
             --artifact-type application/vnd.styk.pgck.extension.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
@@ -145,6 +156,7 @@ jobs:
             lib/pgck.so:application/vnd.styk.pgck.so \
             share/extension/pgck.control:application/vnd.styk.pgck.control \
             share/extension/pgck--${VER}.sql:application/vnd.styk.pgck.sql \
+            $(ls share/extension/pgck--*--"${VER%.*}".*.sql | while read -r s; do printf '%s:application/vnd.styk.pgck.sql ' "$s"; done) \
             $(find ontology -name '*.ttl' | sort | while read -r t; do printf '%s:application/vnd.styk.pgck.ontology.ttl ' "$t"; done)
           # Capture the manifest digest so the attestation step can target it.
           DIGEST=$(oras manifest fetch --descriptor "${REPO}:${TAG}" | jq -r .digest)
@@ -177,14 +189,23 @@ jobs:
       - name: Generate aggregate SHA256SUMS
         run: |
           set -euo pipefail
+          cp compose/door.yml artifacts/
           cd artifacts
-          sha256sum pgck-*.tar.gz > SHA256SUMS
+          sha256sum pgck-*.tar.gz door.yml > SHA256SUMS
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/pgck-*.tar.gz
+            artifacts/door.yml
             artifacts/SHA256SUMS
           body: |
+            A door on this computer, with Docker only, at http://127.0.0.1:8787:
+
+            ```sh
+            mkdir -p ~/.config/CKDEV/public
+            curl -fsSL https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/door.yml | docker compose -f - up -d --wait
+            ```
+
             What changed: [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/CHANGELOG.md)
           generate_release_notes: true

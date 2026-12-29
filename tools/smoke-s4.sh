@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-export PGCK_TEST_CONTAINER=pgck-s4
+export PGCK_TEST_CONTAINER="${PGCK_TEST_CONTAINER:-pgck-s4}"
 stack() { docker compose -f compose/compose.yml -p "$PGCK_TEST_CONTAINER" "$@"; }
 
 SUITE=(

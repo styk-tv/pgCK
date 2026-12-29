@@ -15,7 +15,7 @@ name: pgck-dev
 
 services:
   pgck:
-    image: docker.io/library/postgres:18-trixie
+    image: docker.io/library/postgres:18.7-trixie
     container_name: ${COMPOSE_PROJECT_NAME}
     environment:
       POSTGRES_USER: pgck
