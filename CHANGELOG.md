@@ -3,6 +3,15 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.5.7 — in progress
+
+**A repeated question stays a question**
+
+- Fixed: `decision.record` with `ask: true` and a `quote`, sent a second time, settled what the first call had left
+  waiting for the person. A repeat gives the same answer now. With `ask: true` in the call, only the person's own yes
+  counts, however often it is sent. This happened under the rules `bot` and `bot+bot`; a rule that names the person
+  was never passed over. Recording the user's answer afterwards, without `ask`, still settles the question.
+
 ## 0.5.6 — 2026-12-29
 
 **A record belongs to the workspace that made it**

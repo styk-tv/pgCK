@@ -8137,10 +8137,11 @@ BEGIN
     ELSIF v_same.state = 'waiting' AND v_quote IS NOT NULL THEN
       -- 0.5.5 — the person has answered in the chat. That settles a question the agent asked
       -- by itself. It never replaces what the person confirmed: there only their own yes counts.
+      -- 0.5.7 — a call that asks keeps asking, so the same call sent twice gives one answer.
       PERFORM ckp._keep_quote(v_same.id, v_quote);
       PERFORM ckp._move_decision(v_same.iri, jsonb_build_object(C||'quoted', true,
         C||'basis', STRENGTH[GREATEST(array_position(STRENGTH, v_basis), array_position(STRENGTH, v_same.basis))],
-        C||'needsPerson', EXISTS (SELECT 1 FROM ckp._claims_of(v_proj) d
+        C||'needsPerson', (v_ask AND v_role <> 'person') OR EXISTS (SELECT 1 FROM ckp._claims_of(v_proj) d
                                    WHERE d.iri = v_same.body->>(C||'replaces') AND d.basis = 'user-confirmed')));
       IF ckp._agreement(v_same.iri)->>'state' = 'settled' THEN
         PERFORM ckp._move_decision(v_same.iri, jsonb_build_object(C||'decisionState', 'settled'));

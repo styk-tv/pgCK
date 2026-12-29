@@ -141,6 +141,21 @@ SELECT pg_temp.act('h2', 'local-eve-s100-one_claude', 's100-one', 'decision.reco
 SELECT pg_temp.want('B10 the person has answered, the other workspace has not', 'h2', $$r->'agreement'->'waitingFor' = '["workspace:s100-two"]'$$);
 SELECT pg_temp.want('B11 none of it has left the workspace', 'h2', $$NOT EXISTS (SELECT 1 FROM s100_event WHERE body::text LIKE '%zebra%')$$);
 
+-- the same call again gives the same answer: what asks for the person's own yes keeps asking
+SELECT pg_temp.act('aq1', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('gate', 'A gate', '{"ask":true,"quote":"zebragate"}'));
+SELECT pg_temp.want('B12 asked with their words, it waits for their own yes', 'aq1', $$r->'agreement'->'waitingFor' = '["person"]'$$);
+SELECT pg_temp.act('aq2', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('gate', 'A gate', '{"ask":true,"quote":"zebragate"}'));
+SELECT pg_temp.want('B13 sent twice after a lost reply, it still does', 'aq2',
+  $$r->>'already' = 'true' AND r->>'id' = pg_temp.id('aq1') AND r->'agreement'->'waitingFor' = '["person"]' AND pg_temp.now_('aq1') = 'waiting/user-reported'$$);
+SELECT pg_temp.act('aq3', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('hedge', 'A hedge', '{"ask":true}'));
+SELECT pg_temp.act('aq4', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('hedge', 'A hedge', '{"ask":true,"quote":"zebrahedge"}'));
+SELECT pg_temp.want('B14 their words added to the question are kept, and it waits on', 'aq4',
+  $$r->'agreement'->'waitingFor' = '["person"]' AND pg_temp.now_('aq3') = 'waiting/user-reported' AND pg_temp.words('aq3') = 'zebrahedge'$$);
+SELECT pg_temp.act('aq5', 'local-eve', 's100-one', 'kernel.vote', pg_temp.v('aq1', 'approve'));
+SELECT pg_temp.want('B15 their own yes settles it', 'aq5', $$pg_temp.now_('aq1') = 'settled/user-confirmed'$$);
+SELECT pg_temp.act('aq6', 'local-eve-s100-one_claude', 's100-one', 'decision.record', pg_temp.d('hedge', 'A hedge', '{"quote":"zebrahedge"}'));
+SELECT pg_temp.want('B16 and so does recording the answer without asking again', 'aq6', $$pg_temp.now_('aq3') = 'settled/user-reported'$$);
+
 -- ── C. working rules ──────────────────────────────────────────────────────────
 CREATE FUNCTION pg_temp.rules(p_kernel text) RETURNS text LANGUAGE sql AS $$
   SELECT COALESCE(string_agg(x->>'topic'||COALESCE('<'||(x->>'from'), ''), ' ' ORDER BY n), '-')
