@@ -53,7 +53,7 @@ SELECT pg_temp.want('A1 recorded and in force in one call', 'own',
     AND r->'agreement'->>'state' = 'settled'$$);
 SELECT pg_temp.act('a2', 'local-ann-s98-one-codex', 's98-one', 'decision.recall', '{}');
 SELECT pg_temp.want('A2 another tool of the same repo recalls it, reason and all', 'a2',
-  $$r->'counts' = '{"settled":1}' AND r->'decisions'->0 @> '{"topic":"sequence-owner","reason":"because of sequence-owner","threadName":"schema"}' AND r->>'more' = '0'$$);
+  $$r->'counts' = '{"settled":1,"waiting":0}' AND r->'decisions'->0 @> '{"topic":"sequence-owner","reason":"because of sequence-owner","threadName":"schema"}' AND r->>'more' = '0'$$);
 SELECT pg_temp.act('a3', 'local-ann-s98-one-codex', 's98-one', 'decision.record', pg_temp.d('sequence-owner', 'Use postgres instead'));
 SELECT pg_temp.want('A3 a second decision on the topic is refused and shows the first', 'a3',
   $$r->>'error' = 'topic_decided' AND r->>'sqlstate' = '55000' AND r->'current'->>'id' = pg_temp.id('own')$$);
@@ -72,7 +72,7 @@ SELECT pg_temp.want('A8 another workspace may read', 'a8', $$jsonb_array_length(
 SELECT pg_temp.act('a9', 'local-ann-s98-two-claude', 's98-one', 'decision.record', pg_temp.d('intruding', 'x'));
 SELECT pg_temp.want('A9 and may not record', 'a9', $$r->>'error' = 'not_your_workspace' AND r->>'sqlstate' = '42501'$$);
 SELECT pg_temp.act('a10', 'local-ann-s98-two-claude', 's98-two', 'decision.recall', '{}');
-SELECT pg_temp.want('A10 its own memory is its own', 'a10', $$r->'counts' = '{}' AND r->'decisions' = '[]'$$);
+SELECT pg_temp.want('A10 its own memory is its own', 'a10', $$r->'counts' = '{"settled":0,"waiting":0}' AND r->'decisions' = '[]'$$);
 SELECT pg_temp.act('a11', 'local-ann-s98-one-claude', 's98-one', 'decision.record', '{"topic":"No Good","decision":"x","reason":"y"}');
 SELECT pg_temp.want('A11 a topic is a short name', 'a11', $$r->>'error' = 'invalid_topic'$$);
 SELECT pg_temp.act('a12', 'local-ann-s98-one-claude', 's98-one', 'decision.record', '{"topic":"no-reason","decision":"x","reason":"  "}');

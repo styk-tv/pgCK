@@ -1535,7 +1535,8 @@ BEGIN
   IF v_state IS NOT NULL AND v_state <> 'all' AND v_state <> ALL (STATES) THEN
     RETURN jsonb_build_object('ok', false, 'sqlstate', '22023', 'error', 'invalid_state', 'state', v_state);
   END IF;
-  SELECT COALESCE(jsonb_object_agg(state, n), '{}'::jsonb) INTO v_counts FROM (
+  -- Both are always there, so that nothing decided yet reads as an answer.
+  SELECT '{"settled": 0, "waiting": 0}' || COALESCE(jsonb_object_agg(state, n), '{}'::jsonb) INTO v_counts FROM (
     SELECT body->>(C||'decisionState') AS state, count(*) AS n FROM ckp.instances
      WHERE body->>'type' = C||'Decision' AND body->>(C||'producedBy') = 'urn:ckp:'||v_proj||'/kernel/ck'
      GROUP BY 1) x;
