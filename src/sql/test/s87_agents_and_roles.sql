@@ -14,13 +14,13 @@ BEGIN
   -- (a) agent seal carries the stamp; direct seal does not; forged claim strips.
   PERFORM set_config('ckp.requester','svc:s87-agent',true);
   PERFORM set_config('ckp.on_behalf_of','s87-human',true);
-  PERFORM ckp.seal('s87-agent', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#s87-agent',
+  PERFORM ckp._seal_own('s87-agent', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#s87-agent',
     C||'about','ckp://Proposal#s87-x', C||'voteValue','approve'));
   SELECT body INTO b FROM ckp.instances WHERE id='s87-agent';
   IF b->>(C||'onBehalfOf') IS DISTINCT FROM 'urn:ckp:participant:s87-human' THEN
     RAISE EXCEPTION 's87 (a) FAIL — agent seal did not stamp onBehalfOf (got %)', COALESCE(b->>(C||'onBehalfOf'),'nothing'); END IF;
   PERFORM set_config('ckp.on_behalf_of','',true);
-  PERFORM ckp.seal('s87-direct', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#s87-direct',
+  PERFORM ckp._seal_own('s87-direct', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#s87-direct',
     C||'about','ckp://Proposal#s87-x', C||'voteValue','approve',
     C||'onBehalfOf','urn:ckp:participant:s87-victim'));
   SELECT body INTO b FROM ckp.instances WHERE id='s87-direct';

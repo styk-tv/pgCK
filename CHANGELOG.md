@@ -11,10 +11,20 @@ All notable changes to `pgCK` are logged here.
   same door could add one with an adoption, or take one out with a supersession, and it took effect at once. Both are
   refused now with `not_your_workspace`. Declaring somebody else's record replaced is refused with `not_your_record`.
   An adoption that somebody else made before stays in force. `fleet.adoptions` names who made each one in `sealedBy`.
+- Neither works in advance. An adoption for a kernel that is not there is refused with `unknown_kernel`: that kernel would
+  have been judged by it from its first day. A supersession of a record that is not there is refused with
+  `unknown_instance`. A script that prepares a door in the database, without a login, may still be early.
+- A vote and a proposal can't be created with `instance.create`. They were never counted, but a reader saw an approval or a
+  change that is `applied`. `kernel.vote` and `kernel.propose_change` make them.
 - `add_derived_affordance` can't replace a built-in verb either.
 
 **What a client can build on**
 
+- A refusal has its code in `code`, one of those that `surface.refusals` lists. `error` is the code when a verb refuses, and a
+  sentence when the record itself is refused, so a client had to take the code out of the text. `error` and `sqlstate` stay
+  as they were. A fault has no code.
+- `not_your_workspace` and `not_your_record` name the kernel in `kernel`, and the `hint` says what to do in this case.
+- `instance.validate` says when this caller may not make an adoption or a supersession, in `reference.refusal`.
 - A record that its shapes refuse comes back with `violations`, the same list that `instance.validate` gives. The code, the
   `sqlstate` and the text stay as they were. Any other refusal has no such key.
 - `adoption.check` takes `adopts`, the IRI of one module, and answers for that one. Without it, it answers for all of them as
@@ -26,7 +36,18 @@ All notable changes to `pgCK` are logged here.
   `surface.typecheck` does. The `reference` of an adoption has `sourceLoads`.
 - A record is replaced under either of its names, the `@id` and `urn:ckp:instance:<id>`. The second one was accepted and did
   nothing.
+- `instance.retire` on an adoption is refused, with the way that works: a supersession. It was answered with `ok` and the module
+  stayed in the rules.
+- A type or property may be named with colons alone, such as `urn:x:Pen`. Its short name is `Pen`, and its records are in the
+  graph. Until now they were kept, but the graph never had them, and only the log said so.
 - A plain word such as `Thing` as a type is refused with `type_must_be_iri` everywhere. Three verbs called it a prefixed name.
+
+**A module that was updated**
+
+- A module that was updated as advised, with a new adoption and a supersession, is no longer reported as changed behind the
+  kernel's back. The door took one fingerprint of a module, from whoever adopted it first, and never another. Now each
+  adoption has its own, and `adoption.check` names the adoption it compared in `adoption`.
+- After the update a module that was reported before is still reported. Adopting it again ends that.
 
 **A question makes nothing**
 

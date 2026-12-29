@@ -18,6 +18,11 @@ BEGIN
   RAISE NOTICE 's111 PASS (%)', p_step;
 END $$;
 CREATE FUNCTION pg_temp.c(p text) RETURNS text LANGUAGE sql AS $$ SELECT 'https://conceptkernel.org/ontology/v3.11/core#'||p $$;
+CREATE FUNCTION pg_temp.said(p_graph text, p_s text) RETURNS bigint LANGUAGE sql AS
+  $$ SELECT count(*) FROM pgrdf.sparql(format('SELECT ?o WHERE { GRAPH <%s> { <%s> ?p ?o } }', p_graph, p_s)) $$;
+-- a record as it is after p_after was answered
+CREATE FUNCTION pg_temp.rec(p_id text, p_after jsonb) RETURNS SETOF ckp.instances LANGUAGE plpgsql VOLATILE AS
+  $$ BEGIN RETURN QUERY SELECT * FROM ckp.instances WHERE id = p_id; END $$;
 -- the list without the name of the record, which a dry run does not have
 CREATE FUNCTION pg_temp.wrong(r jsonb) RETURNS jsonb LANGUAGE sql AS
   $$ SELECT jsonb_agg(v - 'focusNode' ORDER BY v->>'resultPath', v->>'sourceConstraintComponent') FROM jsonb_array_elements(r->'violations') v $$;
@@ -101,8 +106,23 @@ SELECT pg_temp.ok('nor takes one out', r->>'ok' = 'false' AND r->>'error' LIKE '
   FROM (SELECT pg_temp.drop_it('ckp://Adoption#'||(r->>'id'), 's111z') r FROM took WHERE m = 'a') x;
 SELECT pg_temp.ok('nor declares any other record replaced', r->>'ok' = 'false' AND r->>'error' LIKE 'ckp.seal: not_your_record — %', r::text)
   FROM (SELECT pg_temp.drop_it('ckp://Pen#'||(r->>'id'), 's111z') r FROM pen) x;
-SELECT pg_temp.ok('an adoption for nobody is reported, as before', r->>'ok' = 'true' AND r->'reference'->>'targetHasGraphs' = 'false', r::text)
-  FROM (SELECT pg_temp.adopt('a', 's111z', 'urn:ckp:project:s111-nobody') r) x;
+-- Not before that kernel is there either: it would be judged by it from its first day.
+SELECT pg_temp.ok('nor for a kernel that is not there: '||f, r->>'ok' = 'false' AND r->>'error' LIKE 'ckp.seal: unknown_kernel — %' AND r->>'code' = 'unknown_kernel'
+                  AND r->>'sqlstate' = '42704' AND r->>'hint' LIKE '%urn:ckp:project:%', r::text)
+  FROM (SELECT f, pg_temp.adopt('a', 's111z', f) r FROM (VALUES ('urn:ckp:project:s111-nobody'), ('urn:ckp:s111/kernel'), ('urn:ckp:project:s111:x'), ('s111')) v(f)) x;
+SELECT ckp.arrive('local-kay-s111-nobody_a', 'bot', 'local-kay', 's111-nobody', 'x/nobody') \g /dev/null
+SELECT pg_temp.ok('so its first day is as empty as any', ckp._kernel_owner('s111-nobody') IS NOT NULL AND ckp._adopted_graphs('s111-nobody') = '{}');
+-- A script in the database may still prepare a kernel. It has no login, and is told.
+SELECT pg_temp.ok('a script is told, as before', r->>'ok' = 'true' AND r->'reference'->>'targetHasGraphs' = 'false', r::text)
+  FROM (SELECT pg_temp.act('instance.create', jsonb_build_object('type', pg_temp.c('Adoption'), 'adopts', 'urn:ckp:module:s111-a', 'intoProject', f,
+          'sourceDigest', repeat('a', 64), 'intoEpoch', 0), 's111', 'svc:s111') r FROM (VALUES ('urn:ckp:project:s111-later'), ('urn:ckp:s111/kernel')) v(f)) x;
+-- A workspace may have any name, also the word the IRIs are made of.
+SELECT ckp.arrive('local-kay-project_a', 'bot', 'local-kay', 'project', 'x/project') \g /dev/null
+SELECT pg_temp.ok('a workspace called project, written '||f, r->>'ok' = 'false' AND r->>'code' = 'not_your_workspace' AND r->>'kernel' = 'project' AND ckp._adopted_graphs('project') = '{}', r::text)
+  FROM (SELECT f, pg_temp.adopt('c', 's111z', f) r FROM (VALUES ('urn:ckp:project:project'), ('urn:ckp:project/project'), ('urn:ckp:project'), ('urn:ckp:project/kernel/ck')) v(f)) x;
+-- What replaces a record names one that is there.
+SELECT pg_temp.ok('nothing is replaced before it is made', r->>'ok' = 'false' AND r->>'code' = 'unknown_instance' AND r->>'sqlstate' = '42704' AND r->>'id' = 'urn:ckp:instance:s111-later', r::text)
+  FROM (SELECT pg_temp.drop_it('urn:ckp:instance:s111-later', 's111z') r) x;
 
 -- 6. What was adopted, asked for one module or for all.
 SELECT pg_temp.ok('all modules without a field', r->>'ok' = 'true' AND jsonb_array_length(r->'modules') = 2, r::text) FROM (SELECT pg_temp.act('adoption.check', '{}') r) x;
@@ -140,6 +160,16 @@ BEGIN
   PERFORM pg_temp.ok('and it is this kernel''s', r->>'ok' = 'true' AND v = repeat('a', 64), v);
 END $$;
 
+-- There is one way to end an adoption. Retired it was answered with ok and stayed in force.
+CREATE TEMP TABLE again AS SELECT pg_temp.adopt('c', 's111') r;
+SELECT pg_temp.ok('a module once more', r->>'ok' = 'true' AND pg_temp.has() = 'bc', r::text) FROM again;
+SELECT pg_temp.ok('an adoption is not retired', r->>'ok' = 'false' AND r->>'code' = 'governed_record' AND r->>'hint' LIKE '%Supersession%ckp://Adoption#%' AND pg_temp.has() = 'bc', r::text)
+  FROM (SELECT pg_temp.act('instance.retire', jsonb_build_object('id', r->>'id', 'reason', 'not needed')) r FROM again) x;
+CREATE TEMP TABLE gone AS SELECT pg_temp.drop_it('ckp://Adoption#'||(r->>'id'), 's111') r FROM again;
+SELECT pg_temp.ok('it is replaced', r->>'ok' = 'true' AND pg_temp.has() = 'b', r::text) FROM gone;
+SELECT pg_temp.ok('and that is not retired either', r->>'ok' = 'false' AND r->>'code' = 'governed_record' AND r->>'hint' LIKE '%Adopt the module again%', r::text)
+  FROM (SELECT pg_temp.act('instance.retire', jsonb_build_object('id', r->>'id', 'reason', 'not needed')) r FROM gone) x;
+
 -- A module that is gone is not "unchanged", and asking for it does not bring it back.
 BEGIN;
 SELECT pgrdf.drop_graph(pgrdf.graph_id('urn:ckp:module:s111-b')) \g /dev/null
@@ -168,3 +198,48 @@ END $$;
 INSERT INTO ckp.plans (kernel, verb, epoch, plan) SELECT 's111', 's111.odd', epoch, '{"kind":"sparql","statement":"SELECT 1 AS n","params":[]}' FROM ckp.kernel_epoch WHERE kernel = 's111';
 SELECT pg_temp.ok('a question to the store is not run as SQL', r->>'ok' = 'false' AND r->>'error' = 'no_plan', r::text) FROM (SELECT ckp.plan_exec('s111', 's111.odd', '{}') r) x;
 DELETE FROM ckp.plans WHERE kernel = 's111' AND verb = 's111.odd';
+
+-- 8. A type may be named with colons alone. Its record is in the graph like any other.
+SELECT pg_temp.ok('a type with colons', r->>'state' = 'applied', r::text) FROM (SELECT pg_temp.act('kernel.propose_change',
+  '{"op":"add_class","detail":{"class":"urn:s111:Pen","properties":[{"path":"urn:s111:name","minCount":1}]}}') r) x;
+SELECT pg_temp.ok('its fields have short names', d->'declared' = '{"name":"urn:s111:name"}' AND v->>'conforms' = 'true' AND v->'warnings' = '[]', concat_ws(' ', d, v))
+  FROM (SELECT pg_temp.act('surface.declared', '{"type":"urn:s111:Pen"}') d, pg_temp.act('instance.validate', '{"type":"urn:s111:Pen","name":"A"}') v) x;
+CREATE TEMP TABLE nib AS SELECT t, pg_temp.act('instance.create', jsonb_build_object('type', t, 'name', 'A', 'colour', 'red')) r FROM (VALUES ('urn:s111:Pen')) v(t);
+SELECT pg_temp.ok('its record is in the graph', r->>'ok' = 'true' AND r->>'id' LIKE 'pen-%' AND i.body->>'@id' = 'ckp://Pen#'||i.id AND i.body->>'urn:s111:colour' = 'red'
+                  AND pg_temp.said('urn:ckp:s111/instances', i.body->>'@id') > 5, concat_ws(' ', r, i.body)) FROM nib JOIN ckp.instances i ON i.id = r->>'id';
+SELECT pg_temp.ok('and it is changed by its short names', r->>'ok' = 'true' AND i.body->>'urn:s111:name' = 'B', r::text)
+  FROM (SELECT pg_temp.act('instance.update', jsonb_build_object('id', n.r->>'id', 'patch', '{"name":"B"}'::jsonb)) r, n.r->>'id' id FROM nib n) x, LATERAL (SELECT * FROM pg_temp.rec(x.id, x.r)) i;
+SELECT pg_temp.ok('names with a path are as they were', ckp._local_name('urn:ckp:s111/type/Pen') = 'Pen' AND ckp._local_name('https://e.org/a#b') = 'b' AND ckp._local_name('urn:a:b/c:d') = 'c:d'
+                  AND ckp._local_name('ckp://Pen#x') = 'x');
+
+-- 9. A refusal has its code in a field of its own, whether a verb gave it or the seal.
+SELECT pg_temp.ok('the code of '||w, r->>'ok' = 'false' AND r->>'refused' = 'true' AND r->>'code' = want, r::text) FROM (VALUES
+  ('a shape',            'shape_violation',   pg_temp.act('instance.create', '{"type":"urn:ckp:s111/type/Pen"}')),
+  ('a shape, on update', 'shape_violation',   pg_temp.act('instance.update', jsonb_build_object('id', (SELECT r->>'id' FROM pen), 'patch', '{"size":null}'::jsonb))),
+  ('an unknown type',    'type_not_admitted', pg_temp.act('instance.create', '{"type":"urn:ckp:s111/type/Ink","name":"A"}')),
+  ('an unknown record',  'unknown_instance',  pg_temp.act('instance.update', '{"id":"nothing","patch":{"name":"A"}}')),
+  ('an unknown field',   'invalid_param',     pg_temp.act('adoption.check', '{"module":"x"}')),
+  ('a governed record',  'governed_record',   pg_temp.act('instance.create', jsonb_build_object('type', pg_temp.c('Seat'))))) v(w, want, r);
+SELECT pg_temp.ok('whose it is, as fields: '||w, r->>'code' = want AND r->>'kernel' = 's111' AND (want = 'not_your_workspace' OR r->>'type' = 'urn:ckp:s111/type/Pen' AND r ? 'id'), r::text) FROM (VALUES
+  ('a module', 'not_your_workspace', pg_temp.adopt('c', 's111z')),
+  ('a record', 'not_your_record',    pg_temp.act('instance.update', jsonb_build_object('id', (SELECT r->>'id' FROM pen), 'patch', '{"name":"A"}'::jsonb), 's111z', 'local-zoe-s111z_a')),
+  ('replaced', 'not_your_record',    pg_temp.drop_it('ckp://Pen#'||(SELECT r->>'id' FROM pen), 's111z'))) v(w, want, r);
+SELECT pg_temp.ok('an answer has no code', NOT r ? 'code', r::text) FROM (SELECT pg_temp.act('adoption.check', '{}') r) x;
+CREATE FUNCTION pg_temp.try(p_type text, p_more jsonb, p_who text) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT pg_temp.act('instance.validate', jsonb_build_object('type', pg_temp.c(p_type)) || p_more, p_who, CASE p_who WHEN 's111' THEN 'local-kay-s111_a' ELSE 'local-zoe-s111z_a' END) $$;
+SELECT pg_temp.ok('a dry run says who may: '||w, r->>'ok' = 'true' AND r->>'conforms' = 'true' AND r->'reference'->'refusal'->>'code' IS NOT DISTINCT FROM want
+                  AND (want IS NULL OR r->'reference'->'refusal'->>'hint' IS NOT NULL), r::text)
+  FROM (VALUES ('its own', NULL, pg_temp.try('Adoption', jsonb_build_object('adopts', 'urn:ckp:module:s111-c', 'intoProject', 'urn:ckp:project:s111', 'sourceDigest', repeat('a', 64), 'intoEpoch', 0), 's111')),
+               ('another''s', 'not_your_workspace', pg_temp.try('Adoption', jsonb_build_object('adopts', 'urn:ckp:module:s111-c', 'intoProject', 'urn:ckp:project:s111', 'sourceDigest', repeat('a', 64), 'intoEpoch', 0), 's111z')),
+               ('nobody''s', 'unknown_kernel', pg_temp.try('Adoption', jsonb_build_object('adopts', 'urn:ckp:module:s111-c', 'intoProject', 'urn:ckp:project:s111-none', 'sourceDigest', repeat('a', 64), 'intoEpoch', 0), 's111')),
+               ('taking out its own', NULL, pg_temp.try('Supersession', jsonb_build_object('supersedes', (SELECT 'ckp://Adoption#'||(r->>'id') FROM took WHERE m = 'b')), 's111')),
+               ('taking out another''s', 'not_your_workspace', pg_temp.try('Supersession', jsonb_build_object('supersedes', (SELECT 'ckp://Adoption#'||(r->>'id') FROM took WHERE m = 'b')), 's111z'))) v(w, want, r);
+
+-- 10. A vote and a proposal are made by their verbs. By hand they were kept and counted for nothing.
+SELECT pg_temp.ok('no '||t||' by hand', r->>'ok' = 'false' AND r->>'code' = 'governed_record' AND r->>'hint' LIKE '%'||verb||'%', r::text)
+  FROM (SELECT *, pg_temp.act('instance.create', jsonb_build_object('type', pg_temp.c(t)) || more) r FROM (VALUES
+    ('Vote',     'kernel.vote',           '{"about":"ckp://Proposal#x","voteValue":"approve"}'::jsonb),
+    ('Proposal', 'kernel.propose_change', '{"about":"urn:ckp:s111/kernel/ck","proposalState":"applied","proposalOp":"add_class","requiresQuorum":"1"}')) v(t, verb, more)) x;
+CREATE TEMP TABLE cap AS SELECT pg_temp.act('kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s111/type/Cap","properties":[{"path":"urn:ckp:s111/type/name","minCount":1}]}}') p;
+SELECT pg_temp.ok('and by their verbs as before', p->>'state' = 'applied' AND (SELECT count(*) FROM ckp.instances
+  WHERE body->>'type' = pg_temp.c('Vote') AND body->>pg_temp.c('about') = 'ckp://Proposal#'||(p->>'id')) = 1, p::text) FROM (SELECT p || jsonb_build_object('id', (SELECT id FROM ckp.instances WHERE body->>'type' = pg_temp.c('Proposal') ORDER BY ts_created DESC LIMIT 1)) p FROM cap) x;

@@ -117,6 +117,7 @@ SUITE=(
   s109_what_is_judged_is_what_is_kept.sql
   s110_what_comes_from_outside_stays_text.sql
   s111_what_a_client_can_build_on.sql
+  s112_a_module_that_was_updated.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }

@@ -418,16 +418,16 @@ DECLARE C text := 'https://conceptkernel.org/ontology/v3.11/core#';
 BEGIN
   PERFORM set_config('ckp.requester','svc:tdd-c7-agent',true);
   PERFORM set_config('ckp.on_behalf_of','tdd-c7-human',true);
-  PERFORM ckp.seal('tdd-c7-agent', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#tdd-c7-agent',
+  PERFORM ckp._seal_own('tdd-c7-agent', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#tdd-c7-agent',
     C||'about','ckp://Proposal#tdd-c7-x', C||'voteValue','approve'));
   SELECT body INTO agent FROM ckp.instances WHERE id='tdd-c7-agent';
 
   PERFORM set_config('ckp.on_behalf_of','',true);
-  PERFORM ckp.seal('tdd-c7-direct', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#tdd-c7-direct',
+  PERFORM ckp._seal_own('tdd-c7-direct', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#tdd-c7-direct',
     C||'about','ckp://Proposal#tdd-c7-x', C||'voteValue','approve'));
   SELECT body INTO direct FROM ckp.instances WHERE id='tdd-c7-direct';
 
-  PERFORM ckp.seal('tdd-c7-forged', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#tdd-c7-forged',
+  PERFORM ckp._seal_own('tdd-c7-forged', jsonb_build_object('type',C||'Vote','@id','ckp://Vote#tdd-c7-forged',
     C||'about','ckp://Proposal#tdd-c7-x', C||'voteValue','approve',
     C||'onBehalfOf','urn:ckp:participant:tdd-c7-victim'));
   SELECT body INTO forged FROM ckp.instances WHERE id='tdd-c7-forged';
@@ -1097,12 +1097,10 @@ BEGIN
            0, 0, 0
       FROM pgrdf._pgrdf_graphs g
      WHERE EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = g.graph_id)
-       -- and NOT already pinned, or ON CONFLICT DO NOTHING silently skips and
-       -- leaves the canonical column unexercised. That happened on the first run
+       -- and NOT already pinned, or the canonical column is left unexercised. That happened on the first run
        -- and the probe reported GREEN on a column nothing had ever written.
        AND NOT EXISTS (SELECT 1 FROM ckp.adoption_pins ap WHERE ap.graph_iri = g.iri)
-     ORDER BY g.graph_id LIMIT 1
-    ON CONFLICT (graph_iri) DO NOTHING;
+     ORDER BY g.graph_id LIMIT 1;
   END IF;
 
   -- (a) POSITIVE: no stored digest lacks a method

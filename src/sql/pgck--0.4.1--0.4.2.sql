@@ -65,10 +65,13 @@ ALTER TABLE IF EXISTS ckp.materialize_job ADD COLUMN IF NOT EXISTS last_error TE
 -- mirror; the cure is the same: the completeness block is the ONE creation
 -- site fresh installs can rely on.
 CREATE TABLE IF NOT EXISTS ckp.adoption_pins (
-  graph_iri    TEXT PRIMARY KEY,
+  graph_iri    TEXT NOT NULL,
   graph_digest TEXT NOT NULL,
   pinned_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- 0.6.1 — one for each adoption, as in ckp.bootstrap_kernel()
+ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS adoption TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS adoption_pins_adoption_idx ON ckp.adoption_pins (adoption);
 ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS structural_digest TEXT;
 ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS nodeshapes INTEGER;
 ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS properties INTEGER;
