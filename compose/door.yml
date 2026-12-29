@@ -21,7 +21,7 @@ name: pgck-local
 
 x-parts: &parts
   # The registry's own digest, or a release tag. ARCH becomes amd64 or arm64.
-  PGCK: ghcr.io/styk-tv/pgck:0.5.5-pg18-nats-ARCH
+  PGCK: ghcr.io/styk-tv/pgck:0.5.6-pg18-nats-ARCH
   # pgRDF 0.6.44 and CK.Lib.Js 1.6.6
   PGRDF: ghcr.io/styk-tv/pgrdf-bundle@sha256:1bdc412534c009ac8c4d0242bbb76229b78d51184ec7be7cd5cdb35428014558
   CKLIB: ghcr.io/conceptkernel/ck-lib-js@sha256:7ac5ac4eebc0e84c0ea141c186bf50a24f584307a974944bcb656648f241d066
