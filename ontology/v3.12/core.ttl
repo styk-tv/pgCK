@@ -374,6 +374,10 @@ ckp:threadTool a owl:DatatypeProperty ;
   rdfs:domain ckp:Decision ; rdfs:range xsd:string ;
   rdfs:comment "The program the chat runs in, as the client reports it." .
 
+ckp:client a owl:DatatypeProperty ;
+  rdfs:range xsd:string ;
+  rdfs:comment "The client a decision or a vote was sent with and its version, as that client reports it. Not verified." .
+
 
 #######################################################################
 # 5. THE ACT — a disposition is realized in a process
@@ -980,7 +984,8 @@ ckp:VoteShape a sh:NodeShape ;
   sh:property [ sh:path ckp:about     ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:voteValue ; sh:minCount 1 ; sh:maxCount 1 ;
                 sh:in ( "approve" "reject" ) ] ;
-  sh:property [ sh:path ckp:reason    ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] .
+  sh:property [ sh:path ckp:reason    ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] ;
+  sh:property [ sh:path ckp:client    ; sh:maxCount 1 ; sh:datatype xsd:string ] .
 
 ckp:DecisionShape a sh:NodeShape ;
   sh:targetClass ckp:Decision ;
@@ -1001,7 +1006,8 @@ ckp:DecisionShape a sh:NodeShape ;
   sh:property [ sh:path ckp:needsPerson ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
   sh:property [ sh:path ckp:threadId    ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:threadName  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
-  sh:property [ sh:path ckp:threadTool  ; sh:maxCount 1 ; sh:datatype xsd:string ] .
+  sh:property [ sh:path ckp:threadTool  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+  sh:property [ sh:path ckp:client      ; sh:maxCount 1 ; sh:datatype xsd:string ] .
 
 ckp:TransitionShape a sh:NodeShape ;
   sh:targetClass ckp:Transition ;

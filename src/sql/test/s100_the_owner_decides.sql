@@ -4,6 +4,7 @@
 -- Part B: a question an agent asked by itself is settled by the person's answer in the chat.
 -- Part C: a working rule is read in full by every new chat of the workspaces it binds.
 -- Part D: a kernel goes to a new owner when the present one says so, and only then.
+-- Part E: a decision and every answer say which client they came through.
 --
 -- Same method as s97 to s99: every act goes through the function the bridge calls, one per
 -- statement. The events of an act are read in its own transaction, before the worker sends them.
@@ -228,5 +229,19 @@ SELECT pg_temp.act('p3', 'local-mal', 's100-old', 'instance.update',
   '{"id":"urn:ckp:project:s100-old","patch":{"ownedBy":"urn:ckp:participant:local-eve"}}');
 SELECT pg_temp.want('D14 a plain update is refused and names the way', 'p3',
   $$r->>'error' = 'ownership_not_patchable' AND r->>'hint' LIKE '%set_kernel_policy%' AND pg_temp.owner() = 'local-mal'$$);
+
+-- ── E. through which client ───────────────────────────────────────────────────
+SELECT pg_temp.act('q1', 'local-eve-s100-one_claude', 's100-one', 'decision.record',
+  pg_temp.d('gate', 'A gate', '{"with":["s100-two"],"client":"client-a 1.0"}'));
+SELECT pg_temp.act('q2', 'local-eve-s100-two_codex', 's100-two', 'kernel.vote', pg_temp.v('q1', 'approve') || '{"client":"client-b 2.0"}');
+SELECT pg_temp.act('q3', 'local-eve-s100-one_claude', 's100-one', 'decision.recall', '{"topic":"gate"}');
+SELECT pg_temp.want('E1 a decision names it', 'q3', $$r->'decisions'->0->>'client' = 'client-a 1.0'$$);
+SELECT pg_temp.want('E2 and so does each answer', 'q2',
+  $$r->'agreement'->'approvedBy' @> '[{"voice":"kernel:s100-one","client":"client-a 1.0"},{"voice":"kernel:s100-two","client":"client-b 2.0"}]'$$);
+SELECT pg_temp.act('q4', 'local-eve-s100-one_claude', 's100-one', 'kernel.propose_change',
+  '{"op":"set_kernel_policy","detail":{"field":"agreement","value":"bot+bot"},"client":"client-a 1.0"}');
+SELECT pg_temp.want('E3 a proposal is an answer too', 'q4', $$r->'agreement'->'approvedBy'->0->>'client' = 'client-a 1.0'$$);
+SELECT pg_temp.act('q5', 'local-eve-s100-two_codex', 's100-two', 'decision.record', pg_temp.d('fence', 'A fence'));
+SELECT pg_temp.want('E4 who does not say is not made up', 'q5', $$r->>'ok' = 'true' AND NOT r->'decision' ? 'client'$$);
 
 SELECT 's100 PASS: the owner decides';

@@ -30,6 +30,11 @@ All notable changes to `pgCK` are logged here.
 - All rules that bind one workspace have at most 1,000 characters together. One that does not fit is refused with
   `rules_too_long` and the numbers. `rule: false` takes the mark off.
 
+**Through which client**
+
+- `decision.record`, `kernel.vote` and `kernel.propose_change` take `client`, for example `pgck-mcp 0.5.17`.
+  `decision.recall` and `approvedBy`/`rejectedBy` show it, as it was given. Nobody verifies it.
+
 
 ## 0.5.4 — 2026-12-29
 

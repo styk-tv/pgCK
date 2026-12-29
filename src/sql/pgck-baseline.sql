@@ -7329,12 +7329,14 @@ BEGIN
   IF v_rule IS NULL THEN RETURN NULL; END IF;
 
   WITH latest AS (
-    SELECT DISTINCT ON (w.voice) w.voice, w.role, i.yes, i.by, i.reason
+    SELECT DISTINCT ON (w.voice) w.voice, w.role, i.yes, i.by, i.reason,
+           (SELECT x.body->>(C||'client') FROM ckp.instances x WHERE x.id = i.id) AS client
       FROM ckp._said(p_about) i
       CROSS JOIN LATERAL ckp._voice(i.by, v_project) w
      ORDER BY w.voice, i.ts DESC, i.id DESC)
-  SELECT COALESCE(jsonb_agg(jsonb_build_object('voice', voice, 'by', by) ORDER BY voice) FILTER (WHERE yes), '[]'::jsonb),
-         COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('voice', voice, 'by', by, 'reason', reason)) ORDER BY voice)
+  SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('voice', voice, 'by', by, 'client', client)) ORDER BY voice)
+                  FILTER (WHERE yes), '[]'::jsonb),
+         COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('voice', voice, 'by', by, 'client', client, 'reason', reason)) ORDER BY voice)
                   FILTER (WHERE NOT yes), '[]'::jsonb),
          COALESCE(bool_or(yes) FILTER (WHERE role = 'own-bot'), false),
          COALESCE(bool_or(yes) FILTER (WHERE role = 'other-bot'), false),
@@ -7380,7 +7382,7 @@ END;
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp._cast_vote(p_about text, p_value text, p_reason text DEFAULT NULL)
+CREATE OR REPLACE FUNCTION ckp._cast_vote(p_about text, p_value text, p_reason text, p_client text)
  RETURNS text
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -7395,7 +7397,8 @@ BEGIN
     '@id',          'ckp://Vote#'||v_vid,
     C||'about',     p_about,
     C||'voteValue', p_value,
-    C||'reason',    p_reason)));
+    C||'reason',    p_reason,
+    C||'client',    p_client)));
   RETURN v_vid;
 END;
 $function$
@@ -7542,7 +7545,7 @@ BEGIN
   RETURN EXISTS (SELECT 1 FROM pgrdf.sparql(
     'PREFIX sh: <http://www.w3.org/ns/shacl#>
      PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#>
-     SELECT ?b WHERE { GRAPH <urn:ckp:core> { ckp:DecisionShape sh:property ?b . ?b sh:path ckp:workingRule } } LIMIT 1'));
+     SELECT ?b WHERE { GRAPH <urn:ckp:core> { ckp:DecisionShape sh:property ?b . ?b sh:path ckp:client } } LIMIT 1'));
 EXCEPTION WHEN OTHERS THEN
   RETURN false;
 END;
@@ -7734,6 +7737,7 @@ AS $function$
       'thread',     i.body->>(C||'threadId'),
       'threadName', i.body->>(C||'threadName'),
       'tool',       i.body->>(C||'threadTool'),
+      'client',     i.body->>(C||'client'),
       'at',         to_char(i.ts_created AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')))
     FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
          JOIN ckp.instances i ON i.body->>'@id' = p_iri AND i.body->>'type' = C||'Decision'
@@ -8032,7 +8036,7 @@ BEGIN
                                 'decision', ckp._decision(v_same.iri), 'agreement', ckp._agreement(v_same.iri));
     ELSIF v_same.kernel <> v_proj
           OR (SELECT w.voice FROM ckp._voice(v_same.body->>(C||'createdBy'), v_proj) w) IS DISTINCT FROM v_voice THEN
-      v_res := ckp._answer_decision(v_same.iri, 'approve', NULL);
+      v_res := ckp._answer_decision(v_same.iri, 'approve', NULL, NULLIF(btrim(p_payload->>'client'), ''));
       RETURN v_res || jsonb_build_object('id', v_same.iri)
              || CASE WHEN v_res->>'ok' = 'true' THEN '{"already": true}'::jsonb ELSE '{}'::jsonb END;
     ELSIF v_same.state = 'settled' AND array_position(STRENGTH, v_basis) > array_position(STRENGTH, v_same.basis) THEN
@@ -8135,7 +8139,8 @@ BEGIN
     C||'workingRule', CASE WHEN v_standing THEN true END,
     C||'threadId',   NULLIF(btrim(p_payload->>'thread'), ''),
     C||'threadName', NULLIF(btrim(p_payload->>'threadName'), ''),
-    C||'threadTool', NULLIF(btrim(p_payload->>'tool'), ''))));
+    C||'threadTool', NULLIF(btrim(p_payload->>'tool'), ''),
+    C||'client',     NULLIF(btrim(p_payload->>'client'), ''))));
   PERFORM set_config('ckp.governed_act', '', true);
   PERFORM ckp._keep_quote(v_id, v_quote);
   IF v_draft.iri IS NOT NULL THEN
@@ -8157,7 +8162,7 @@ $function$
 
 -- An answer to a decision. On a waiting one it is a vote like any other. On a settled one
 -- the kernel's person can still confirm it or end it; everyone else replaces it.
-CREATE OR REPLACE FUNCTION ckp._answer_decision(p_iri text, p_value text, p_reason text)
+CREATE OR REPLACE FUNCTION ckp._answer_decision(p_iri text, p_value text, p_reason text, p_client text)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -8205,7 +8210,7 @@ BEGIN
     IF v_a IS NOT NULL THEN RETURN v_a; END IF;
   END IF;
 
-  v_vid := ckp._cast_vote(p_iri, p_value, p_reason);
+  v_vid := ckp._cast_vote(p_iri, p_value, p_reason, p_client);
   IF v_state = 'settled' THEN
     PERFORM ckp._move_decision(p_iri, CASE p_value WHEN 'approve' THEN jsonb_build_object(C||'basis', 'user-confirmed')
                                                    ELSE jsonb_build_object(C||'decisionState', 'rejected') END);
@@ -8681,7 +8686,7 @@ BEGIN
   -- everyone needed has approved and that can never land would only be litter.
   BEGIN
     PERFORM ckp.seal(v_pid, v_body);
-    PERFORM ckp._cast_vote('ckp://Proposal#'||v_pid, 'approve');
+    PERFORM ckp._cast_vote('ckp://Proposal#'||v_pid, 'approve', NULL, NULLIF(btrim(p_payload->>'client'), ''));
     v_res := ckp._settle('ckp://Proposal#'||v_pid);
     IF v_res->>'state' = 'pending' AND v_res->>'ok' = 'true' THEN
       -- somebody else has to agree first: make sure there is something to agree to
@@ -11090,6 +11095,7 @@ DECLARE
   -- the declared name got invalid_vote_value. Accept both.
   v_value     text := COALESCE(p_payload->>'value', p_payload->>'voteValue');
   v_reason    text := NULLIF(btrim(p_payload->>'reason'), '');
+  v_client    text := NULLIF(btrim(p_payload->>'client'), '');
   v_prop      jsonb;
   v_quorum    int;
   v_approvals int;
@@ -11113,7 +11119,7 @@ BEGIN
     IF NOT ckp._role_permits(substring(v_prop->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/'), ckp._me(), 'vote') THEN
       RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'role_required', 'action', 'vote');
     END IF;
-    RETURN ckp._answer_decision(v_about, v_value, v_reason);
+    RETURN ckp._answer_decision(v_about, v_value, v_reason, v_client);
   END IF;
 
   -- 2. the Proposal must exist and still be pending.
@@ -11156,7 +11162,7 @@ BEGIN
   END IF;
 
   -- 4. seal the Vote (sealed by the session identity — a human approval is indistinguishable).
-  v_vid := ckp._cast_vote(v_about, v_value, v_reason);
+  v_vid := ckp._cast_vote(v_about, v_value, v_reason, v_client);
 
   -- 0.5.2 — a kernel with a rule: this voice may be the one that settles it.
   IF ckp._agreement(v_about) IS NOT NULL THEN
