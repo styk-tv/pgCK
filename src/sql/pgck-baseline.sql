@@ -335,6 +335,10 @@ CREATE INDEX IF NOT EXISTS instances_shared_idx ON ckp.instances
   USING gin ((body->'https://conceptkernel.org/ontology/v3.11/core#sharedWith'))
   WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision';
 
+-- 0.5.6 — the ledger is asked which record came first, and by whom a record was proved.
+CREATE INDEX IF NOT EXISTS ledger_instance_idx ON ckp.ledger (instance_id, seq);
+CREATE INDEX IF NOT EXISTS proof_about_idx ON ckp.proof (about);
+
 CREATE INDEX ckp_outbox_seq_idx ON ckp.outbox USING btree (seq);
 CREATE INDEX dictionary_v_idx ON ckp.dictionary USING btree (v);
 
@@ -2782,6 +2786,7 @@ DECLARE
   -- from a caller field.
   v_seg      text := (regexp_match(COALESCE(p_prop->>(C||'producedBy'),''), '^urn:ckp:([^/]+)/kernel'))[1];
   v_shape    text;
+  v_shared   text := '';
 BEGIN
   IF v_op = 'add_property' THEN
     v_class := v_detail->>'targetClass';
@@ -2820,6 +2825,11 @@ BEGIN
       RAISE EXCEPTION 'add_class: detail.class is required and names the new class'; END IF;
     IF v_class !~ v_iri_re THEN
       RAISE EXCEPTION 'add_class: class must be an IRI, got %', v_class; END IF;
+    -- 0.5.6: every workspace may update its records, not only the one that made them
+    IF v_detail->>'shared' = 'true' THEN
+      v_shared := chr(10)||'<'||v_class||'> <'||C||'sharedRecords> true .';
+    ELSIF v_detail->>'shared' IS NOT NULL THEN
+      RAISE EXCEPTION 'add_class: shared can only be true. Without it the records of a type are changed by the workspace that made them'; END IF;
     -- detail.properties[] WAS ACCEPTED AND SILENTLY DROPPED. The op emitted one
     -- quad (<class> a owl:Class) and reported graph_changed:true, so a caller
     -- who declared constraints got a class carrying none and no complaint --
@@ -2864,7 +2874,7 @@ BEGIN
       -- so until a shape targets it an instance of this type validates
       -- VACUOUSLY. That window is a doctrine question, not a projector bug.
       RETURN '@prefix owl: <http://www.w3.org/2002/07/owl#> .'||chr(10)||
-             '<'||v_class||'> a owl:Class .';
+             '<'||v_class||'> a owl:Class .'||v_shared;
     END IF;
     -- 0.4.71 — A SHAPE CAN BE LOCKED AND ENFORCED: detail.closed = true emits
     -- sh:closed with sh:ignoredProperties, so an undeclared key REFUSES at the
@@ -2880,7 +2890,7 @@ BEGIN
       v_fs := ' <http://www.w3.org/1999/02/22-rdf-syntax-ns#type>'
             ||' <'||C||'createdBy> <'||C||'producedBy> <'||C||'sealedAtEpoch>'
             ||' <'||C||'conformsToShape> <'||C||'participant>'
-            ||' <'||C||'onBehalfOf> <'||C||'session>'
+            ||' <'||C||'onBehalfOf> <'||C||'session> <'||C||'changedBy>'
             ||' <urn:ckp:board/created_at> <urn:ckp:board/created_by>';
       IF jsonb_typeof(v_detail->'ignoredProperties') = 'array' THEN
         FOR v_path IN SELECT jsonb_array_elements_text(v_detail->'ignoredProperties') LOOP
@@ -2895,7 +2905,7 @@ BEGIN
            '@prefix sh: <http://www.w3.org/ns/shacl#> .'||chr(10)||
            '<'||v_class||'> a owl:Class .'||chr(10)||
            '<'||v_shape||'> a sh:NodeShape ; sh:targetClass <'||v_class||'>'||v_ts||' .'||chr(10)||
-           v_ttl;
+           v_ttl||v_shared;
 
   ELSIF v_op = 'set_transition_map' THEN
     v_class := v_detail->>'targetClass';
@@ -3054,7 +3064,7 @@ DECLARE
 BEGIN
   IF p_subj IS NULL OR p_stamps IS NULL OR p_stamps = '{}'::jsonb THEN RETURN ''; END IF;
 
-  -- onBehalfOf and session are left out on purpose. Classes that were closed before these
+  -- onBehalfOf, session and changedBy are left out on purpose. Classes that were closed before these
   -- stamps existed do not list them, and would refuse every record that carries one.
   IF p_stamps ? (N||'producedBy') THEN
     v_ttl := v_ttl || '<'||p_subj||'> <'||N||'producedBy> <'||(p_stamps->>(N||'producedBy'))||'> .'||chr(10);
@@ -3279,6 +3289,23 @@ BEGIN
     RETURN 'urn:ckp:instance:' || p_ref;
   END IF;
   RETURN NULL;   -- unknown bare id: unresolvable; caller decides (reach -> [], link -> no quad).
+END;
+$function$
+;
+
+-- A record pgCK writes itself while it carries out an agreed change or its own clock. Whoever
+-- cast the last vote is not asked whether an older version of it is theirs.
+CREATE OR REPLACE FUNCTION ckp._seal_own(p_id text, p_body jsonb)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE v_was text := COALESCE(current_setting('ckp.governed_act', true), '');
+BEGIN
+  PERFORM set_config('ckp.governed_act', 'on', true);
+  PERFORM ckp.seal(p_id, p_body);
+  PERFORM set_config('ckp.governed_act', v_was, true);
 END;
 $function$
 ;
@@ -3828,7 +3855,8 @@ BEGIN
   END;
 
   -- META-FENCE — admit ontology-meta predicates (rdf/rdfs/owl/sh) PLUS the three sealed
-  -- governance transition predicates (allowsTransition/fromState/toState). Every other
+  -- governance transition predicates (allowsTransition/fromState/toState) and the mark of a
+  -- type whose records everybody may update (sharedRecords). Every other
   -- predicate (instance data, foreign triples) is fence-rejected. The op TTL is pgCK-built
   -- and field-validated; this fence is the defence-in-depth backstop.
   SELECT jsonb_agg(DISTINCT j->>'p') INTO v_forbidden
@@ -3840,8 +3868,9 @@ BEGIN
            && !STRSTARTS(STR(?p), "http://www.w3.org/ns/shacl#")
            && STR(?p) != "%sallowsTransition"
            && STR(?p) != "%sfromState"
-           && STR(?p) != "%stoState" ) }
-  $q$, v_scratch_iri, C, C, C)) j;
+           && STR(?p) != "%stoState"
+           && STR(?p) != "%ssharedRecords" ) }
+  $q$, v_scratch_iri, C, C, C, C)) j;
   IF v_forbidden IS NOT NULL THEN
     PERFORM pgrdf.clear_graph(v_scratch);
     RETURN jsonb_build_object('ok', false, 'error', 'fence_violation', 'sqlstate', '42501', 'forbidden_predicates', v_forbidden);
@@ -5285,7 +5314,7 @@ BEGIN
        AND i.body->>(C||'about') IS NOT NULL
      GROUP BY 1 ORDER BY 1
   LOOP
-    PERFORM ckp.seal('score-'||md5(v_proj||r.about)||'-'||COALESCE(v_epoch_before,0), jsonb_build_object(
+    PERFORM ckp._seal_own('score-'||md5(v_proj||r.about)||'-'||COALESCE(v_epoch_before,0), jsonb_build_object(
       'type', C||'Score', '@id', 'ckp://Score#'||md5(v_proj||r.about)||'-'||COALESCE(v_epoch_before,0),
       C||'about', r.about,
       C||'scoreValue', to_jsonb(r.score),
@@ -5749,7 +5778,7 @@ $ttl$, v_base, ckp._ttl_string(v_label), v_pid,
                     WHERE (body->>'type' = C||'Epoch' AND body->>'@id' = v_base||'/epoch/0')
                        OR (body->>'type' = C||'Materialization' AND body->>(C||'producesEpoch') = v_base||'/epoch/0')
                     ORDER BY ts_created LOOP
-        PERFORM ckp.seal(v_row.id, v_row.body || CASE WHEN v_row.body->>'type' = C||'Epoch'
+        PERFORM ckp._seal_own(v_row.id, v_row.body || CASE WHEN v_row.body->>'type' = C||'Epoch'
           THEN jsonb_build_object(C||'surfaceDigest', v_surf, C||'structuralDigest', ckp._structural_digest(v_comp))
           ELSE jsonb_build_object(C||'surfaceDigest', v_surf, C||'sourceDigest', v_src) END);
       END LOOP;
@@ -6112,6 +6141,7 @@ BEGIN
     BEGIN
       SELECT body INTO cur FROM ckp.instances WHERE id=tid;
       IF cur IS NULL THEN res := jsonb_build_object('ok',false,'error','instance not found');
+      ELSIF ckp._record_refusal(tid, cur, ckp._me()) IS NOT NULL THEN res := ckp._record_refusal(tid, cur, ckp._me());
       ELSE
         cur := cur - 'participant';
         -- Apply EVERY patchable task field the caller sent (closed allow-list = the task
@@ -6399,6 +6429,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('no_orbit_declared',          '42704', 'the kernel declares no orbitPeriodSeconds/orbitAnchor — no orbit is a real answer, not a zero; declare the law through propose→vote→apply'),
   -- 0.4.113 — the two the delegate seam can answer, registered with the code that returns them.
   ('workspace_name_taken',       '55000', 'another repo already uses this workspace name; the reply''s `use` is a free one. Connect again under it'),
+  ('not_your_record',            '42501', 'a record is changed by the workspace that made it or by its person, unless its type says that everybody may (add_class with shared: true)'),
   ('governed_record',            '42501', 'kernels, projects, votes, proposals and decisions change only through the verbs that govern them'),
   ('invalid_agreement',          '22023', 'ckp:agreement is one of bot, bot+bot, bot+human, human'),
   ('topic_decided',              '55000', 'this topic already has a decision, in the reply''s `current`. Agree with it, or replace it by naming its id in `replaces`'),
@@ -7253,7 +7284,7 @@ BEGIN
            (SELECT x.body->>(C||'client') FROM ckp.instances x WHERE x.id = i.id) AS client
       FROM ckp._said(p_about) i
       CROSS JOIN LATERAL ckp._voice(i.by, v_project) w
-     ORDER BY w.voice, i.ts DESC, i.id DESC)
+     ORDER BY w.voice, i.nth DESC)
   SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('voice', voice, 'by', by, 'client', client)) ORDER BY voice)
                   FILTER (WHERE yes), '[]'::jsonb),
          COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('voice', voice, 'by', by, 'client', client, 'reason', reason)) ORDER BY voice)
@@ -7276,7 +7307,7 @@ BEGIN
   v_wait := v_wait || v_open;   -- 0.5.4: whatever the kernel's own rule is
   -- 0.5.5: a kernel leaves its owner only with that owner's own yes
   IF v_owner IS NOT NULL
-     AND (SELECT s.yes FROM ckp._said(p_about) s WHERE s.by = v_owner ORDER BY s.ts DESC, s.id DESC LIMIT 1) IS NOT TRUE THEN
+     AND (SELECT s.yes FROM ckp._said(p_about) s WHERE s.by = v_owner ORDER BY s.nth DESC LIMIT 1) IS NOT TRUE THEN
     IF NOT ckp._is_person(v_owner) THEN v_wait := v_wait || 'owner'::text;
     ELSIF NOT ('person' = ANY(v_wait)) THEN v_wait := v_wait || 'person'::text; END IF;
   END IF;
@@ -7455,6 +7486,69 @@ END;
 $function$
 ;
 
+-- 0.5.6 — A RECORD BELONGS TO THE WORKSPACE THAT MADE IT. Whoever updated a record used to
+-- become its creator, and anyone at the door could. Which workspace made it is read from the
+-- kernel the record was made in, so a kernel that was handed on keeps its records.
+CREATE OR REPLACE FUNCTION ckp._record_kernel(p_body jsonb)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT substring(p_body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' from '^urn:ckp:([^/]+)/kernel/ck$');
+$function$
+;
+
+-- Does this type say that every workspace may update its records? The law, an adopted module or
+-- the project itself declares it on the type.
+CREATE OR REPLACE FUNCTION ckp._shared_type(p_type text, p_project text)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE v_g text;
+BEGIN
+  IF p_type IS NULL OR p_type !~ '^[A-Za-z][A-Za-z0-9+.:#/_-]*$' THEN RETURN false; END IF;
+  FOR v_g IN SELECT 'urn:ckp:core' UNION SELECT 'urn:ckp:'||p_project||'/kernel/ck' UNION SELECT unnest(ckp._adopted_graphs(p_project)) LOOP
+    IF (SELECT COALESCE(j->>'_ask', j->>'boolean') FROM pgrdf.sparql(format(
+          'PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#> ASK WHERE { GRAPH <%s> { <%s> ckp:sharedRecords true } }',
+          v_g, p_type)) j LIMIT 1) = 'true' THEN RETURN true; END IF;
+  END LOOP;
+  RETURN false;
+END;
+$function$
+;
+
+-- NULL when this participant may write over the record, otherwise the refusal.
+CREATE OR REPLACE FUNCTION ckp._record_refusal(p_id text, p_body jsonb, p_participant text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C         text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_creator text := p_body->>(C||'createdBy');
+  -- the record of a kernel or of its project belongs to that kernel, whoever wrote it
+  v_kernel  text := COALESCE(CASE p_body->>'type'
+                      WHEN C||'Kernel'  THEN substring(p_body->>'@id' from '^urn:ckp:([a-z0-9-]+)/kernel$')
+                      WHEN C||'Project' THEN substring(p_body->>'@id' from '^urn:ckp:project:([a-z0-9-]+)$') END,
+                      ckp._record_kernel(p_body));
+BEGIN
+  IF current_setting('ckp.governed_act', true) = 'on'   -- its verb has already asked who may
+     OR v_kernel IS NULL OR (v_creator IS NULL AND ckp._kernel_owner(v_kernel) IS NULL)   -- it says nobody's name
+     OR v_creator = p_participant
+     OR EXISTS (SELECT 1 FROM ckp._voice(p_participant, v_kernel) w WHERE w.role IN ('own-bot', 'person'))
+     OR ckp._shared_type(p_body->>'type', v_kernel) THEN RETURN NULL; END IF;
+  RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_record',
+    'id', p_id, 'kernel', v_kernel, 'type', p_body->>'type',
+    'hint', format('this record belongs to %s. Ask that workspace to change it, or make a record of your own that refers to it. '
+                   'A type whose records everybody may update says so itself: add_class with detail.shared = true', v_kernel));
+END;
+$function$
+;
+
 -- 0.5.3 — WORKSPACE MEMORY. A decision is one sealed record in the workspace's own kernel,
 -- agreed by the same rule and the same votes as every other change to it.
 CREATE OR REPLACE FUNCTION ckp._law_declares_decisions()
@@ -7474,19 +7568,31 @@ END;
 $function$
 ;
 
--- Everything said about a proposal or a decision, oldest answers included. Making a decision
--- is saying yes to it.
-CREATE OR REPLACE FUNCTION ckp._said(p_about text)
- RETURNS TABLE(by text, yes boolean, reason text, ts timestamp with time zone, id text)
+-- 0.5.6 — WHAT CAME FIRST is said by the ledger: the number a record got when it was first
+-- sealed. A clock can step back, and then an old answer looked like the latest one.
+CREATE OR REPLACE FUNCTION ckp._nth(p_id text)
+ RETURNS bigint
  LANGUAGE sql
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-  SELECT i.body->>(C||'createdBy'), i.body->>(C||'voteValue') = 'approve', i.body->>(C||'reason'), i.ts_created, i.id
+  SELECT COALESCE((SELECT l.seq FROM ckp.ledger l WHERE l.instance_id = p_id ORDER BY l.seq LIMIT 1), 0);
+$function$
+;
+
+-- Everything said about a proposal or a decision, oldest answers included. Making a decision
+-- is saying yes to it.
+CREATE OR REPLACE FUNCTION ckp._said(p_about text)
+ RETURNS TABLE(by text, yes boolean, reason text, nth bigint, id text)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT i.body->>(C||'createdBy'), i.body->>(C||'voteValue') = 'approve', i.body->>(C||'reason'), ckp._nth(i.id), i.id
     FROM ckp.instances i, (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
    WHERE i.body->>'type' = C||'Vote' AND i.body->>(C||'about') = p_about
   UNION ALL
-  SELECT i.body->>(C||'createdBy'), true, NULL, i.ts_created, i.id
+  SELECT i.body->>(C||'createdBy'), true, NULL, ckp._nth(i.id), i.id
     FROM ckp.instances i, (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
    WHERE i.body->>'type' = C||'Decision' AND i.body->>'@id' = p_about;
 $function$
@@ -7519,7 +7625,7 @@ AS $function$
   SELECT COALESCE(bool_and(l.yes) FILTER (WHERE l.role = 'person'), bool_and(l.yes) FILTER (WHERE l.role = 'own-bot'))
     FROM (SELECT DISTINCT ON (w.voice) w.role, s.yes
             FROM ckp._said(p_about) s CROSS JOIN LATERAL ckp._voice(s.by, p_workspace) w
-           ORDER BY w.voice, s.ts DESC, s.id DESC) l;
+           ORDER BY w.voice, s.nth DESC) l;
 $function$
 ;
 
@@ -7528,7 +7634,7 @@ $function$
 -- another one's only once it is settled.
 CREATE OR REPLACE FUNCTION ckp._claims_of(p_project text)
  RETURNS TABLE(iri text, id text, ts timestamp with time zone, state text, topic text, words text,
-               basis text, kernel text, circle text[], held boolean, body jsonb)
+               basis text, kernel text, circle text[], held boolean, body jsonb, nth bigint)
  LANGUAGE sql
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
@@ -7536,7 +7642,7 @@ AS $function$
   SELECT i.body->>'@id', i.id, i.ts_created, i.body->>(C||'decisionState'), i.body->>(C||'topic'),
          i.body->>'http://www.w3.org/2000/01/rdf-schema#label', i.body->>(C||'basis'), o.kernel, ckp._circle(i.body),
          i.body->>(C||'decisionState') = 'settled' OR (o.kernel = p_project AND i.body->>(C||'decisionState') = 'waiting'),
-         i.body
+         i.body, ckp._nth(i.id)
     FROM (SELECT x.id, x.body, x.ts_created FROM ckp.instances x
            WHERE x.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision'
              AND x.body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' = 'urn:ckp:'||p_project||'/kernel/ck'
@@ -7941,7 +8047,7 @@ BEGIN
      AND NOT (d.iri IS NOT DISTINCT FROM v_draft.iri
               AND NOT (d.circle @> v_with AND d.circle <@ v_with
                        AND COALESCE(v_standing, false) = (COALESCE(d.body->>(C||'workingRule'), 'false') = 'true')))
-   ORDER BY d.state DESC, d.kernel = v_proj DESC, d.ts DESC LIMIT 1;
+   ORDER BY d.state DESC, d.kernel = v_proj DESC, d.nth DESC LIMIT 1;
   IF v_same.iri IS NOT NULL THEN
     IF v_same.kernel = v_proj AND v_same.state = 'settled'
        AND (NOT v_with <@ v_same.circle OR v_standing <> (COALESCE(v_same.body->>(C||'workingRule'), 'false') = 'true')) THEN
@@ -8014,7 +8120,7 @@ BEGIN
   SELECT d.iri INTO v_current FROM ckp._claims_of(v_proj) d
    WHERE d.topic = v_topic AND d.iri IS DISTINCT FROM v_old.iri AND d.iri IS DISTINCT FROM v_draft.iri
      AND (d.held OR (d.state = 'waiting' AND ckp._answer_of(d.iri, v_proj)))
-   ORDER BY d.state DESC, d.ts DESC LIMIT 1;   -- a waiting one first: that is the open question
+   ORDER BY d.state DESC, d.nth DESC LIMIT 1;   -- a waiting one first: that is the open question
   IF v_current IS NOT NULL THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'topic_decided',
       'topic', v_topic, 'current', ckp._decision(v_current), 'agreement', ckp._agreement(v_current))
@@ -8199,7 +8305,7 @@ BEGIN
   END IF;
   WITH reads AS MATERIALIZED (SELECT DISTINCT d.kernel, ckp._reads_quotes(d.kernel) AS ok FROM ckp._claims_of(v_proj) d WHERE v_words IS NOT NULL),
   hit AS (
-    SELECT d.iri, d.ts, d.id FROM ckp._claims_of(v_proj) d
+    SELECT d.iri, d.nth FROM ckp._claims_of(v_proj) d
      WHERE d.state = ANY (CASE WHEN v_state = 'all' THEN STATES
              WHEN v_state IS NULL THEN ARRAY['waiting', 'settled'] ELSE ARRAY[v_state] END)
        AND (v_topic IS NULL OR d.topic = v_topic)
@@ -8207,9 +8313,9 @@ BEGIN
              d.topic, d.words, d.body->>(C||'reason'),
              CASE WHEN (SELECT r.ok FROM reads r WHERE r.kernel = d.kernel)
                   THEN COALESCE((SELECT q.quote FROM ckp.quotes q WHERE q.decision = d.id), d.body->>(C||'quote')) END))) = 0))),
-  page AS (SELECT * FROM hit ORDER BY ts DESC, id DESC LIMIT v_limit)
+  page AS (SELECT * FROM hit ORDER BY nth DESC LIMIT v_limit)
   SELECT (SELECT count(*) FROM hit),
-         COALESCE(jsonb_agg(ckp._decision(iri, v_proj) ORDER BY ts DESC, id DESC), '[]'::jsonb)
+         COALESCE(jsonb_agg(ckp._decision(iri, v_proj) ORDER BY nth DESC), '[]'::jsonb)
     INTO v_total, v_rows FROM page;
   RETURN jsonb_build_object('ok', true, 'kernel', v_proj, 'counts', v_counts, 'decisions', v_rows,
                             'more', v_total - jsonb_array_length(v_rows));
@@ -8232,18 +8338,18 @@ AS $function$
     SELECT * FROM open WHERE a->'waitingFor' ? 'person'
        AND (cardinality(circle) = 0 OR a->>'state' <> 'contested' OR a->>'rule' IN ('human', 'bot+human')
             OR COALESCE((body->>'https://conceptkernel.org/ontology/v3.11/core#needsPerson')::boolean, false))),
-  topics AS (SELECT topic, max(ts) AS ts, max(id) AS id FROM d WHERE state = 'settled' GROUP BY topic),
+  topics AS (SELECT topic, max(nth) AS nth FROM d WHERE state = 'settled' GROUP BY topic),
   concern AS (
-    SELECT 1 AS rank, o.ts, jsonb_build_object('kind', 'waits-for-you', 'from', o.kernel, 'id', o.iri, 'topic', o.topic,
+    SELECT 1 AS rank, o.nth, jsonb_build_object('kind', 'waits-for-you', 'from', o.kernel, 'id', o.iri, 'topic', o.topic,
              'decision', o.words, 'reason', o.body->>'https://conceptkernel.org/ontology/v3.11/core#reason') AS body
       FROM open o WHERE o.kernel <> p_project AND ckp._answer_of(o.iri, p_project) IS NULL
     UNION ALL
-    SELECT 2, o.ts, jsonb_strip_nulls(jsonb_build_object('kind', 'contested', 'id', o.iri, 'topic', o.topic, 'decision', o.words,
+    SELECT 2, o.nth, jsonb_strip_nulls(jsonb_build_object('kind', 'contested', 'id', o.iri, 'topic', o.topic, 'decision', o.words,
              'by', (SELECT jsonb_agg(regexp_replace(n->>'voice', '^kernel:', '')) FROM jsonb_array_elements(o.a->'rejectedBy') n),
              'reason', (SELECT string_agg(n->>'reason', ' · ') FROM jsonb_array_elements(o.a->'rejectedBy') n)))
       FROM open o WHERE o.kernel = p_project AND cardinality(o.circle) > 0 AND o.a->>'state' = 'contested'
     UNION ALL
-    SELECT 3, GREATEST(h.ts, i.ts_created), jsonb_build_object('kind', 'differs', 'topic', h.topic,
+    SELECT 3, GREATEST(h.nth, ckp._nth(i.id)), jsonb_build_object('kind', 'differs', 'topic', h.topic,
              'here',  jsonb_build_object('id', h.iri, 'decision', h.words, 'state', h.state),
              'there', jsonb_build_object('from', x.workspace, 'id', x.there,
                         'decision', i.body->>'http://www.w3.org/2000/01/rdf-schema#label',
@@ -8255,18 +8361,18 @@ AS $function$
     'settled', (SELECT count(*) FROM d WHERE state = 'settled'),
     'waiting', (SELECT count(*) FROM d WHERE state = 'waiting'),
     'rules', COALESCE((SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('id', iri, 'topic', topic, 'decision', words,
-                'basis', basis, 'from', NULLIF(kernel, p_project))) ORDER BY ts, id)
+                'basis', basis, 'from', NULLIF(kernel, p_project))) ORDER BY nth)
                 FROM d WHERE state = 'settled'
                  AND body->>'https://conceptkernel.org/ontology/v3.11/core#workingRule' = 'true'), '[]'::jsonb),
-    'latest', COALESCE((SELECT jsonb_agg(ckp._decision(iri, p_project) - 'reason' - 'quote' ORDER BY ts DESC, id DESC)
-                FROM (SELECT * FROM d WHERE state = 'settled' ORDER BY ts DESC, id DESC LIMIT 3) x), '[]'::jsonb),
-    'needsYou', COALESCE((SELECT jsonb_agg(ckp._decision(iri, p_project) - 'quote' ORDER BY ts DESC, id DESC)
-                FROM (SELECT * FROM person ORDER BY ts DESC, id DESC LIMIT 3) x), '[]'::jsonb),
-    'topics', COALESCE((SELECT jsonb_agg(topic ORDER BY ts DESC, id DESC)
-                FROM (SELECT * FROM topics ORDER BY ts DESC, id DESC LIMIT 60) x), '[]'::jsonb),
+    'latest', COALESCE((SELECT jsonb_agg(ckp._decision(iri, p_project) - 'reason' - 'quote' ORDER BY nth DESC)
+                FROM (SELECT * FROM d WHERE state = 'settled' ORDER BY nth DESC LIMIT 3) x), '[]'::jsonb),
+    'needsYou', COALESCE((SELECT jsonb_agg(ckp._decision(iri, p_project) - 'quote' ORDER BY nth DESC)
+                FROM (SELECT * FROM person ORDER BY nth DESC LIMIT 3) x), '[]'::jsonb),
+    'topics', COALESCE((SELECT jsonb_agg(topic ORDER BY nth DESC)
+                FROM (SELECT * FROM topics ORDER BY nth DESC LIMIT 60) x), '[]'::jsonb),
     'moreTopics', (SELECT GREATEST(count(*) - 60, 0) FROM topics),
-    'concerns', COALESCE((SELECT jsonb_agg(body ORDER BY rank, ts DESC)
-                FROM (SELECT * FROM concern ORDER BY rank, ts DESC LIMIT 3) x), '[]'::jsonb),
+    'concerns', COALESCE((SELECT jsonb_agg(body ORDER BY rank, nth DESC)
+                FROM (SELECT * FROM concern ORDER BY rank, nth DESC LIMIT 3) x), '[]'::jsonb),
     'moreConcerns', (SELECT GREATEST(count(*) - 3, 0) FROM concern));
 $function$
 ;
@@ -8948,7 +9054,7 @@ BEGIN
   -- the ROOT's vocabulary ('derived' — the shape's closed set); the registry's
   -- plane column stays routing truth. A refusal here fails the apply loudly —
   -- a capability that cannot declare itself does not go live half-made.
-  PERFORM ckp.seal('aff-'||p_project||'-'||replace(v_verb,'.','-'), jsonb_build_object(
+  PERFORM ckp._seal_own('aff-'||p_project||'-'||replace(v_verb,'.','-'), jsonb_build_object(
     'type', 'https://conceptkernel.org/ontology/v3.11/core#Affordance',
     '@id',  'ckp://Affordance#'||p_project||'.'||v_verb,
     'https://conceptkernel.org/ontology/v3.11/core#inTopic',
@@ -9115,7 +9221,7 @@ BEGIN
   -- DECLARE: the same act, the same id form the query registrar and the backfill
   -- use (ckp://Affordance#<kernel>.<verb>), so a harness that resolves the routed
   -- row by @id finds exactly one. A refusal here fails the apply loudly.
-  PERFORM ckp.seal('aff-'||p_project||'-'||replace(v_verb,'.','-'), jsonb_build_object(
+  PERFORM ckp._seal_own('aff-'||p_project||'-'||replace(v_verb,'.','-'), jsonb_build_object(
     'type', C||'Affordance',
     '@id',  'ckp://Affordance#'||p_project||'.'||v_verb,
     C||'inTopic',   v_in,
@@ -9182,7 +9288,7 @@ BEGIN
   -- the ROOT's vocabulary ('derived' — the shape's closed set); the registry's
   -- plane column stays routing truth. A refusal here fails the apply loudly —
   -- a capability that cannot declare itself does not go live half-made.
-  PERFORM ckp.seal('aff-'||p_project||'-'||replace(v_verb,'.','-'), jsonb_build_object(
+  PERFORM ckp._seal_own('aff-'||p_project||'-'||replace(v_verb,'.','-'), jsonb_build_object(
     'type', 'https://conceptkernel.org/ontology/v3.11/core#Affordance',
     '@id',  'ckp://Affordance#'||p_project||'.'||v_verb,
     'https://conceptkernel.org/ontology/v3.11/core#inTopic',
@@ -9655,7 +9761,9 @@ BEGIN
             ELSE format('kernel %s has the rule %s, so its person retires it', v_kernel, v_rule) END);
       END IF;
     END IF;
-    IF v_kernel IS NOT NULL THEN PERFORM set_config('ckp.governed_act', 'on', true); END IF;
+    IF v_kernel IS NOT NULL THEN PERFORM set_config('ckp.governed_act', 'on', true);
+    ELSIF ckp._record_refusal(v_id, v_body, ckp._me()) IS NOT NULL THEN
+      RETURN ckp._record_refusal(v_id, v_body, ckp._me()); END IF;
     IF v_type = C||'Decision' THEN
       -- it stays in the memory it belongs to, wherever it was withdrawn from
       PERFORM set_config('ckp.project', v_kernel, true);
@@ -9889,7 +9997,8 @@ BEGIN
     -- distinction the property exists to carry. Absence is the signal, so a
     -- stripped claim leaves exactly the honest state: acted directly.
     N||'onBehalfOf',
-    N||'session'
+    N||'session',
+    N||'changedBy'
   ];
 
   -- 0.4.107 (C-6) — MEMBERSHIPS ARE OWNER-SETTABLE. A Membership is the
@@ -9918,6 +10027,20 @@ BEGIN
 
   -- 0.5.2 — what governs a kernel is written only by the verbs that govern it.
   PERFORM ckp._protect_governed(p_instance_id, p_body);
+  -- 0.5.6 — and a record only by the workspace that made it, or by everybody when its type says
+  -- so. It stays in the kernel it was made in, and that kernel's shapes judge it.
+  IF current_setting('ckp.governed_act', true) IS DISTINCT FROM 'on' THEN
+    DECLARE v_old jsonb; v_no jsonb;
+    BEGIN
+      SELECT i.body INTO v_old FROM ckp.instances i WHERE i.id = p_instance_id;
+      IF v_old IS NOT NULL THEN
+        v_no := ckp._record_refusal(p_instance_id, v_old, v_participant);
+        IF v_no IS NOT NULL THEN
+          RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'ckp.seal: not_your_record — '||(v_no->>'hint'); END IF;
+        v_project := COALESCE(ckp._record_kernel(v_old), v_project);
+      END IF;
+    END;
+  END IF;
 
   -- 1. VALIDATE the payload against the COMPOSED shapes graph (P0-B, pgCK#25).
   --
@@ -9968,22 +10091,30 @@ BEGIN
     -- stored body in step 2 are two renderings of this single value, so the
     -- gate and the store cannot disagree about what was stamped.
     v_stamps := ckp._derived_stamps(p_instance_id, v_type, v_project, v_participant, v_comp);
-    -- 0.5.2: the verbs that govern a record move its state, they do not become its author.
-    -- Approving a proposal used to make the approver its createdBy. Who retired a record is
-    -- still recorded, because retiring is an act of its own.
-    IF current_setting('ckp.governed_act', true) = 'on' THEN
-      DECLARE v_old jsonb;
-      BEGIN
-        SELECT body INTO v_old FROM ckp.instances WHERE id = p_instance_id AND body->>'type' = v_type;
-        IF v_old ? (N||'createdBy') AND v_old->(N||'retiredAtEpoch') IS NOT DISTINCT FROM p_body->(N||'retiredAtEpoch') THEN
-          v_stamps := (v_stamps - ARRAY[N||'onBehalfOf', N||'session']) || jsonb_strip_nulls(jsonb_build_object(
-            N||'createdBy', v_old->(N||'createdBy'), N||'onBehalfOf', v_old->(N||'onBehalfOf'),
-            N||'session', v_old->(N||'session')));
-          p_body := p_body || jsonb_strip_nulls(jsonb_build_object(N||'participant', v_old->(N||'participant')));
-        END IF;
-      END;
-    END IF;
-    v_cand := ckp._body_to_ttl(p_body, p_instance_id, v_comp)
+    -- 0.5.6: A RECORD KEEPS ITS CREATOR. Neither the verbs that govern a record nor anyone who
+    -- updates it become its author. `changedBy` names who wrote it last when that is somebody
+    -- else: an update, or a retirement. An answer that moves a proposal or a decision is no
+    -- change by that person, the votes say who answered.
+    DECLARE
+      v_old jsonb;
+      v_by  text;
+    BEGIN
+      SELECT body INTO v_old FROM ckp.instances WHERE id = p_instance_id AND body->>'type' = v_type;
+      IF v_old ? (N||'createdBy') THEN
+        v_by := CASE WHEN COALESCE(current_setting('ckp.governed_act', true), '') = 'on'
+                      AND v_old->(N||'retiredAtEpoch') IS NOT DISTINCT FROM p_body->(N||'retiredAtEpoch')
+                     THEN v_old->>(N||'changedBy') ELSE NULLIF(v_participant, v_old->>(N||'createdBy')) END;
+        v_stamps := (v_stamps - ARRAY[N||'onBehalfOf', N||'session']) || jsonb_strip_nulls(jsonb_build_object(
+          N||'createdBy', v_old->(N||'createdBy'), N||'onBehalfOf', v_old->(N||'onBehalfOf'),
+          N||'session', v_old->(N||'session'), N||'changedBy', v_by));
+        p_body := p_body || jsonb_strip_nulls(jsonb_build_object(N||'participant', v_old->(N||'participant')));
+      END IF;
+    END;
+    -- 0.5.6: what retiring writes is pgCK's own. A type that is closed does not list it, and
+    -- none of its records could be retired.
+    v_cand := ckp._body_to_ttl(CASE WHEN p_body ? (N||'retiredAtEpoch') AND left(v_type, length(N)) <> N
+                                 THEN p_body - (N||'retiredAtEpoch') - CASE WHEN ckp._propmap(v_type, v_project) ? 'reason' THEN '' ELSE N||'reason' END
+                                 ELSE p_body END, p_instance_id, v_comp)
               || ckp._parent_closure_ttl(v_type, p_instance_id, v_comp)
               || ckp._stamps_to_ttl(p_instance_id, v_stamps);
     v_report := ckp.validate_report(v_cand, v_comp);
@@ -10324,6 +10455,8 @@ BEGIN
   IF v_body IS NULL THEN
     RETURN jsonb_build_object('ok', false, 'error', 'unknown_instance', 'sqlstate', '42704', 'id', v_id);
   END IF;
+  IF ckp._record_refusal(v_id, v_body, ckp._me()) IS NOT NULL THEN
+    RETURN ckp._record_refusal(v_id, v_body, ckp._me()); END IF;
   v_type := v_body->>'type';
   v_from := COALESCE(v_body->>(N||'lifecycle_state'), v_body->>'state', v_body->>(C||'lifecycle_state'), 'planned');
 
@@ -10430,6 +10563,10 @@ BEGIN
   -- same way the gate will judge them. Refusing an undeclared patch key earlier,
   -- with the declared set named, is strictly better than sealing it under the
   -- type's namespace and letting the gate refuse the whole body.
+  IF ckp._record_refusal(v_id, v_cur, ckp._me()) IS NOT NULL THEN
+    RETURN ckp._record_refusal(v_id, v_cur, ckp._me()); END IF;
+  -- the kernel the record belongs to says which keys it has
+  v_proj := COALESCE(ckp._record_kernel(v_cur), v_proj);
   v_propmap := ckp._propmap(v_type, v_proj);
   v_shaped := (v_propmap <> '{}'::jsonb);
 

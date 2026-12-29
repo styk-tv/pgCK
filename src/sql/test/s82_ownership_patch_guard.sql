@@ -10,16 +10,16 @@
 -- that sentence a check instead of a hope.
 --
 -- The controls, and why each exists:
---   (a) CONTROL   a NON-OWNER's ownedBy patch is refused BY NAME
---                 (ownership_not_patchable) — not by a shape accident.
+--   (a) CONTROL   a NON-OWNER's ownedBy patch is refused BY NAME (not_your_record since
+--                 0.5.6, and their other patches too) — not by a shape accident.
 --   (b) CONTROL   the OWNER's ownedBy patch is ALSO refused. The rule is
 --                 "server-derived, no transfer path", not "owner-gated" — an
 --                 owner-initiated silent transfer would be an ungoverned
 --                 hand-over with no receipt. The lawful transfer is a governed
 --                 verb that does not exist yet; its absence is the filed
 --                 finding.
---   (c) POSITIVE  an unrelated patch by the same non-owner still lands — the
---                 guard is a gate, not a wall.
+--   (c) POSITIVE  an unrelated patch by the owner still lands — the guard is a
+--                 gate, not a wall.
 --   (d)(e)        a projectKind patch is refused for a stranger and for the owner: it
 --                 would loosen who has to agree without anyone agreeing.
 --   (f) POSITIVE  (E-5) a patch addressed by the stamped @id form lands
@@ -51,10 +51,10 @@ BEGIN
   IF (r->>'ok')::boolean IS TRUE OR v_after <> 'urn:ckp:participant:s82-owner' THEN
     RAISE EXCEPTION 's82 (a) FAIL — a non-owner rewrote ownedBy: %', r;
   END IF;
-  IF r->>'error' IS DISTINCT FROM 'ownership_not_patchable' THEN
+  IF r->>'error' IS DISTINCT FROM 'not_your_record' OR r->>'kernel' IS DISTINCT FROM 's82' THEN
     RAISE EXCEPTION 's82 (a) FAIL — refused, but NOT by the guard (got %). A control that accepts any failure proves nothing', r->>'error';
   END IF;
-  RAISE NOTICE 's82 (a) PASS — non-owner ownedBy patch refused BY NAME (ownership_not_patchable)';
+  RAISE NOTICE 's82 (a) PASS — non-owner ownedBy patch refused BY NAME (not_your_record)';
 
   -- (b) the OWNER is refused too: server-derived means server-derived.
   PERFORM set_config('ckp.requester','s82-owner',true);
@@ -66,13 +66,12 @@ BEGIN
   RAISE NOTICE 's82 (b) PASS — the owner is refused too: a patch is not a handover';
 
   -- (c) the guard is a gate, not a wall: an unrelated patch still lands.
-  PERFORM set_config('ckp.requester','s82-attacker',true);
   r := ckp.update_typed(jsonb_build_object('id','s82-proj',
         'patch', jsonb_build_object('http://www.w3.org/2000/01/rdf-schema#label','s82-relabelled')));
   IF (r->>'ok')::boolean IS NOT TRUE THEN
     RAISE EXCEPTION 's82 (c) FAIL — an unrelated patch was refused (%): the guard over-blocks', r->>'error';
   END IF;
-  RAISE NOTICE 's82 (c) PASS — an unrelated patch by the same party lands: a gate, not a wall';
+  RAISE NOTICE 's82 (c) PASS — an unrelated patch by the owner lands: a gate, not a wall';
 
   -- (d) + (e) the kind of an older project says who has to agree: nobody patches it, its
   -- owner neither. That changes as the rule of the kernel.
@@ -81,7 +80,8 @@ BEGIN
     r := ckp.update_typed(jsonb_build_object('id','s82-proj',
           'patch', jsonb_build_object(C||'projectKind','personal')));
     SELECT body->>(C||'projectKind') INTO v_after FROM ckp.instances WHERE id='s82-proj';
-    IF r->>'error' IS DISTINCT FROM 'kind_not_patchable' OR v_after <> 'shared' OR r->>'hint' NOT LIKE '%set_kernel_policy%' THEN
+    IF v_after <> 'shared' OR (v_who = 's82-attacker' AND r->>'error' IS DISTINCT FROM 'not_your_record')
+       OR (v_who = 's82-owner' AND (r->>'error' IS DISTINCT FROM 'kind_not_patchable' OR r->>'hint' NOT LIKE '%set_kernel_policy%')) THEN
       RAISE EXCEPTION 's82 (d) FAIL — % loosened the rule with a plain patch, or was refused for another reason: %', v_who, r;
     END IF;
   END LOOP;

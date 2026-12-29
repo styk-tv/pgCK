@@ -3,6 +3,32 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.5.6 — in progress
+
+**A record belongs to the workspace that made it**
+
+- `instance.update`, `instance.transition` and `instance.retire` on a record of another workspace are refused with
+  `not_your_record`, which names the `kernel` it belongs to. Its own workspace may change it from every chat, and so
+  may the kernel's person. This also holds after the kernel was handed to a new owner.
+- A type can say that every workspace may update its records: `kernel.propose_change` with `op: add_class` and
+  `detail: {class: urn:ckp:<project>/type/<Name>, shared: true}`, also for a type that exists already. The records
+  stay in the kernel they were made in.
+- Fixed: whoever updated a record became its creator. `createdBy` stays now, and `changedBy` names who wrote it
+  last when that is somebody else. Records that lost their creator before are left as they are: the ledger proves
+  what was written, not by whom.
+- Fixed: a record of a closed type could not be retired.
+
+**What came first is counted, not timed**
+
+- Which vote is the latest, and which decision the newest, goes by the number in the ledger. The computer's clock
+  can step back, and then an older answer could count as the latest one.
+
+**A second door on one computer**
+
+- The containers of `door.yml` are named after the compose project, so a second door can run beside the first:
+  `PGCK_PORT=8788 docker compose -p other -f door.yml up -d --wait`. The normal one is still `pgck-local-*`.
+
+
 ## 0.5.5 — 2026-12-29
 
 **A kernel has an owner who is a person**

@@ -84,6 +84,9 @@ BEGIN
   PERFORM set_config('ckp.requester', 'svc:s81-control', true);
   SELECT body->>'@id' INTO kid FROM ckp.instances
    WHERE body->>'type' = C||'Kernel' ORDER BY ts_created LIMIT 1;
+  -- 0.5.6: a stranger is refused before the keys are read, so speak as whoever made it
+  PERFORM set_config('ckp.requester', COALESCE((SELECT substring(body->>(C||'createdBy') from '^urn:ckp:participant:(.*)$')
+    FROM ckp.instances WHERE body->>'@id' = kid AND body->>'type' = C||'Kernel'), 'svc:s81-control'), true);
   IF kid IS NOT NULL THEN
     r := ckp.update_typed(jsonb_build_object('id', kid,
            'patch', jsonb_build_object(C||'weightNonsense', 0.5)));

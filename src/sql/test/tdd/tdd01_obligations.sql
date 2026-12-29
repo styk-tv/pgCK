@@ -1274,6 +1274,9 @@ BEGIN
     -- is filed as E-5; here we simply use the form this verb accepts.
     kid := 'tdd-e3-kernel';
   END IF;
+  -- 0.5.6: a stranger is refused before the keys are read, so speak as whoever made it
+  PERFORM set_config('ckp.requester', COALESCE((SELECT substring(body->>(C||'createdBy') from '^urn:ckp:participant:(.*)$')
+    FROM ckp.instances WHERE body->>'@id' = kid AND body->>'type' = C||'Kernel'), 'svc:tdd-e3'), true);
   r_bare := ckp.update_typed(jsonb_build_object('id',kid,'patch',jsonb_build_object('e3NonsenseBare',0.5)));
   r_iri  := ckp.update_typed(jsonb_build_object('id',kid,'patch',jsonb_build_object(C||'e3NonsenseIri',0.5)));
   -- CONTROL: a DECLARED property in full-IRI form must still be ACCEPTED, or the

@@ -294,6 +294,14 @@ ckp:createdBy a owl:ObjectProperty ;
   rdfs:domain ckp:Instance ; rdfs:range ckp:Participant ;
   rdfs:comment "The participant whose verified connection sealed this instance. Derived by the substrate from the authenticated identity. A body carrying its own claim has that claim ignored, and the reply returns the derived value UNCONDITIONALLY — on every seal, claim or no claim — so the envelope shape never varies with the request and cannot become a probing oracle." .
 
+ckp:changedBy a owl:ObjectProperty ;
+  rdfs:domain ckp:Instance ; rdfs:range ckp:Participant ;
+  rdfs:comment "Who wrote this record last, when that is not its creator. createdBy never moves. Derived by the substrate from the verified connection, never taken from the caller. Absent when only the creator wrote it." .
+
+ckp:sharedRecords a owl:DatatypeProperty ;
+  rdfs:domain rdfs:Class ; rdfs:range xsd:boolean ;
+  rdfs:comment "Declared on a class. true: every workspace may update its records. Without it a record is changed by the workspace that made it, or by the person of that workspace's kernel." .
+
 ckp:onBehalfOf a owl:ObjectProperty ;
   rdfs:subPropertyOf prov:actedOnBehalfOf ;
   rdfs:domain ckp:Instance ; rdfs:range ckp:Participant ;
@@ -899,6 +907,7 @@ ckp:InstanceShape a sh:NodeShape ;
   sh:property [ sh:path ckp:sealedAtEpoch   ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:integer ] ;
   sh:property [ sh:path ckp:createdBy       ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:onBehalfOf      ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+  sh:property [ sh:path ckp:changedBy       ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:session         ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:producedByAffordance ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:wasGeneratedBy  ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;

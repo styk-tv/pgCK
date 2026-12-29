@@ -29,7 +29,7 @@ x-parts: &parts
 services:
   setup:
     image: docker.io/library/node:22-slim
-    container_name: pgck-local-setup
+    container_name: ${COMPOSE_PROJECT_NAME}-setup
     command: [node, /setup.mjs]
     environment:
       <<: *parts
@@ -43,7 +43,7 @@ services:
 
   nats:
     image: docker.io/library/nats:2.12-alpine
-    container_name: pgck-local-nats
+    container_name: ${COMPOSE_PROJECT_NAME}-nats
     command: [--config, /conf/nats.conf]
     volumes: [conf:/conf:ro]
     restart: unless-stopped
@@ -51,7 +51,7 @@ services:
 
   db:
     image: docker.io/library/postgres:18.7-trixie
-    container_name: pgck-local-db
+    container_name: ${COMPOSE_PROJECT_NAME}-db
     command: [postgres, -cconfig_file=/conf/postgresql.conf]
     environment:
       <<: *parts # so that new parts restart it
@@ -81,7 +81,7 @@ services:
 
   law:
     image: docker.io/library/postgres:18.7-trixie
-    container_name: pgck-local-law
+    container_name: ${COMPOSE_PROJECT_NAME}-law
     entrypoint: [sh, -ec]
     command:
       - |
@@ -95,7 +95,7 @@ services:
 
   web:
     image: docker.io/library/node:22-slim
-    container_name: pgck-local-web
+    container_name: ${COMPOSE_PROJECT_NAME}-web
     command: [node, /web.mjs]
     ports: ["127.0.0.1:${PGCK_PORT:-8787}:8787"]
     configs: [{ source: web, target: /web.mjs }]

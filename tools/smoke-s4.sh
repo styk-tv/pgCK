@@ -106,6 +106,7 @@ SUITE=(
   s98_workspace_memory.sql
   s99_shared_decisions.sql
   s100_the_owner_decides.sql
+  s101_whose_record_it_is.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }
