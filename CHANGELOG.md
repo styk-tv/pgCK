@@ -5,6 +5,37 @@ All notable changes to `pgCK` are logged here.
 
 ## 0.6.1 — in progress
 
+**Security**
+
+- Only a workspace itself, or its person, says which modules belong to the rules of its kernel. Any other workspace on the
+  same door could add one with an adoption, or take one out with a supersession, and it took effect at once. Both are
+  refused now with `not_your_workspace`. Declaring somebody else's record replaced is refused with `not_your_record`.
+  An adoption that somebody else made before stays in force. `fleet.adoptions` names who made each one in `sealedBy`.
+- `add_derived_affordance` can't replace a built-in verb either.
+
+**What a client can build on**
+
+- A record that its shapes refuse comes back with `violations`, the same list that `instance.validate` gives. The code, the
+  `sqlstate` and the text stay as they were. Any other refusal has no such key.
+- `adoption.check` takes `adopts`, the IRI of one module, and answers for that one. Without it, it answers for all of them as
+  before. Any other field is refused by its name. It used to be ignored, so the answer looked like one about the module that
+  was asked for.
+- `adoption.check` compares the adoption that is in force in this kernel. It took the newest one of any kernel, also when that
+  had been replaced. A module whose graph is gone has `exists: false` and is no longer called unchanged.
+- `surface.declared` and `surface.explain` say which rules answered, in `surface` and `surfaceDigest`, as
+  `surface.typecheck` does. The `reference` of an adoption has `sourceLoads`.
+- A record is replaced under either of its names, the `@id` and `urn:ckp:instance:<id>`. The second one was accepted and did
+  nothing.
+- A plain word such as `Thing` as a type is refused with `type_must_be_iri` everywhere. Three verbs called it a prefixed name.
+
+**A question makes nothing**
+
+- A question about a kernel that is not there made two empty graphs, and the name was in the list of kernels from then on. Now
+  the law answers, and nothing is made.
+- `surface.grounding` and `adoption.check` are answered before the writes that wait, as every other verb that only looks.
+
+**The log**
+
 - The log says why a login was not accepted, for example `the token is 90 s ahead of the clock of this door`, `the token
   expired 12 s ago` or `the token is signed with a key this door does not know`. It said the same for all of them. Whoever was
   refused is told no more than before.

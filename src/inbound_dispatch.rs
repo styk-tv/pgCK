@@ -59,6 +59,7 @@ const MAX_QUEUE: usize = 1000;
 /// `authority.mine` notes when the chat was last seen and is here all the same, because every
 /// chat begins with it. The database has the same list in `ckp._only_looks`.
 const READS: &[&str] = &[
+    "adoption.check",
     "affordances",
     "authority.mine",
     "concept.match",
@@ -78,6 +79,7 @@ const READS: &[&str] = &[
     "surface.check",
     "surface.declared",
     "surface.explain",
+    "surface.grounding",
     "surface.refusals",
     "surface.typecheck",
     "surface.unshaped",
@@ -459,7 +461,7 @@ mod tests {
         let got = rounds(
             vec![
                 action(Some("a"), WRITE),
-                action(Some("b"), "surface.grounding"),
+                action(Some("b"), "fleet.adoptions"),
                 action(Some("c"), "my.own.verb"),
             ],
             &[],
@@ -468,7 +470,7 @@ mod tests {
             got,
             [
                 vec!["a decision.record"],
-                vec!["b surface.grounding"],
+                vec!["b fleet.adoptions"],
                 vec!["c my.own.verb"],
             ]
         );

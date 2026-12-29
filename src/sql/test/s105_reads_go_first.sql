@@ -70,7 +70,8 @@ DECLARE
 BEGIN
   PERFORM set_config('ckp.requester', 'local-kay-s105-one_a', true), set_config('ckp.project', 's105-one', true);
   FOR v IN SELECT * FROM (VALUES
-    ('affordances',       '{}'::jsonb),
+    ('adoption.check',    '{}'::jsonb),
+    ('affordances',       '{}'),
     ('concept.match',     '{"term":"Decision"}'),
     ('decision.recall',   '{"topic":"wood"}'),
     ('instance.explain',  jsonb_build_object('id', v_id)),
@@ -88,6 +89,7 @@ BEGIN
     ('surface.check',     '{}'),
     ('surface.declared',  jsonb_build_object('type', C||'Decision')),
     ('surface.explain',   jsonb_build_object('type', C||'Decision')),
+    ('surface.grounding', '{}'),
     ('surface.refusals',  '{}'),
     ('surface.typecheck', jsonb_build_object('type', C||'Decision')),
     ('surface.unshaped',  '{}'),

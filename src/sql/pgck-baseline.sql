@@ -1339,62 +1339,71 @@ END;
 $function$
 ;
 
+-- 0.6.1 — the adoptions that are in force for a kernel, in the order they were made.
+-- intoProject is accepted in four spellings: the Project's own IRI is urn:ckp:project:<p>, and
+-- records with the other three exist. A record is replaced under either of its two names, the @id
+-- and urn:ckp:instance:<id>.
+CREATE OR REPLACE FUNCTION ckp._adoptions(p_project text)
+ RETURNS TABLE(id text, adopts text, source_digest text, made timestamptz)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT a.id, a.body->>'https://conceptkernel.org/ontology/v3.11/core#adopts', a.body->>'https://conceptkernel.org/ontology/v3.11/core#sourceDigest', a.ts_created
+    FROM ckp.instances a
+   WHERE a.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Adoption'
+     AND a.body->>'https://conceptkernel.org/ontology/v3.11/core#adopts' IS NOT NULL
+     AND a.body->>'https://conceptkernel.org/ontology/v3.11/core#intoProject' IN ('urn:ckp:'||p_project, 'urn:ckp:'||p_project||'/kernel/ck',
+                                         'urn:ckp:project:'||p_project, 'urn:ckp:project/'||p_project)
+     AND NOT EXISTS (SELECT 1 FROM ckp.instances s
+                      WHERE s.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Supersession'
+                        AND s.body->>'https://conceptkernel.org/ontology/v3.11/core#supersedes' IN (a.body->>'@id', 'urn:ckp:instance:'||a.id))
+   ORDER BY a.ts_created
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._adopted_graphs(p_project text)
  RETURNS text[]
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  -- A module that was adopted twice belongs to the surface once, at its first place.
+  SELECT COALESCE((SELECT array_agg(d.adopts ORDER BY d.first) FROM
+    (SELECT adopts, min(made) AS first FROM ckp._adoptions(p_project) GROUP BY 1) d), ARRAY[]::text[])
+$function$
+;
+
+-- 0.6.1 — WHAT BELONGS TO A KERNEL'S RULES IS SAID BY ITS OWN. A module becomes part of them by an
+-- Adoption and leaves them by a Supersession, and both are plain records that anybody may make. So
+-- the workspace of one person could add rules to the kernel of another, or take them out.
+-- NULL when p_participant may make this record.
+CREATE OR REPLACE FUNCTION ckp._adoption_refusal(p_body jsonb, p_participant text)
+ RETURNS jsonb
  LANGUAGE plpgsql
- SECURITY DEFINER
+ STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
 DECLARE
-  N text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_target text := p_body->>(C||'supersedes');
+  v_kernel text;
+  v_old    ckp.instances;
 BEGIN
-  -- Sealed, unsuperseded Adoptions of THIS project, in seal order.
-  --
-  -- 0.4.90 — DISTINCT. Nothing refuses or dedupes a SECOND Adoption of a module
-  -- already adopted, and pgck had two of `urn:ckp:module:wave` (adoption-…758197383
-  -- and adoption-…690718555). Measured through the door: ck_reach listed the module
-  -- twice and _adopted_graphs returned it twice, so the composer walked the same
-  -- graph twice. Same family as the germinate takeover — a second act nothing
-  -- refused — but here the honest cure is idempotence, not refusal: adopting what
-  -- you already adopted is a no-op a caller may legitimately retry, and REFUSING it
-  -- would break re-adoption after a supersession. Dedupe at the read, keep the
-  -- ledger's record of both acts intact.
-  --
-  -- 0.4.57 — THE THIRD SPELLING, found by a client the hard way. This accepted
-  -- 'urn:ckp:<p>' and 'urn:ckp:<p>/kernel/ck' and MISSED 'urn:ckp:project:<p>' —
-  -- which is the MOST principled form, because germinate_kernel seals exactly
-  -- that IRI as the ckp:Project @id and the kernel's inProject points at it. So
-  -- a caller who read the graph and used the Project's real IRI sealed an
-  -- Adoption that was judged by AdoptionShape, ledgered, proof-digested — and
-  -- silently composed NOTHING, even after a full materialization (modules [],
-  -- digest unchanged). pgCK's own
-  -- adoptions worked only because they copied A3's bare spelling — the composer
-  -- rewarded the accident and ignored the principle. A sealed record whose
-  -- declared value has no effect is R2's defect shape, inside the composer.
-  RETURN COALESCE((
-    -- 0.4.90: dedupe by module IRI, ordered by FIRST seal, so a module adopted
-    -- twice composes once and the earliest adoption still sets its position.
-    SELECT array_agg(d.g ORDER BY d.first_sealed)
-    FROM (
-    SELECT a.body->>(N||'adopts') AS g, min(a.ts_created) AS first_sealed
-    FROM ckp.instances a
-    WHERE a.body->>'type' = N||'Adoption'
-      AND a.body->>(N||'adopts') IS NOT NULL
-      -- 0.4.60: pgRDF found the FOURTH spelling in their own sealed doctrine —
-      -- urn:ckp:project/<p>, slash not colon (their kernel graph's inProject
-      -- carries it). Anyone copying their sealed doctrine into an Adoption got
-      -- a valid, load-bearing-for-nothing record. All four forms match now;
-      -- the real cure (one canonical spelling at seal) is a shape question.
-      AND a.body->>(N||'intoProject') IN ('urn:ckp:'||p_project,
-                                          'urn:ckp:'||p_project||'/kernel/ck',
-                                          'urn:ckp:project:'||p_project,
-                                          'urn:ckp:project/'||p_project)
-      AND NOT EXISTS (
-        SELECT 1 FROM ckp.instances s
-        WHERE s.body->>'type' = N||'Supersession'
-          AND s.body->>(N||'supersedes') = a.body->>'@id')
-    GROUP BY 1) d
-  ), ARRAY[]::text[]);
+  IF p_body->>'type' = C||'Supersession' THEN
+    SELECT * INTO v_old FROM ckp.instances i WHERE i.body->>'@id' = v_target;
+    IF NOT FOUND THEN SELECT * INTO v_old FROM ckp.instances i WHERE i.id = substring(v_target from '^urn:ckp:instance:(.*)$'); END IF;
+    IF NOT FOUND THEN RETURN NULL; END IF;   -- it replaces nothing
+    IF v_old.body->>'type' <> C||'Adoption' THEN RETURN ckp._record_refusal(v_old.id, v_old.body, p_participant); END IF;
+    IF v_old.body->>(C||'createdBy') = p_participant THEN RETURN NULL; END IF;   -- everybody may take back their own word
+    p_body := v_old.body;
+  END IF;
+  v_kernel := regexp_replace(regexp_replace(p_body->>(C||'intoProject'), '^urn:ckp:(project[:/])?', ''), '/kernel/ck$', '');
+  IF v_kernel IS NULL OR ckp._kernel_owner(v_kernel) IS NULL
+     OR EXISTS (SELECT 1 FROM ckp._voice(p_participant, v_kernel) w WHERE w.role IN ('own-bot', 'person')) THEN
+    RETURN NULL; END IF;
+  RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_workspace', 'kernel', v_kernel,
+    'hint', format('which modules belong to %s is said by that workspace or its person. Ask it to adopt the module, or to replace the adoption', v_kernel));
 END;
 $function$
 ;
@@ -1469,17 +1478,22 @@ BEGIN
   END IF;
   PERFORM ckp._store_first();
   -- Made once, and again when a part or the result says something else than it did then.
-  v_mods := array_remove(ckp._adopted_graphs(p_project), p_exclude);
+  v_mods   := array_remove(ckp._adopted_graphs(p_project), p_exclude);
+  v_kernel := pgrdf.graph_id(format('urn:ckp:%s/kernel/ck', p_project));
+  -- 0.6.1 — a kernel with no rules of its own and no module is judged by the law, and a question
+  -- about it makes no graph. It made two, and the name was in the list of kernels from then on.
+  IF v_kernel IS NULL AND cardinality(v_mods) = 0 AND pgrdf.graph_id(v_self) IS NULL THEN
+    RETURN pgrdf.graph_id('urn:ckp:core');
+  END IF;
   v_from := ckp._graph_marks(ARRAY['urn:ckp:core', format('urn:ckp:%s/kernel/ck', p_project)] || v_mods);
   SELECT g.graph_id INTO v_comp FROM ckp.composed c JOIN pgrdf._pgrdf_graphs g ON g.iri = v_self
    WHERE c.project = p_project AND c.made_of = v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]);
   IF FOUND THEN RETURN v_comp; END IF;
   v_core   := pgrdf.add_graph('urn:ckp:core');
-  v_kernel := pgrdf.add_graph(format('urn:ckp:%s/kernel/ck', p_project));
   v_comp   := pgrdf.add_graph(v_self);
   PERFORM pgrdf.clear_graph(v_comp);
   PERFORM pgrdf.copy_graph(v_core,   v_comp);
-  PERFORM pgrdf.copy_graph(v_kernel, v_comp);
+  IF v_kernel IS NOT NULL THEN PERFORM pgrdf.copy_graph(v_kernel, v_comp); END IF;
   -- A2: every graph a sealed unsuperseded Adoption names joins the surface.
   -- Module-IRI-is-graph-IRI: the adopts value IS the graph. Fail CLOSED on a
   -- dangling or empty reference — a vanished module silently narrowing the
@@ -1497,10 +1511,10 @@ BEGIN
     -- surface should still carry — and for the dangling case the graph is
     -- empty anyway. Fail-closed stands for every other seal.
     -- (0.6.0: it is taken out of v_mods above.)
-    v_mod := pgrdf.add_graph(v_iri);
+    v_mod := pgrdf.graph_id(v_iri);
     SELECT count(*) INTO v_cnt
       FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } } LIMIT 1', v_iri));
-    IF v_cnt = 0 THEN
+    IF v_mod IS NULL OR v_cnt = 0 THEN
       RAISE EXCEPTION 'ckp._composed_shapes: adopted module graph % is absent or empty — a sealed Adoption names it, so composing without it would silently narrow the enforcement surface. Load the module graph or seal a Supersession (the Supersession seal itself is exempt from this check for the graph it removes).', v_iri;
     END IF;
     -- 0.4.61: pin the graph's canonical digest at FIRST composition. Verification
@@ -1733,7 +1747,9 @@ BEGIN
     RETURN v_map;
   END IF;
   v_gs := CASE WHEN p_composed
-               THEN ARRAY[format('urn:ckp:%s/shapes/composed', p_project),
+               -- 0.6.1: without a surface of its own it is the law
+               THEN ARRAY[CASE WHEN pgrdf.graph_id(format('urn:ckp:%s/shapes/composed', p_project)) IS NULL
+                               THEN 'urn:ckp:core' ELSE format('urn:ckp:%s/shapes/composed', p_project) END,
                           format('urn:ckp:%s/kernel/ck', p_project)]
                ELSE ARRAY[format('urn:ckp:%s/kernel/ck', p_project)] END;
   FOREACH v_g IN ARRAY v_gs LOOP
@@ -2038,7 +2054,7 @@ BEGIN
   -- every day. A caller learns a FALSE contract and cannot tell it from a real
   -- absence. An absolute IRI here carries :// or begins urn: ; anything else is
   -- a prefix this substrate never expands.
-  IF v_type IS NOT NULL AND v_type NOT LIKE '%://%' AND v_type NOT LIKE 'urn:%' THEN
+  IF position(':' in v_type) > 0 AND v_type NOT LIKE '%://%' AND v_type NOT LIKE 'urn:%' THEN
     RETURN jsonb_build_object('ok', false, 'error', 'type_is_a_curie', 'sqlstate', '22023', 'type', v_type,
       'hint', 'this looks like a prefixed name (CURIE), not an IRI. Nothing expands prefixes here — pass the absolute IRI, e.g. https://conceptkernel.org/ontology/v3.11/core#Project rather than ckp:Project.');
   END IF;
@@ -2142,6 +2158,7 @@ AS $function$
 DECLARE
   v_proj text := COALESCE(p_project, ckp._project());
   v_type text := COALESCE(p_payload->>'type', p_payload->>'@type');
+  v_comp int;
 BEGIN
   IF v_type IS NULL OR btrim(v_type) = '' THEN
     RETURN jsonb_build_object('ok', false, 'error', 'type_required', 'sqlstate', '22004',
@@ -2154,15 +2171,17 @@ BEGIN
   -- every day. A caller learns a FALSE contract and cannot tell it from a real
   -- absence. An absolute IRI here carries :// or begins urn: ; anything else is
   -- a prefix this substrate never expands.
-  IF v_type IS NOT NULL AND v_type NOT LIKE '%://%' AND v_type NOT LIKE 'urn:%' THEN
+  IF position(':' in v_type) > 0 AND v_type NOT LIKE '%://%' AND v_type NOT LIKE 'urn:%' THEN
     RETURN jsonb_build_object('ok', false, 'error', 'type_is_a_curie', 'sqlstate', '22023', 'type', v_type,
       'hint', 'this looks like a prefixed name (CURIE), not an IRI. Nothing expands prefixes here — pass the absolute IRI, e.g. https://conceptkernel.org/ontology/v3.11/core#Project rather than ckp:Project.');
   END IF;
   IF ckp._type_name_refusal(v_type) IS NOT NULL THEN RETURN ckp._type_name_refusal(v_type); END IF;
   -- The same map create and validate resolve keys through. A caller reading this
   -- and a caller writing a body cannot disagree, because there is one map.
+  v_comp := ckp._composed_shapes(v_proj);
   RETURN jsonb_build_object(
     'ok', true, 'kernel', v_proj, 'type', v_type,
+    'surface', pgrdf.graph_iri(v_comp), 'surfaceDigest', ckp._surface_digest(v_comp),   -- 0.6.1, as surface.typecheck
     'declared', ckp._propmap(v_type, v_proj),
     'kernelGraphOnly', ckp._propmap(v_type, v_proj, false),
     'note', 'declared = the composed surface ∪ this kernel graph, which is what the gate judges against. kernelGraphOnly is what the create path read before 0.4.51 — a difference between them is a property that WOULD have been minted into the type namespace and refused.');
@@ -2241,7 +2260,6 @@ CREATE OR REPLACE FUNCTION ckp.adoption_check(p_payload jsonb)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
 DECLARE
-  N text := 'https://conceptkernel.org/ontology/v3.11/core#';
   v_proj text := ckp._project();
   v_iri  text;
   v_rows jsonb := '[]'::jsonb;
@@ -2255,37 +2273,52 @@ DECLARE
   v_has_src boolean := EXISTS (SELECT 1 FROM information_schema.columns
     WHERE table_schema='pgrdf' AND table_name='_pgrdf_graphs' AND column_name='source_sha256');
   v_src text; v_loads int; v_sealed_src text;
+  v_g   bigint; v_moved boolean;
 BEGIN
-  FOREACH v_iri IN ARRAY ckp._adopted_graphs(v_proj) LOOP
+  -- 0.6.1 — one field, `adopts`: the module that is asked about. Any other is refused by name,
+  -- because an answer about every module looks like an answer about the one somebody named. What the
+  -- client library and the door put into every message is none of the caller's fields.
+  IF jsonb_typeof(p_payload) = 'object' THEN
+    SELECT k INTO v_iri FROM jsonb_object_keys(p_payload) k WHERE k NOT IN ('adopts', 'action', 'timestamp', 'req') ORDER BY 1 LIMIT 1;
+    IF v_iri IS NULL AND jsonb_typeof(COALESCE(p_payload->'adopts', '""')) <> 'string' THEN v_iri := 'adopts'; END IF;
+    IF v_iri IS NOT NULL THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'error', 'invalid_param', 'sqlstate', '22023', 'param', v_iri,
+        'hint', 'adoption.check takes one field, adopts: the IRI of one module, as a text. Without it every adopted module is answered'); END IF;
+    IF p_payload ? 'adopts' AND ckp._is_iri(p_payload->>'adopts') IS NOT TRUE THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'error', 'not_an_iri', 'sqlstate', '22023', 'param', 'adopts', 'value', p_payload->>'adopts',
+        'hint', 'adopts is the IRI of a module, e.g. urn:ckp:module:wave'); END IF;
+  END IF;
+  FOR v_iri IN SELECT m FROM unnest(ckp._adopted_graphs(v_proj)) WITH ORDINALITY x(m, o)
+                WHERE m = COALESCE(p_payload->>'adopts', m) ORDER BY o LOOP
     SELECT graph_digest INTO v_pin FROM ckp.adoption_pins WHERE graph_iri = v_iri;
-    v_now := ckp._surface_digest(pgrdf.add_graph(v_iri));
-    IF v_pin IS NOT NULL AND v_pin <> v_now THEN v_drift := true; END IF;
+    -- 0.6.1 — a module whose graph is gone is not unchanged, and asking does not make it again
+    v_g     := pgrdf.graph_id(v_iri);
+    v_now   := CASE WHEN v_g IS NOT NULL THEN ckp._surface_digest(v_g) END;
+    v_moved := CASE WHEN v_pin IS NOT NULL THEN v_now IS DISTINCT FROM v_pin WHEN v_g IS NOT NULL THEN false END;
+    v_drift := v_drift OR v_moved;
     v_src := NULL; v_loads := NULL;
     IF v_has_src THEN
       SELECT g.source_sha256, g.source_loads INTO v_src, v_loads
         FROM pgrdf._pgrdf_graphs g WHERE g.iri = v_iri;
     END IF;
-    SELECT a.body->>(N||'sourceDigest') INTO v_sealed_src FROM ckp.instances a
-      WHERE a.body->>'type' = N||'Adoption' AND a.body->>(N||'adopts') = v_iri
-      ORDER BY a.ts_created DESC LIMIT 1;
+    -- 0.6.1 — the claim that is in force in this kernel, not the newest one of any
+    SELECT a.source_digest INTO v_sealed_src FROM ckp._adoptions(v_proj) a WHERE a.adopts = v_iri ORDER BY a.made DESC LIMIT 1;
     v_rows := v_rows || jsonb_build_object(
       'module', v_iri,
+      'exists', v_g IS NOT NULL,
       'graphDigestNow', v_now,
       'graphDigestPinned', v_pin,
-      'drifted', (v_pin IS NOT NULL AND v_pin <> v_now),
+      'drifted', v_moved,
       -- 0.4.67: the structural plane, reported beside the copy plane. This is
       -- the value a party on ANOTHER store compares (before it,
       -- no consumer read path exposed a composed module's digest — this is that
       -- path, both planes, counts included). NULL structural pin = pinned
       -- before the structural plane existed; re-pins at next fresh composition.
-      'structuralDigestNow', ckp._structural_digest(pgrdf.add_graph(v_iri)),
+      'structuralDigestNow', CASE WHEN v_g IS NOT NULL THEN ckp._structural_digest(v_g) END,
       'structuralDigestPinned', (SELECT p.structural_digest FROM ckp.adoption_pins p WHERE p.graph_iri = v_iri),
       'counts', (SELECT jsonb_build_object('nodeshapes', p.nodeshapes, 'properties', p.properties, 'asserted', p.asserted)
                    FROM ckp.adoption_pins p WHERE p.graph_iri = v_iri),
-      'sourceDigest', (SELECT a.body->>(N||'sourceDigest') FROM ckp.instances a
-                        WHERE a.body->>'type' = N||'Adoption'
-                          AND a.body->>(N||'adopts') = v_iri
-                        ORDER BY a.ts_created DESC LIMIT 1),
+      'sourceDigest', v_sealed_src,
       'sourceRecorded',  v_src,
       'sourceLoads',     v_loads,
       'sourceDigestVerifiable', (v_src IS NOT NULL),
@@ -2295,7 +2328,9 @@ BEGIN
       -- 0.4.71's two-branch text blamed the engine for a null that only meant
       -- "this graph predates recording or took an unrecorded path" (measured
       -- live: verdict said recording exists while row-why said it did not).
-      'why', CASE WHEN v_src IS NOT NULL
+      'why', CASE WHEN v_g IS NULL
+        THEN 'the graph of this module is not in this store. Every record of this kernel is refused until it is loaded again or the adoption is replaced.'
+        WHEN v_src IS NOT NULL
         THEN 'the LOADER measured these bytes (pgRDF#118, engine >= 0.6.31): sourceRecorded is the sha256 of the exact input the parser consumed, sourceLoads > 1 self-reports that whole-graph byte identity no longer holds. sourceDigestMatch compares the sealed Adoption claim against the loader record — false is a finding, null means one side is absent.'
         WHEN v_has_src
         THEN 'this ENGINE records loader-side digests (pgRDF#118), but THIS graph has no record — loaded before recording existed, or via an unrecorded path (staged/bulk/nquads, the pgRDF#120 coverage boundary). A re-load through the turtle funnel would record. The null is the row''s history, not the engine''s capability.'
@@ -2307,7 +2342,7 @@ BEGIN
       'verdict', CASE WHEN v_has_src THEN 'complete for recorded loads'
                       ELSE 'UNKNOWN — engine predates loader-side recording' END,
       'counters', ckp._engine_counters()),
-    'note', 'drifted:true means an adopted module''s graph no longer matches its first-composition pin — the module was swapped or edited under an unsuperseded Adoption. A legitimate update arrives as a NEW Adoption + Supersession, which re-pins.');
+    'note', 'drifted:true means an adopted module''s graph no longer matches its first-composition pin — the module was swapped, edited or removed under an unsuperseded Adoption. null means nothing was there to compare. A legitimate update arrives as a NEW Adoption + Supersession, which re-pins.');
 END;
 $function$
 ;
@@ -2336,7 +2371,7 @@ DECLARE
   v_claim  text := COALESCE(p_body->>(C||'sourceDigest'), p_body->>'sourceDigest');
   v_has_src boolean := EXISTS (SELECT 1 FROM information_schema.columns
     WHERE table_schema='pgrdf' AND table_name='_pgrdf_graphs' AND column_name='source_sha256');
-  v_src text; v_resolves boolean; v_target boolean; v_match boolean;
+  v_src text; v_loads int; v_resolves boolean; v_target boolean; v_match boolean;
   v_warn jsonb := '[]'::jsonb;
 BEGIN
   -- No adopts IRI: nothing to judge — required-ness is the SHAPE's jurisdiction,
@@ -2347,7 +2382,7 @@ BEGIN
                   JOIN pgrdf._pgrdf_graphs g ON g.graph_id = q.graph_id
                  WHERE g.iri = v_adopts AND NOT q.is_inferred);
   IF v_has_src THEN
-    SELECT g.source_sha256 INTO v_src FROM pgrdf._pgrdf_graphs g WHERE g.iri = v_adopts;
+    SELECT g.source_sha256, g.source_loads INTO v_src, v_loads FROM pgrdf._pgrdf_graphs g WHERE g.iri = v_adopts;
   END IF;
   v_match := CASE WHEN v_src IS NULL OR v_claim IS NULL THEN NULL ELSE (v_src = v_claim) END;
   IF v_into IS NULL THEN v_target := NULL;
@@ -2383,7 +2418,7 @@ BEGIN
   END IF;
 
   RETURN jsonb_build_object(
-    'sourceDigestMatch', v_match, 'sourceRecorded', v_src,
+    'sourceDigestMatch', v_match, 'sourceRecorded', v_src, 'sourceLoads', v_loads,
     'moduleResolves', v_resolves, 'targetHasGraphs', v_target,
     'warnings', v_warn);
 END;
@@ -2537,7 +2572,7 @@ BEGIN
     WHERE a.body->>'type' = N||'Adoption'
       AND NOT EXISTS (SELECT 1 FROM ckp.instances s
                        WHERE s.body->>'type' = N||'Supersession'
-                         AND s.body->>(N||'supersedes') = a.body->>'@id')
+                         AND s.body->>(N||'supersedes') IN (a.body->>'@id', 'urn:ckp:instance:'||a.id))
   ) sub;
   RETURN jsonb_build_object('ok', true,
     'adoptions', v_rows,
@@ -2581,7 +2616,7 @@ BEGIN
   -- every day. A caller learns a FALSE contract and cannot tell it from a real
   -- absence. An absolute IRI here carries :// or begins urn: ; anything else is
   -- a prefix this substrate never expands.
-  IF v_type IS NOT NULL AND v_type NOT LIKE '%://%' AND v_type NOT LIKE 'urn:%' THEN
+  IF position(':' in v_type) > 0 AND v_type NOT LIKE '%://%' AND v_type NOT LIKE 'urn:%' THEN
     RETURN jsonb_build_object('ok', false, 'error', 'type_is_a_curie', 'sqlstate', '22023', 'type', v_type,
       'hint', 'this looks like a prefixed name (CURIE), not an IRI. Nothing expands prefixes here — pass the absolute IRI, e.g. https://conceptkernel.org/ontology/v3.11/core#Project rather than ckp:Project.');
   END IF;
@@ -2601,6 +2636,7 @@ BEGIN
     INTO v_props
   FROM jsonb_object_keys(v_map) k;
   RETURN jsonb_build_object('ok', true, 'type', v_type, 'kernel', v_proj,
+    'surface', pgrdf.graph_iri(v_comp), 'surfaceDigest', ckp._surface_digest(v_comp),   -- 0.6.1
     'comment', (SELECT o.lexical_value FROM pgrdf._pgrdf_quads q
                   JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id
                   JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
@@ -4162,6 +4198,7 @@ CREATE OR REPLACE FUNCTION ckp.create_typed(p_payload jsonb)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
 DECLARE
+  v_told    text;
   -- 0.4.51: read the SAME payload shapes ckp.validate_instance reads. It did
   -- COALESCE(p_payload->'body', p_payload) and this did not, so a nested
   -- {body:{type,…}} VALIDATED and then failed to CREATE — validate ⟺ seal
@@ -4289,7 +4326,8 @@ BEGIN
               ELSE '{}'::jsonb END;
   END;
 EXCEPTION WHEN OTHERS THEN
-  RETURN jsonb_build_object('ok', false, 'error', SQLERRM, 'sqlstate', SQLSTATE);
+  GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
+  RETURN jsonb_build_object('ok', false, 'error', SQLERRM, 'sqlstate', SQLSTATE) || ckp._violations(v_told);
 END;
 $function$
 ;
@@ -4852,7 +4890,7 @@ BEGIN
   -- What it is now.
   v_comp     := ckp._composed_shapes(v_proj);
   v_act_surf := ckp._surface_digest(v_comp);
-  v_act_src  := ckp._surface_digest(pgrdf.add_graph(v_kiri));
+  v_act_src  := CASE WHEN pgrdf.graph_id(v_kiri) IS NOT NULL THEN ckp._surface_digest(pgrdf.graph_id(v_kiri)) END;
 
   SELECT count(*) INTO v_kquads
     FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } }', v_kiri));
@@ -5064,7 +5102,7 @@ BEGIN
                           AND m.body->>'@id' = i.body->>(N||'derivedBy'))
        AND NOT EXISTS (SELECT 1 FROM ckp.instances s
                         WHERE s.body->>'type' = N||'Supersession'
-                          AND s.body->>(N||'supersedes') = i.body->>'@id')
+                          AND s.body->>(N||'supersedes') IN (i.body->>'@id', 'urn:ckp:instance:'||i.id))
   LOOP
     v_find := v_find || jsonb_build_array(
       'DANGLING derivedBy: affordance '||r.id||' names '||r.ref||' — no sealed Materialization. '||
@@ -5079,7 +5117,7 @@ BEGIN
        -- affordance is out of force and must not keep raising.
        AND NOT EXISTS (SELECT 1 FROM ckp.instances s
                         WHERE s.body->>'type' = N||'Supersession'
-                          AND s.body->>(N||'supersedes') = i.body->>'@id')
+                          AND s.body->>(N||'supersedes') IN (i.body->>'@id', 'urn:ckp:instance:'||i.id))
   LOOP
     v_find := v_find || jsonb_build_array(
       'UNRESOLVABLE inShape: affordance '||r.id||' names '||r.ref||' — not in the composed surface, '||
@@ -5224,6 +5262,20 @@ BEGIN
 END;
 $function$
 ;
+-- 0.6.1 — A REFUSED RECORD SAYS WHAT WAS WRONG WITH IT, in the list that instance.validate gives.
+-- The seal raises, and what it noted in a setting is undone with it, so the list travels in the
+-- DETAIL of the exception. Everybody who catches it adds this to the reply. Empty for every other
+-- refusal: a client takes the key as the sign that a shape judged the record.
+CREATE OR REPLACE FUNCTION ckp._violations(p_detail text)
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN p_detail LIKE '{"violations": [%' THEN p_detail::jsonb ELSE '{}'::jsonb END
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._dispatch_safe(p_verb text, p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -5233,12 +5285,14 @@ CREATE OR REPLACE FUNCTION ckp._dispatch_safe(p_verb text, p_payload jsonb)
  SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE
-  v_out jsonb;
+  v_out  jsonb;
+  v_told text;
 BEGIN
   v_out := ckp.dispatch(p_verb, p_payload);
   RETURN v_out;
 EXCEPTION
   WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
     -- The refusal is the RESULT. Carry the clause the gate named, plus SQLSTATE
     -- so a caller can tell a shape refusal from a transport fault, and keep the
     -- verb so a Trace-Id correlation still resolves. Never re-raise: re-raising
@@ -5266,7 +5320,7 @@ EXCEPTION
       'verb',    p_verb,
       'sqlstate', SQLSTATE,
       'error',   SQLERRM
-    ) || jsonb_strip_nulls(jsonb_build_object('hint', ckp._raised_hint(SQLERRM)));
+    ) || jsonb_strip_nulls(jsonb_build_object('hint', ckp._raised_hint(SQLERRM))) || ckp._violations(v_told);
 END;
 $function$;
 
@@ -5961,6 +6015,7 @@ DECLARE
   v_canon  text;   -- CI-B-2: canonical instance.* name (registry lookup key)
   v_aff    jsonb;  -- CI-B-1: the sealed affordance row (the registry IS the routing authority)
   v_legacy text;   -- CI-B-2: the legacy handler name (alias window)
+  v_told   text;
 BEGIN
   -- 0.4.113 — TRANSACTION-LOCAL, NEVER SESSION. These were set with
   -- is_local = false, so a dispatch as kernel X left ckp.project = X on the
@@ -6275,7 +6330,9 @@ BEGIN
           'proof_digest',(SELECT digest FROM ckp.proof WHERE about=tid ORDER BY id DESC LIMIT 1))
           || ckp._stamped(tid);
       END IF;
-    EXCEPTION WHEN OTHERS THEN res := jsonb_build_object('ok',false,'error',SQLERRM);
+    EXCEPTION WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
+      res := jsonb_build_object('ok',false,'error',SQLERRM) || ckp._violations(v_told);
     END;
 
   WHEN 'task.update' THEN
@@ -6301,7 +6358,9 @@ BEGIN
           'proof_digest',(SELECT digest FROM ckp.proof WHERE about=tid ORDER BY id DESC LIMIT 1))
           || ckp._stamped(tid);
       END IF;
-    EXCEPTION WHEN OTHERS THEN res := jsonb_build_object('ok',false,'error',SQLERRM);
+    EXCEPTION WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
+      res := jsonb_build_object('ok',false,'error',SQLERRM) || ckp._violations(v_told);
     END;
 
   -- ---- board snapshot (web protocol verb the browser surfaces use) -------
@@ -6391,7 +6450,9 @@ BEGIN
         res := jsonb_build_object('ok',true,'id',eid,'type',v_etype,'topic',topic,'verified',ckp.verify(eid),
           'reachable', ckp.materialize_edge(src, pred, tgt, v_proj)) || ckp._stamped(eid);
       END IF;
-    EXCEPTION WHEN OTHERS THEN res := jsonb_build_object('ok',false,'error',SQLERRM);
+    EXCEPTION WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
+      res := jsonb_build_object('ok',false,'error',SQLERRM) || ckp._violations(v_told);
     END;
 
   -- ---- a message over a link (the automated pigeon) — sealed = recoverable
@@ -6430,7 +6491,9 @@ BEGIN
           'proof_digest',(SELECT digest FROM ckp.proof WHERE about=mid ORDER BY id DESC LIMIT 1))
           || ckp._stamped(mid);
       END IF;
-    EXCEPTION WHEN OTHERS THEN res := jsonb_build_object('ok',false,'error',SQLERRM);
+    EXCEPTION WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
+      res := jsonb_build_object('ok',false,'error',SQLERRM) || ckp._violations(v_told);
     END;
 
   -- ---- unknown verb = the Tier-2 tool-delegation seam ------------------
@@ -6787,11 +6850,11 @@ CREATE OR REPLACE FUNCTION ckp._only_looks(p_verb text)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
   SELECT COALESCE(p_verb = ANY (ARRAY[
-    'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'instance.explain', 'instance.get',
+    'adoption.check', 'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'instance.explain', 'instance.get',
     'instance.query', 'instance.reach', 'instance.verify', 'instances.count', 'instances.last',
     'instances.list', 'kernels.list', 'project.resolve', 'provenance', 'snapshot.board',
-    'surface.check', 'surface.declared', 'surface.explain', 'surface.refusals', 'surface.typecheck',
-    'surface.unshaped', 'wave.signals', 'wave.status']), false);
+    'surface.check', 'surface.declared', 'surface.explain', 'surface.grounding', 'surface.refusals',
+    'surface.typecheck', 'surface.unshaped', 'wave.signals', 'wave.status']), false);
 $function$
 ;
 
@@ -7025,7 +7088,7 @@ BEGIN
     PERFORM ckp.compile_plans(p_kernel);
     SELECT plan INTO v_plan FROM ckp.plans WHERE kernel = p_kernel AND verb = p_verb AND epoch = v_epoch;
   END IF;
-  IF v_plan IS NULL THEN
+  IF v_plan IS NULL OR v_plan->>'kind' IS DISTINCT FROM 'sql' THEN   -- 0.6.1: the other kinds are no SQL
     RETURN jsonb_build_object('ok', false, 'error', 'no_plan', 'sqlstate', '42704', 'verb', p_verb, 'epoch', v_epoch);
   END IF;
   v_stmt := v_plan->>'statement';
@@ -10254,6 +10317,8 @@ DECLARE
 BEGIN
   IF v_verb IS NULL OR v_verb !~ v_name_re THEN
     RAISE EXCEPTION 'add_derived_affordance: verb must be a safe dotted name, got %', v_verb; END IF;
+  IF ckp._verb_refusal(p_project, v_verb) IS NOT NULL THEN
+    RAISE EXCEPTION 'add_derived_affordance: verb_is_built_in — %', v_verb USING ERRCODE = '42501'; END IF;
   IF v_formula IS NULL OR length(btrim(v_formula)) < 1 THEN
     RAISE EXCEPTION 'add_derived_affordance: formula required'; END IF;
   IF v_scope IS NULL OR v_scope->>'type' IS NULL OR v_scope->>'about_prop' IS NULL THEN
@@ -11365,6 +11430,15 @@ BEGIN
     END;
   END IF;
 
+  -- 0.6.1 — which modules belong to a kernel's rules is said by that kernel
+  IF p_body->>'type' IN (N||'Adoption', N||'Supersession') THEN
+    DECLARE v_no jsonb := ckp._adoption_refusal(p_body, v_participant);
+    BEGIN
+      IF v_no IS NOT NULL THEN
+        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = format('ckp.seal: %s — %s', v_no->>'error', v_no->>'hint'); END IF;
+    END;
+  END IF;
+
   -- 1. VALIDATE the payload against the COMPOSED shapes graph (P0-B, pgCK#25).
   --
   -- Was: a hand-rolled SPARQL scan for sh:minCount against the KERNEL graph only.
@@ -11392,7 +11466,7 @@ BEGIN
     IF v_type = 'https://conceptkernel.org/ontology/v3.11/core#Supersession' THEN
       SELECT a.body->>'https://conceptkernel.org/ontology/v3.11/core#adopts' INTO v_excl
         FROM ckp.instances a
-       WHERE a.body->>'@id' = p_body->>'https://conceptkernel.org/ontology/v3.11/core#supersedes'
+       WHERE p_body->>'https://conceptkernel.org/ontology/v3.11/core#supersedes' IN (a.body->>'@id', 'urn:ckp:instance:'||a.id)
          AND a.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Adoption';
     END IF;
     v_comp := ckp._composed_shapes(v_project, v_excl);
@@ -11461,7 +11535,8 @@ BEGIN
         FROM jsonb_array_elements(COALESCE(v_report->'violations', '[]'::jsonb)) r;
       IF jsonb_array_length(v_viol) > 0 THEN
         RAISE EXCEPTION 'ckp.seal: payload fails the composed shape gate: %',
-          COALESCE(ckp._report_summary(jsonb_build_object('conforms','false','violations',v_viol)), v_viol::text);
+          COALESCE(ckp._report_summary(jsonb_build_object('conforms','false','violations',v_viol)), v_viol::text)
+          USING DETAIL = jsonb_build_object('violations', v_viol)::text;
       END IF;
       IF jsonb_array_length(v_warn) > 0 THEN
         PERFORM set_config('ckp.last_warnings', v_warn::text, true);
@@ -11833,6 +11908,7 @@ CREATE OR REPLACE FUNCTION ckp.update_typed(p_payload jsonb)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
 DECLARE
+  v_told    text;
   v_id      text := p_payload->>'id';
   v_patch   jsonb := p_payload->'patch';
   v_proj    text := ckp._project();
@@ -11954,7 +12030,8 @@ BEGIN
             THEN jsonb_build_object('warnings', current_setting('ckp.last_warnings', true)::jsonb)
             ELSE '{}'::jsonb END;
 EXCEPTION WHEN OTHERS THEN
-  RETURN jsonb_build_object('ok', false, 'error', SQLERRM, 'sqlstate', SQLSTATE);
+  GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
+  RETURN jsonb_build_object('ok', false, 'error', SQLERRM, 'sqlstate', SQLSTATE) || ckp._violations(v_told);
 END;
 $function$
 ;
