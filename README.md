@@ -143,7 +143,7 @@ One command. It needs only Docker, with Compose 2.23.1 or newer. The door answer
 
 ```sh
 mkdir -p ~/.config/CKDEV/public
-curl -fsSL https://github.com/styk-tv/pgCK/releases/download/v0.5.3/door.yml | docker compose -f - up -d --wait
+curl -fsSL https://github.com/styk-tv/pgCK/releases/download/v0.5.4/door.yml | docker compose -f - up -d --wait
 ```
 
 - **You are one identity: a key made on this computer.** Its public half goes into `~/.config/CKDEV/public/local-jwks.json`, which an agent's MCP server writes. The door reads it at each login, so nothing is restarted.
