@@ -8,17 +8,9 @@
 # Started by tools/test-door.sh on http://127.0.0.1:8788, beside a real local door on 8787.
 services:
   setup:
-    container_name: pgck-door-setup
     environment: { PGCK: "", PGRDF: "", PING: 1s }
-  nats:
-    container_name: pgck-door-nats
   db:
-    container_name: pgck-door-db
     volumes:
       - ${DOOR_STATE:?set by tools/test-door.sh}/ext:/ext:ro
       - ${DOOR_STATE}/conf.d:/conf.d:ro
       - ${DOOR_STATE}/../../../ontology:/ontology:ro
-  law:
-    container_name: pgck-door-law
-  web:
-    container_name: pgck-door-web
