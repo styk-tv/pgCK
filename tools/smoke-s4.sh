@@ -110,6 +110,8 @@ SUITE=(
   s102_only_the_named_person.sql
   s103_whose_way_it_is.sql
   s104_waves.sql
+  s105_reads_go_first.sql
+  s106_the_joined_graph.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }

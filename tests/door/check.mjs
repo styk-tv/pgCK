@@ -93,6 +93,7 @@ async function check(name, fn) {
   try { await fn(); passed++; console.log(`  ok    ${name}`); }
   catch (e) { failed++; console.log(`  FAIL  ${name}\n        ${e.message}`); }
 }
+const middle = (ms) => ms.toSorted((x, y) => x - y)[ms.length >> 1];
 const must = (cond, got) => { if (!cond) throw new Error(`got ${typeof got === 'string' ? got : JSON.stringify(got)}`); };
 const refused = (name, token) => check(`refused: ${name}`, async () => {
   let c;
@@ -397,6 +398,30 @@ await check('five new workspaces at once do not make anyone else wait', async ()
   const known = await took(one.call(K, 'authority.mine')), made = (await five).sort((x, y) => x - y);
   console.log(`        ready after ${made.join(', ')} ms; a known workspace asking at 150 ms was answered at ${known} ms`);
   must(known < made[4], `the known workspace waited for all five: ${known} ms`);
+});
+await check('a call does not wait for the worker\'s next look', async () => {
+  const took = [];
+  for (let i = 0; i < 15; i++) { const t = Date.now(); await one.call(K, 'instances.count'); took.push(Date.now() - t); }
+  console.log(`        15 calls one after the other, each ${middle(took)} ms`);
+  must(middle(took) < 100, `${middle(took)} ms, which is the pause between two looks`);
+});
+await check('one chat reads while six others write without a pause', async () => {
+  const k = `busy-${run}`, login = (tool) => connect(bot(ann, k, tool, `check/${k}`));
+  const reader = await login('reader'), writers = await Promise.all([1, 2, 3, 4, 5, 6].map((n) => login(`writer-${n}`)));
+  const reads = [], writes = [], timed = async (into, call) => { const t = Date.now(), r = await call; into.push(Date.now() - t); must(r.ok, r); return r; };
+  const end = Date.now() + 5000;
+  const all = writers.map(async (w, n) => {
+    for (let i = 0; Date.now() < end; i++) await timed(writes, w.call(k, 'decision.record', { topic: `t-${n}-${i}`, decision: 'd', reason: 'r' }));
+  });
+  await sleep(500);                                   // all six are in the queue
+  while (Date.now() < end) await timed(reads, reader.call(k, 'decision.recall', { topic: 't-1-0' }));
+  // its own order holds all the same: what it wrote a moment ago is in what it reads next
+  const said = reader.call(k, 'decision.record', { topic: 'mine', decision: 'Oak', reason: 'r' });
+  const read = await reader.call(k, 'decision.recall', { topic: 'mine' });
+  must((await said).ok && read.decisions[0]?.decision === 'Oak', read);
+  await Promise.all(all);
+  console.log(`        ${reads.length} reads, each ${middle(reads)} ms (longest ${Math.max(...reads)}); ${writes.length} writes, each ${middle(writes)} ms`);
+  must(middle(reads) < middle(writes) / 2, `a read took ${middle(reads)} ms, a write ${middle(writes)} ms`);
 });
 await check('a realm bot\'s kernel is created the same way', async () => {
   const k = `realm-${run}`;

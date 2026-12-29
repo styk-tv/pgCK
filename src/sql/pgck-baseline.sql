@@ -342,6 +342,11 @@ CREATE TABLE IF NOT EXISTS ckp.chats (
   last_seen  timestamp with time zone NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS chats_workspace_idx ON ckp.chats (workspace);
+-- 0.6.0 — what a kernel's joined graph was made of. It is made again when that is no longer true.
+CREATE TABLE IF NOT EXISTS ckp.composed (
+  project text PRIMARY KEY,
+  made_of text NOT NULL
+);
 -- 0.5.4 — the decisions that name a workspace.
 CREATE INDEX IF NOT EXISTS instances_shared_idx ON ckp.instances
   USING gin ((body->'https://conceptkernel.org/ontology/v3.11/core#sharedWith'))
@@ -1401,6 +1406,28 @@ BEGIN
 END;
 $function$
 ;
+-- 0.6.0 — A MARK OF WHAT GRAPHS SAY: for each one its number of statements and a sum over all of
+-- them. It reads the statements themselves and trusts no note that somebody changed them, so a
+-- load by hand or an UPDATE past the door is seen too. That takes about 1 ms for the law. The
+-- versions are part of it, because a new one may join or infer differently.
+CREATE OR REPLACE FUNCTION ckp._graph_marks(p_iris text[])
+ RETURNS text
+ LANGUAGE sql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT ckp.version()||' '||(SELECT extversion FROM pg_extension WHERE extname = 'pgrdf')||E'\n'||
+         string_agg(i.iri||' '||COALESCE(m.mark, '-'), E'\n' ORDER BY i.iri)
+    FROM (SELECT DISTINCT unnest(p_iris) AS iri) i
+    LEFT JOIN pgrdf._pgrdf_graphs g ON g.iri = i.iri
+    LEFT JOIN (
+      SELECT q.graph_id, count(*)||' '||
+             sum(hash_record_extended((q.subject_id, q.predicate_id, q.object_id, q.is_inferred), 0)) AS mark
+        FROM pgrdf._pgrdf_quads q
+       WHERE q.graph_id = ANY (ARRAY(SELECT graph_id FROM pgrdf._pgrdf_graphs WHERE iri = ANY (p_iris)))
+       GROUP BY q.graph_id) m ON m.graph_id = g.graph_id;
+$function$
+;
 -- 0.5.3 — pgrdf.auto_analyze is off here. After each materialize it refreshes the planner
 -- statistics of the whole store, which is right after a bulk load and wrong for a graph of a
 -- few hundred triples rebuilt on every seal: it took most of the time, and grew with the store.
@@ -1415,16 +1442,23 @@ DECLARE
   v_core int; v_kernel int; v_comp int; v_mod int;
   v_iri  text;
   v_cnt  int;
+  v_all  text[];   -- every graph that is part of it, and itself
 BEGIN
-  v_core   := pgrdf.add_graph('urn:ckp:core');
   -- 0.4.79 -- CORE-ONLY IS A REAL STATE. Composition is the act of unioning a
   -- kernel's own graph and its sealed Adoptions INTO core. With no kernel there
   -- is nothing to union, so the surface simply IS core -- returned directly
   -- rather than copied into an invented urn:ckp:<somebody>/shapes/composed.
   -- Reads and validation work here; sealing refuses in _derived_stamps.
   IF p_project IS NULL OR btrim(p_project) = '' THEN
-    RETURN v_core;
+    RETURN pgrdf.add_graph('urn:ckp:core');
   END IF;
+  -- 0.6.0: made once, and again when a part or the result says something else than it did then.
+  v_all := ARRAY['urn:ckp:core', format('urn:ckp:%s/kernel/ck', p_project), format('urn:ckp:%s/shapes/composed', p_project)]
+           || array_remove(ckp._adopted_graphs(p_project), p_exclude);
+  SELECT g.graph_id INTO v_comp FROM ckp.composed c JOIN pgrdf._pgrdf_graphs g ON g.iri = v_all[3]
+   WHERE c.project = p_project AND c.made_of = ckp._graph_marks(v_all);
+  IF FOUND THEN RETURN v_comp; END IF;
+  v_core   := pgrdf.add_graph('urn:ckp:core');
   v_kernel := pgrdf.add_graph(format('urn:ckp:%s/kernel/ck', p_project));
   v_comp   := pgrdf.add_graph(format('urn:ckp:%s/shapes/composed', p_project));
   PERFORM pgrdf.clear_graph(v_comp);
@@ -1516,6 +1550,8 @@ BEGIN
   -- Entailment is per-graph and pgrdf.validate does not entail, so the closure
   -- is computed HERE, once, rather than depended on at validate time.
   PERFORM pgrdf.materialize(v_comp);
+  INSERT INTO ckp.composed AS c (project, made_of) VALUES (p_project, ckp._graph_marks(v_all))
+  ON CONFLICT (project) DO UPDATE SET made_of = EXCLUDED.made_of;
   RETURN v_comp;
 END;
 $function$
@@ -6112,7 +6148,8 @@ BEGIN
     END;
 
   WHEN 'instance.verify' THEN
-    res := jsonb_build_object('ok', true, 'id', p_payload->>'id', 'verified', ckp.verify(p_payload->>'id'));
+    -- 0.6.0: by the @id too. It used to answer false for a sound record that was named that way.
+    res := jsonb_build_object('ok', true, 'id', p_payload->>'id', 'verified', ckp.verify(ckp._resolve_id(p_payload->>'id')));
 
   -- ---- participant input (kernel governs by sealing) -------------------
   WHEN 'participant.join' THEN
@@ -6709,7 +6746,7 @@ CREATE OR REPLACE FUNCTION ckp.explain(p_payload jsonb)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
 DECLARE
-  v_id   text := p_payload->>'id';
+  v_id   text := ckp._resolve_id(p_payload->>'id');
   v_body jsonb;
   v_mat  jsonb;
 BEGIN
@@ -11809,20 +11846,20 @@ BEGIN
   -- hiding a real failure, which is the pattern this substrate keeps finding in
   -- other people's code. The handler is kept because housekeeping must never
   -- fail a validation, but it now logs, so a silent no-op cannot recur.
+  --
+  -- 0.6.0: by name first, and whether one is empty is asked for that one alone. In a single
+  -- query the planner asked it of every graph of the door, 34 ms for each record on a full one.
   IF to_regprocedure('pgrdf.drop_graph(bigint,boolean)') IS NOT NULL THEN
     SELECT COALESCE(array_agg(g.graph_id), ARRAY[]::bigint[]) INTO dead_ids
-      FROM (SELECT g.graph_id
-              FROM pgrdf._pgrdf_graphs g
-             WHERE g.iri LIKE 'urn:ckp:validate-scratch:%'
-               AND g.graph_id <> scratch_id
-               AND substring(g.iri from '^urn:ckp:validate-scratch:([0-9]+)$') IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a
-                                WHERE a.pid = substring(g.iri from '^urn:ckp:validate-scratch:([0-9]+)$')::int)
-               AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = g.graph_id)
-             LIMIT 25) g;
+      FROM pgrdf._pgrdf_graphs g
+     WHERE g.iri ~ '^urn:ckp:validate-scratch:[0-9]+$'
+       AND g.graph_id <> scratch_id
+       AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE g.iri = 'urn:ckp:validate-scratch:'||a.pid);
 
     FOREACH one_id IN ARRAY dead_ids LOOP
+      EXIT WHEN reaped >= 25;
       BEGIN
+        CONTINUE WHEN EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = one_id);
         PERFORM pgrdf.drop_graph(one_id, true);
         reaped := reaped + 1;
       EXCEPTION WHEN OTHERS THEN

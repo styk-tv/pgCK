@@ -3,6 +3,25 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.6.0 — in progress
+
+**Nobody waits for what others are writing**
+
+- The door answers everything that only looks before it goes on writing. A read waits for the one write that is running,
+  not for all that other chats have sent before it. What one chat sends stays in its order.
+- A message is answered as soon as it is there. Until now the worker noticed it at its next look, up to 0.1 s later.
+
+**A write takes less time**
+
+- The graph a record is judged by, which joins the law, the kernel's own rules and its adopted modules, is made again only
+  when one of them changed. Until now it was made for every record and for many a question. A change is seen in what the
+  graphs say, so also when somebody loads or edits one past the door.
+
+**Smaller**
+
+- `instance.verify` and `instance.explain` find a record by its `@id` as well. `instance.verify` answered `verified: false`
+  for a sound record that was named that way.
+
 ## 0.5.8 — 2026-12-29
 
 **A chat joins a wave by name**

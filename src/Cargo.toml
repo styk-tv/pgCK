@@ -1,6 +1,6 @@
 [package]
 name = "pgck"
-version = "0.5.8"
+version = "0.6.0"
 edition = "2021"
 description = "PostgreSQL Concept Kernel extension — NATS bridge + SHACL validator + materializer, in-database"
 license = "MIT"
@@ -57,7 +57,7 @@ pg_test = []
 #   - bgworker LISTENs ckp_ledger_appended, publishes via async-nats
 #   - JetStream-assist available when pgck.nats_js_stream GUC is set
 embedded-nats = ["dep:tokio"]
-nats-client = ["dep:tokio", "dep:async-nats", "dep:futures-util", "dep:nkeys", "dep:data-encoding"]
+nats-client = ["dep:tokio", "dep:async-nats", "dep:futures-util", "dep:nkeys", "dep:data-encoding", "dep:libc"]
 
 [dependencies]
 pgrx = "0.19"               # caret range, exactly as pgRDF — must match the
@@ -91,6 +91,8 @@ base64 = "0.22"              # base64url decode for the compact JWT segments (au
 # `jti`. Both optional + gated under nats-client (the callout runs only in the -nats build).
 nkeys = { version = "0.4", optional = true }
 data-encoding = { version = "2", optional = true }
+# kill(2), to wake the bridge worker from the thread that receives the messages.
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 pgrx-tests = "0.19"          # caret range, must match pgrx + cargo-pgrx

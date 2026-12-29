@@ -17,6 +17,7 @@ use pgrx::bgworkers::BackgroundWorker;
 use pgrx::spi::Spi;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// One inbound governed action awaiting dispatch on the bgworker thread.
 pub struct InboundAction {
@@ -50,6 +51,43 @@ pub struct Arrival {
 /// re-dispatches on its Trace-Id timeout, so dropping the tail is safe.
 const MAX_QUEUE: usize = 1000;
 
+/// The verbs that only look. They overtake what other chats have waiting to be written.
+///
+/// Any other verb keeps its place, so a new one never overtakes by accident, and so does a slow
+/// question like `instance.explain`. A chat's own order holds either way: an entry that does
+/// not belong here could make others wait, but not give anybody a wrong answer.
+/// `authority.mine` notes when the chat was last seen and is here all the same, because every
+/// chat begins with it.
+const READS: &[&str] = &[
+    "affordances",
+    "authority.mine",
+    "concept.match",
+    "decision.recall",
+    "instance.get",
+    "instance.query",
+    "instance.reach",
+    "instance.verify",
+    "instances.count",
+    "instances.last",
+    "instances.list",
+    "kernels.list",
+    "project.resolve",
+    "provenance",
+    "snapshot.board",
+    "surface.check",
+    "surface.declared",
+    "surface.explain",
+    "surface.refusals",
+    "surface.typecheck",
+    "surface.unshaped",
+    "wave.signals",
+    "wave.status",
+];
+
+/// How long one call of [`drain_and_dispatch`] goes on while messages keep coming. After that
+/// the worker looks after everything else once.
+const TURN: Duration = Duration::from_millis(500);
+
 fn queue() -> &'static Mutex<VecDeque<InboundAction>> {
     static Q: OnceLock<Mutex<VecDeque<InboundAction>>> = OnceLock::new();
     Q.get_or_init(|| Mutex::new(VecDeque::new()))
@@ -62,6 +100,7 @@ pub fn enqueue(action: InboundAction) {
             q.push_back(action);
         }
     }
+    crate::bgworker::wake();
 }
 
 fn arrivals() -> &'static Mutex<VecDeque<Arrival>> {
@@ -76,6 +115,7 @@ pub fn enqueue_arrival(arrival: Arrival) {
             q.push_back(arrival);
         }
     }
+    crate::bgworker::wake();
 }
 
 fn next_arrival() -> Option<Arrival> {
@@ -145,53 +185,86 @@ fn take_all() -> Vec<InboundAction> {
     }
 }
 
-/// Drain queued inbound actions and dispatch each through the governed door.
-/// Called from the bgworker `tick()` (which owns SPI). Each action runs in its own
-/// transaction; the typed result (or a structured `ok:false` on error, so the
-/// client's Trace-Id correlation still resolves) is queued for publish.
+/// Answer what is waiting, through the governed door. Called from the bgworker `tick()` (which
+/// owns SPI). Each action runs in its own transaction; the typed result (or a structured
+/// `ok:false` on error, so the client's Trace-Id correlation still resolves) is queued for
+/// publish.
 ///
-/// One arrival is handled at a time, and everyone who is not still waiting for their own is
-/// answered in between: creating a kernel takes a moment, and five new workspaces at once
-/// must not make each other wait. The messages are taken first and the waiting arrivals read
-/// second. An arrival is queued before its connection can send, so a new workspace's first
-/// call always finds its kernel.
+/// It goes in rounds: whoever has arrived, then everything that only looks, then ONE message
+/// that may write, and then the queue is looked at again. A read therefore waits for one write
+/// at most, not for all that others have sent before it, and a stream of reads holds up no
+/// writer for longer than one round. Creating a kernel takes a moment, so a round does that
+/// once at most.
+///
+/// The messages are taken first and the waiting arrivals read second. An arrival is queued
+/// before its connection can send, so a new workspace's first call always finds its kernel.
 ///
 /// `kernels_changed` runs after a kernel was created and before anyone is told, so whoever
-/// hears of the new kernel can log in to it at once.
-pub fn drain_and_dispatch(kernels_changed: impl Fn()) {
-    let mut held = Vec::new();
-    // Bounded, so a steady stream of arrivals cannot keep the rest of the tick from running.
-    // Whoever is still waiting at the end goes first next time.
-    let rounds = arriving().len();
-    for round in 0..=rounds {
-        held.extend(take_all());
-        let (ready, rest) = split_ready(held, &arriving());
-        held = rest;
-        for action in ready {
+/// hears of the new kernel can log in to it at once. `committed` runs at the end of each round
+/// and sends the notices of what was written in it.
+pub fn drain_and_dispatch(kernels_changed: impl Fn(), committed: impl Fn()) {
+    let end = Instant::now() + TURN;
+    let mut waiting = Vec::new();
+    loop {
+        let mut worked = false;
+        while let Some(arrival) = next_arrival() {
+            worked = true;
+            if arrive(&arrival) {
+                kernels_changed();
+                break;
+            }
+        }
+        waiting.extend(take_all());
+        let (now, later) = next_round(waiting, &arriving());
+        waiting = later;
+        worked |= !now.is_empty();
+        for action in now {
             answer(&action, &kernels_changed);
         }
-        if round < rounds {
-            if let Some(arrival) = next_arrival() {
-                if arrive(&arrival) {
-                    kernels_changed();
-                }
+        if !worked {
+            break;
+        }
+        committed();
+        if Instant::now() >= end {
+            // There may be more. The worker comes back at once instead of pausing.
+            crate::bgworker::wake();
+            break;
+        }
+    }
+    put_back(waiting);
+}
+
+/// What is answered in this round, and what stays. All reads that no earlier message of the same
+/// chat holds back come first, then the first message that is not a read. Nothing of a chat is
+/// taken while its own arrival is still queued. What stays keeps its order.
+///
+/// A chat is its login, not its connection: after a reload it asks on a new connection, and
+/// must not be answered before the write whose reply it lost. Connections without a login
+/// count as one chat.
+fn next_round(
+    waiting: Vec<InboundAction>,
+    arriving: &HashSet<String>,
+) -> (Vec<InboundAction>, Vec<InboundAction>) {
+    let mut held: HashSet<Option<String>> = arriving.iter().cloned().map(Some).collect();
+    let mut now = Vec::new();
+    let mut write = None;
+    let mut later = Vec::new();
+    for action in waiting {
+        if held.contains(&action.identity) {
+            later.push(action);
+        } else if READS.contains(&action.verb.as_str()) {
+            now.push(action);
+        } else {
+            held.insert(action.identity.clone());
+            if write.is_none() {
+                write = Some(action);
+            } else {
+                later.push(action);
             }
         }
     }
-    put_back(held);
-}
-
-/// The messages that can be answered now, and the ones whose sender's own arrival is still
-/// queued. Both keep their order.
-fn split_ready(
-    actions: Vec<InboundAction>,
-    arriving: &HashSet<String>,
-) -> (Vec<InboundAction>, Vec<InboundAction>) {
-    actions.into_iter().partition(|a| {
-        !a.identity
-            .as_ref()
-            .is_some_and(|sub| arriving.contains(sub))
-    })
+    now.extend(write);
+    (now, later)
 }
 
 fn put_back(actions: Vec<InboundAction>) {
@@ -287,21 +360,129 @@ mod tests {
         }
     }
 
+    /// What is answered in each round, until nothing is left to answer.
+    fn rounds(mut waiting: Vec<InboundAction>, arriving: &[&str]) -> Vec<Vec<String>> {
+        let arriving: HashSet<String> = arriving.iter().map(|s| s.to_string()).collect();
+        let mut out = Vec::new();
+        loop {
+            let (now, later) = next_round(waiting, &arriving);
+            if now.is_empty() {
+                return out;
+            }
+            waiting = later;
+            out.push(
+                now.iter()
+                    .map(|a| {
+                        let who = a.identity.as_deref().unwrap_or("-");
+                        format!("{who} {}", a.verb)
+                    })
+                    .collect(),
+            );
+        }
+    }
+
+    const READ: &str = "decision.recall";
+    const WRITE: &str = "decision.record";
+
     #[test]
-    fn only_those_still_arriving_wait_and_order_is_kept() {
-        let arriving = HashSet::from(["new".to_string()]);
-        let (ready, rest) = split_ready(
+    fn a_read_overtakes_what_others_write() {
+        let got = rounds(
             vec![
-                action(Some("new"), "a"),
-                action(Some("known"), "b"),
-                action(None, "c"),
-                action(Some("new"), "d"),
-                action(Some("known"), "e"),
+                action(Some("a"), WRITE),
+                action(Some("b"), WRITE),
+                action(Some("c"), READ),
+                action(Some("d"), READ),
             ],
-            &arriving,
+            &[],
         );
-        let verbs = |v: &[InboundAction]| v.iter().map(|a| a.verb.clone()).collect::<Vec<_>>();
-        assert_eq!(verbs(&ready), ["b", "c", "e"]);
-        assert_eq!(verbs(&rest), ["a", "d"]);
+        assert_eq!(
+            got,
+            [
+                vec![
+                    "c decision.recall",
+                    "d decision.recall",
+                    "a decision.record"
+                ],
+                vec!["b decision.record"],
+            ]
+        );
+    }
+
+    #[test]
+    fn what_one_chat_sends_keeps_its_order() {
+        let got = rounds(
+            vec![
+                action(Some("a"), READ),
+                action(Some("a"), WRITE),
+                action(Some("a"), READ),
+                action(Some("a"), WRITE),
+                action(Some("b"), WRITE),
+                action(Some("b"), READ),
+            ],
+            &[],
+        );
+        assert_eq!(
+            got,
+            [
+                vec!["a decision.recall", "a decision.record"],
+                vec!["a decision.recall", "a decision.record"],
+                vec!["b decision.record"],
+                vec!["b decision.recall"],
+            ]
+        );
+    }
+
+    #[test]
+    fn those_still_arriving_wait() {
+        let got = rounds(
+            vec![
+                action(Some("new"), WRITE),
+                action(Some("known"), WRITE),
+                action(None, READ),
+                action(Some("new"), READ),
+                action(Some("known"), READ),
+            ],
+            &["new"],
+        );
+        assert_eq!(
+            got,
+            [
+                vec!["- decision.recall", "known decision.record"],
+                vec!["known decision.recall"],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_verb_nobody_listed_keeps_its_place() {
+        let got = rounds(
+            vec![
+                action(Some("a"), WRITE),
+                action(Some("b"), "surface.grounding"),
+                action(Some("c"), "my.own.verb"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            got,
+            [
+                vec!["a decision.record"],
+                vec!["b surface.grounding"],
+                vec!["c my.own.verb"],
+            ]
+        );
+    }
+
+    /// `s105` runs every one of them in a transaction that cannot write.
+    #[test]
+    fn every_read_is_checked_against_the_database() {
+        let suite = include_str!("sql/test/s105_reads_go_first.sql");
+        for verb in READS {
+            assert!(
+                suite.contains(&format!("('{verb}',")),
+                "{verb} is not in s105"
+            );
+        }
+        assert!(READS.is_sorted());
     }
 }

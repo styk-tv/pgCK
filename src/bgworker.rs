@@ -24,6 +24,21 @@ use pgrx::bgworkers::BackgroundWorker;
 use pgrx::spi::Spi;
 use std::sync::OnceLock;
 
+/// Set once the worker runs, so that [`wake`] signals nothing but the worker.
+#[cfg(feature = "nats-client")]
+static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// End the worker's pause, from any thread. Without it a message waits for the next tick, which
+/// is most of the time that a read takes. PostgreSQL sets the latch of a process that gets
+/// SIGUSR1. Setting it from here directly is a server call, and those belong to the main thread.
+#[cfg(feature = "nats-client")]
+pub(crate) fn wake() {
+    if RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: both calls are async-signal-safe and touch no memory of this process.
+        unsafe { libc::kill(libc::getpid(), libc::SIGUSR1) };
+    }
+}
+
 #[cfg(feature = "embedded-nats")]
 static EMBEDDED_SERVER_STARTED: OnceLock<()> = OnceLock::new();
 
@@ -111,7 +126,23 @@ fn refresh_ledger_kernels() {
     }
 }
 
-/// One scheduler tick. Called by the bgworker loop on the latch interval.
+/// Whether the pause between two rounds of upkeep is over.
+fn upkeep_due() -> bool {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return true;
+    };
+    // A little early counts: the latch may time out just before the interval is full.
+    let pause = crate::TICK_INTERVAL.mul_f32(0.9);
+    if last.is_some_and(|at| at.elapsed() < pause) {
+        return false;
+    }
+    *last = Some(std::time::Instant::now());
+    true
+}
+
+/// One scheduler tick. Called by the bgworker loop on the latch interval, and as soon as a
+/// message is there.
 pub fn tick() {
     #[cfg(feature = "embedded-nats")]
     start_server_once(&EMBEDDED_SERVER_STARTED, || {
@@ -162,6 +193,7 @@ pub fn tick() {
                 .map(|account| crate::nats_client::CalloutContext { auth, account });
             // Inbound relay (F1-inbound): governed WSS writes via ckp.dispatch, identity from
             // the broker-enforced subject scope.
+            RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::nats_client::init_relay(url.clone(), callout);
             // Outbound publish thread + outbox drain (CKA-6).
             crate::nats_client::init(url, js_stream);
@@ -183,16 +215,29 @@ pub fn tick() {
         // Roster union, ledger half — refreshed here (SPI-bound, extension
         // present), consumed by the next tick's refresh_callout_policy.
         refresh_ledger_kernels();
-        crate::inbound_dispatch::drain_and_dispatch(|| {
-            // A kernel was just created: logins grant it now, not in 5 seconds.
-            if let Ok(mut last) = LEDGER_LAST.lock() {
-                *last = None;
-            }
-            refresh_ledger_kernels();
-            crate::refresh_callout_policy();
-        });
-        let _ = crate::publish_drain::drain_once();
+        crate::inbound_dispatch::drain_and_dispatch(
+            || {
+                // A kernel was just created: logins grant it now, not in 5 seconds.
+                if let Ok(mut last) = LEDGER_LAST.lock() {
+                    *last = None;
+                }
+                refresh_ledger_kernels();
+                crate::refresh_callout_policy();
+            },
+            || {
+                let _ = crate::publish_drain::drain_once();
+            },
+        );
     }
+
+    // The rest keeps its pace, however often a message wakes the worker.
+    if !upkeep_due() {
+        return;
+    }
+
+    // What was written without a message, by a direct SQL session or by the upkeep below.
+    #[cfg(feature = "nats-client")]
+    let _ = crate::publish_drain::drain_once();
 
     // ε-materialize over-budget drain (T6): SPI-only, independent of NATS, so it runs every
     // tick regardless of feature set. Normally a cheap no-op (Model A is lazy — the job queue

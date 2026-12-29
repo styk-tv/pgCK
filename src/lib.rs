@@ -13,6 +13,10 @@
 //! the governed SPI dispatch path described in
 //! docs/specs/2026-05-16-pgck-core-design.md.
 
+// The baseline SQL is copied into the library at compile time, byte by byte. It is large enough
+// that the compiler asks whether that will ever end. It does.
+#![allow(long_running_const_eval)]
+
 use pgrx::bgworkers::*;
 use pgrx::prelude::*;
 use std::time::Duration;
