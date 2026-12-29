@@ -7,7 +7,7 @@
 //!   1. Calls `BackgroundWorker::transaction(...)` to enter SPI.
 //!   2. Issues `DELETE FROM ckp.outbox WHERE seq IN (SELECT seq FROM
 //!      ckp.outbox ORDER BY seq LIMIT 100) RETURNING ...` — atomic
-//!      drain of up to 100 rows.
+//!      drain of up to 100 rows, sent in the order they were written.
 //!   3. For each drained row: decode the JSONB header map, call into
 //!      `nats_client::publish` (and `publish_js` if `pgck.nats_js_stream`
 //!      is set), stamp `Nats-Msg-Id` from the ledger.seq for JS dedup,
@@ -24,10 +24,13 @@ use pgrx::spi::Spi;
 
 use crate::nats_client;
 
+// DELETE returns its rows in any order, and a claim that is settled must not arrive before the
+// question it answers. So they are put back in the order they were written.
 const DRAIN_QUERY: &str = "\
-DELETE FROM ckp.outbox \
+WITH gone AS (DELETE FROM ckp.outbox \
 WHERE seq IN (SELECT seq FROM ckp.outbox ORDER BY seq LIMIT 100) \
-RETURNING ledger_seq, subject, payload, headers";
+RETURNING seq, ledger_seq, subject, payload, headers) \
+SELECT ledger_seq, subject, payload, headers FROM gone ORDER BY seq";
 
 struct DrainedRow {
     ledger_seq: i64,

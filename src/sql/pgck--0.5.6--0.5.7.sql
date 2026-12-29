@@ -2,7 +2,7 @@
 --
 -- A repeated question stays a question, and a claim says whose way it is.
 
-
+DROP FUNCTION IF EXISTS ckp._tell_workspaces(text, jsonb, text);
 DROP FUNCTION IF EXISTS ckp._claims_of(text);
 
 CREATE INDEX IF NOT EXISTS instances_way_idx ON ckp.instances ((body->>'https://conceptkernel.org/ontology/v3.11/core#wayOf')) WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision';
@@ -322,7 +322,21 @@ AS $function$
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp._tell_workspaces(p_iri text, p_vote jsonb DEFAULT NULL, p_rewords text DEFAULT NULL)
+CREATE OR REPLACE FUNCTION ckp._hears_of(p_body jsonb)
+ RETURNS text[]
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT ckp._circle(p_body)
+         || CASE WHEN ckp._way(p_body->>(C||'wayOf')) = 'person' AND p_body->>(C||'decisionState') <> 'waiting'
+                 THEN array_remove(ckp._workspaces_of(p_body->>(C||'wayOf')),
+                                   substring(p_body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/')) END
+    FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._tell_workspaces(p_iri text, p_vote jsonb DEFAULT NULL, p_rewords text DEFAULT NULL, p_but text[] DEFAULT '{}')
  RETURNS void
  LANGUAGE sql
  SECURITY DEFINER
@@ -332,24 +346,23 @@ AS $function$
   SELECT l.seq, format('event.kernel.%s.claim', t.workspace),
          convert_to(jsonb_strip_nulls(jsonb_build_object(
            'id', p_iri, 'from', d.kernel, 'topic', d.body->>(C||'topic'), 'state', d.body->>(C||'decisionState'),
-           'decision', d.body->>'http://www.w3.org/2000/01/rdf-schema#label', 'vote', p_vote,
-           'for', ckp._way(d.body->>(C||'wayOf')),
+           'decision', d.body->>'http://www.w3.org/2000/01/rdf-schema#label', 'vote', p_vote - 'id',
+           'for', ckp._way(d.body->>(C||'wayOf')), 'replaces', d.body->>(C||'replaces'),
            'rewords', p_rewords, 'rule', CASE WHEN d.body->>(C||'workingRule') = 'true' THEN true END))::text, 'UTF8'),
          jsonb_build_object('Ck-Seq', l.seq::text, 'Content-Type', 'application/json',
            -- the stream drops a second message with the same id, and the record's own event has the ledger's
            'Nats-Msg-Id', format('claim-%s-%s-%s', pg_current_xact_id(), t.workspace, substring(p_iri from '[0-9]+$')),
            'by', concat_ws('_', ckp._me(), ckp._session()))
     FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
-         CROSS JOIN LATERAL (SELECT i.body, substring(i.body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/') AS kernel
+         CROSS JOIN LATERAL (SELECT i.id, i.body, substring(i.body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/') AS kernel
                                FROM ckp.instances i WHERE i.body->>'@id' = p_iri AND i.body->>'type' = C||'Decision') d
-         CROSS JOIN LATERAL (SELECT ckp._way(d.body->>(C||'wayOf')) = 'person' AS person) y
          CROSS JOIN LATERAL (
-           SELECT DISTINCT u.name FROM unnest(ckp._circle(d.body)
-               || CASE WHEN p_vote IS NOT NULL THEN d.kernel END
-               || CASE WHEN y.person AND d.body->>(C||'decisionState') <> 'waiting'
-                       THEN array_remove(ckp._workspaces_of(d.body->>(C||'wayOf')), d.kernel) END) u(name)) t(workspace)
-         CROSS JOIN (SELECT max(seq) AS seq FROM ckp.ledger) l
-   WHERE (d.body ? (C||'sharedWith') OR y.person) AND t.workspace IS NOT NULL;
+           SELECT DISTINCT u.name FROM unnest(ckp._hears_of(d.body) || CASE WHEN p_vote IS NOT NULL THEN d.kernel END) u(name)
+            WHERE u.name <> ALL (p_but)) t(workspace)
+         -- 0.5.7: the number of the vote, or of the claim itself. A client takes a second message with
+         -- the same Ck-Seq on one subject for a repeat, and one act can change two claims.
+         CROSS JOIN LATERAL (SELECT max(g.seq) AS seq FROM ckp.ledger g WHERE g.instance_id = COALESCE(p_vote->>'id', d.id)) l
+   WHERE (d.body ? (C||'sharedWith') OR ckp._way(d.body->>(C||'wayOf')) = 'person') AND t.workspace IS NOT NULL;
 $function$
 ;
 
@@ -438,7 +451,9 @@ BEGIN
        AND d.way = CASE WHEN v_body->>(C||'wayOf') = 'urn:ckp:'||w.name||'/kernel' THEN 'kernel' ELSE 'workspace' END
   LOOP
     PERFORM ckp._move_decision(v_iri, jsonb_build_object(C||'decisionState', 'replaced'));
-    PERFORM ckp._tell_workspaces(v_iri);
+    -- whoever hears of the new one reads there which one it replaces
+    PERFORM ckp._tell_workspaces(v_iri, p_but => CASE WHEN v_iri = v_body->>(C||'replaces')
+      THEN ckp._hears_of(v_body) || substring(v_body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/') ELSE '{}' END);
   END LOOP;
 END;
 $function$
@@ -765,7 +780,7 @@ BEGIN
   IF v_settled THEN PERFORM ckp._takes_over(v_iri); END IF;
   PERFORM ckp._tell_workspaces(v_iri, NULL, v_draft.iri);
   -- a workspace that is not named any more still has the old one open in its chat
-  IF v_draft.iri IS NOT NULL AND NOT v_draft.circle <@ v_with THEN PERFORM ckp._tell_workspaces(v_draft.iri); END IF;
+  IF v_draft.iri IS NOT NULL AND NOT v_draft.circle <@ v_with THEN PERFORM ckp._tell_workspaces(v_draft.iri, p_but => v_with); END IF;
   RETURN jsonb_build_object('ok', true, 'id', v_iri, 'agreement', ckp._agreement(v_iri),
       'decision', ckp._decision(v_iri) || COALESCE((SELECT y.shown FROM ckp._layers(v_proj) y WHERE y.iri = v_iri), '{}'::jsonb))
       || COALESCE((SELECT jsonb_build_object('differs', jsonb_agg(jsonb_build_object('from', x.workspace, 'id', t.d->>'id',
@@ -841,7 +856,7 @@ BEGIN
       PERFORM ckp._takes_over(p_iri);
     END IF;
   END IF;
-  PERFORM ckp._tell_workspaces(p_iri, jsonb_build_object('by', regexp_replace(v_voice, '^kernel:', ''),
+  PERFORM ckp._tell_workspaces(p_iri, jsonb_build_object('id', v_vid, 'by', regexp_replace(v_voice, '^kernel:', ''),
                                                          'value', p_value, 'reason', p_reason));
   RETURN jsonb_build_object('ok', true, 'vote', v_vid, 'value', p_value,
                             'decision', ckp._decision(p_iri), 'agreement', ckp._agreement(p_iri));

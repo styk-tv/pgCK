@@ -52,7 +52,8 @@ async function connect(token) {
         buf = buf.subarray(end + 4 + size);
         const trace = /Trace-Id: ?(\S+)/i.exec(body.subarray(0, head).toString())?.[1];
         const by = /^by: ?(\S+)/im.exec(body.subarray(0, head).toString())?.[1];
-        const msg = { subject: a[0], trace, by, data: JSON.parse(body.subarray(head).toString() || 'null') };
+        const seq = Number(/^Ck-Seq: ?(\d+)/im.exec(body.subarray(0, head).toString())?.[1]);
+        const msg = { subject: a[0], trace, by, seq, data: JSON.parse(body.subarray(head).toString() || 'null') };
         c.got.push(msg);
         c.waiting.get(trace)?.(msg.data);
         continue;
@@ -312,6 +313,25 @@ await check('what the person wants holds in all their workspaces, and one of the
   must(memory.latest.some((x) => x.id === own.id && x.over) && !memory.latest.some((x) => x.id === d.id), memory);
   const c = await connect(bot(bob, O, 'way', `check/${O}`));
   must(!(await c.call(O, 'decision.recall', { workspace: ka, topic })).decisions.length, 'another person got it');
+  me.close(); me = await connect(person(ann));       // it ends with this check
+  must((await me.call(ka, 'kernel.vote', { about: d.id, value: 'reject' })).decision?.state === 'rejected', 'the person could not end it');
+});
+await check('what replaces a shared claim is heard, and records arrive in the order they were made', async () => {
+  const [ka, kb] = [`next-a-${run}`, `next-b-${run}`];
+  const [a, b] = await Promise.all([ka, kb].map((k) => connect(bot(ann, k, 'claude', `check/${k}`))));
+  await Promise.all([a.call(ka, 'authority.mine'), b.call(kb, 'authority.mine')]);
+  const claim = { topic: `next-${run}`, decision: 'Small steps', reason: 'r' };
+  const old = await a.call(ka, 'decision.record', { ...claim, with: [kb] });
+  must((await b.call(kb, 'kernel.vote', { about: old.id, value: 'approve' })).decision?.state === 'settled', old);
+  await sleep(400);                                    // what that sends is not part of this
+  a.listen(`event.kernel.${ka}.>`); b.listen(`event.kernel.${kb}.claim`);
+  const d = await a.call(ka, 'decision.record', { ...claim, for: 'person', quote: 'small steps', replaces: old.id });
+  await a.call(ka, 'kernel.propose_change', klass(ka, 'Pen'));
+  await sleep(600);
+  const told = b.got.filter((m) => m.subject.endsWith('.claim'));
+  must(told.length === 1 && told[0].data.id === d.id && told[0].data.replaces === old.id, told);
+  const made = a.got.filter((m) => m.subject.endsWith('.sealed')).map((m) => m.seq);
+  must(made.length > 4 && made.every((n, i) => !i || n > made[i - 1]), made);
   me.close(); me = await connect(person(ann));       // it ends with this check
   must((await me.call(ka, 'kernel.vote', { about: d.id, value: 'reject' })).decision?.state === 'rejected', 'the person could not end it');
 });

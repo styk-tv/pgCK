@@ -188,6 +188,10 @@ SELECT pg_temp.act('h2', 'local-kim-s103-two_c', 's103-two', 'kernel.vote', pg_t
 SELECT pg_temp.act('h3', 'local-kim-s103-two_c', 's103-two', 'decision.record', pg_temp.d('ask', 'Ask first', jsonb_build_object('for', 'person', 'quote', 'zebra ask', 'replaces', pg_temp.id('h1'))));
 SELECT pg_temp.want('D5 a claim shared among their own workspaces needs no vote for that', 'h3',
   $$pg_temp.now_('h3') = 'person/settled/user-reported' AND NOT r->'decision' ? 'with' AND pg_temp.now_('h1') LIKE 'workspace/replaced/%'$$);
+SELECT pg_temp.want('D5a each of them hears once: the new one, and what it replaces', 'h3',
+  $$(SELECT count(*) = 4 AND count(DISTINCT subject) = 4
+            AND bool_and(body @> jsonb_build_object('id', pg_temp.id('h3'), 'state', 'settled', 'replaces', pg_temp.id('h1')))
+       FROM s103_event WHERE k = 'h3')$$);
 SELECT pg_temp.act('h4', 'local-kim-s103-one_c', 's103-one', 'decision.record', pg_temp.d('dates', 'Dates as numbers', '{"for":"person","quote":"zebra dates"}'));
 SELECT pg_temp.want('D6 one that other people hold to stays theirs', 'h4', $$r->>'error' = 'invalid_for' AND r->>'hint' LIKE '%s103-lee%' AND pg_temp.now_('f5') LIKE 'kernel/settled/%'$$);
 SELECT pg_temp.act('h5', 'local-kim-s103-one_c', 's103-one', 'decision.record', pg_temp.d('ask', 'Ask first', '{"for":"workspace"}'));

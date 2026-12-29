@@ -30,6 +30,10 @@ All notable changes to `pgCK` are logged here.
   read by its id, without the quote.
 - `authority.mine`: `memory.settled` counts the topics that hold here, each once.
 - New refusals: `invalid_for`, `no_person`.
+- Fixed: when one act changed two claims, both `claim` events had the same `Ck-Seq`. The client takes the second for a
+  repeat and drops it, so a workspace could hear that a claim was replaced and not what replaced it. Each event has the
+  number of its own record now. The new claim's event says what it `replaces`, and that one is not announced again.
+- Fixed: events written in one act could be sent in another order than they were made.
 - **After an update** the law has to be loaded once, `CALL ckp.boot()`. The local door does that by itself.
 
 ## 0.5.6 — 2026-12-29

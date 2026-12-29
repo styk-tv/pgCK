@@ -185,7 +185,8 @@ SELECT pg_temp.want('C14 it proposes another one, which waits for the rest of th
 SELECT pg_temp.act('c15', 'local-cat-s99-one_codex', 's99-one', 'kernel.vote', pg_temp.v('rep', 'approve'));
 SELECT pg_temp.want('C15 their yes replaces the old one', 'c15',
   $$r->'decision'->>'state' = 'settled' AND pg_temp.now_('c') = 'replaced/self-agreed'
-    AND pg_temp.told('c15') = 's99-one settled, s99-two replaced, s99-two settled'$$);
+    AND pg_temp.told('c15') = 's99-one settled, s99-two settled'
+    AND (SELECT bool_and(body->>'replaces' = pg_temp.id('c')) FROM s99_event WHERE k = 'c15')$$);
 
 SELECT pg_temp.act('c16', 'local-cat-s99-one_claude', 's99-one', 'decision.record', pg_temp.d('names', 'x', '{"with":["s99-two","s99-nobody"]}'));
 SELECT pg_temp.want('C16 an unknown name is refused', 'c16', $$r->>'error' = 'unknown_workspace' AND r->>'workspace' = 's99-nobody'$$);
@@ -364,5 +365,18 @@ SELECT :'e'::jsonb->>'hint' LIKE '%key: colour; declared: https://e.org#size, ht
 \echo :e
 SELECT 1/0;
 \endif
+
+-- 0.5.7: the client drops a second message with the same Ck-Seq on one subject as a repeat, so each
+-- event has its own. Two claims that change in one act had the same, and one of them was never heard.
+DO $$ BEGIN
+  IF (SELECT count(*) FROM s99_event) < 20 OR EXISTS (
+       SELECT 1 FROM s99_event GROUP BY subject, headers->>'Ck-Seq' HAVING count(*) > 1) THEN
+    RAISE EXCEPTION 's99 FAIL (E6): % events, one number twice: %', (SELECT count(*) FROM s99_event),
+      (SELECT string_agg(concat_ws(' ', e.k, e.subject, e.body->>'state', e.headers->>'Ck-Seq'), ', ')
+         FROM s99_event e WHERE EXISTS (SELECT 1 FROM s99_event x WHERE x.subject = e.subject
+           AND x.headers->>'Ck-Seq' = e.headers->>'Ck-Seq' AND x.ctid <> e.ctid));
+  END IF;
+  RAISE NOTICE 's99 PASS (E6 no two events for one workspace have the same number)';
+END $$;
 
 SELECT 's99 PASS: shared decisions';
