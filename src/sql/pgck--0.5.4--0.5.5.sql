@@ -2547,6 +2547,18 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp.dispatch(p_verb text, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET jit TO 'off'
+AS $function$
+BEGIN
+  RETURN ckp._refusal_envelope(COALESCE(ckp._enter(p_verb), ckp._dispatch_route(p_verb, p_payload)));
+END;
+$function$;
+
 CREATE OR REPLACE FUNCTION ckp.project_links(p_project text, p_instance_id text, p_body jsonb)
  RETURNS integer
  LANGUAGE plpgsql
@@ -3446,6 +3458,77 @@ AS $function$
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp.arrive(p_sub text, p_kind text, p_person text, p_kernel text, p_repository text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET jit TO 'off'
+AS $function$
+DECLARE
+  C          text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_known    text;
+  v_conflict jsonb;
+  v_created  boolean := false;
+  v_error    text;
+  v_res      jsonb;
+  v_me       text := ckp._identity(p_sub);
+  v_session  text := 'urn:ckp:participant:'||p_sub;
+BEGIN
+  IF p_kernel IS NOT NULL AND p_repository IS NOT NULL THEN
+    SELECT a.repository INTO v_known FROM ckp.arrivals a
+     WHERE a.kernel = p_kernel AND a.repository IS NOT NULL AND a.conflict IS NULL
+     ORDER BY a.first_seen LIMIT 1;
+    IF v_known <> p_repository THEN
+      v_conflict := jsonb_build_object('repository', v_known, 'use', ckp._slug(p_repository));
+    END IF;
+  END IF;
+
+  -- All sessions of a workspace share its row. One that uses a taken name gets its own, under
+  -- the full name with the "_", which no identity has.
+  INSERT INTO ckp.arrivals AS a (participant, kind, person, kernel, repository, conflict)
+  VALUES (CASE WHEN v_conflict IS NOT NULL AND v_me <> p_sub THEN v_session ELSE ckp._participant(v_me) END,
+          p_kind, ckp._participant(p_person), p_kernel, p_repository, v_conflict)
+  ON CONFLICT (participant) DO UPDATE SET
+    kind = EXCLUDED.kind, person = EXCLUDED.person, kernel = EXCLUDED.kernel,
+    repository = COALESCE(EXCLUDED.repository, a.repository), conflict = EXCLUDED.conflict,
+    created = false, error = NULL, last_seen = now();
+  IF v_conflict IS NULL AND v_me <> p_sub THEN
+    DELETE FROM ckp.arrivals WHERE participant = v_session;
+  END IF;
+
+  IF p_kind = 'bot' AND p_kernel IS NOT NULL AND v_conflict IS NULL
+     AND NOT EXISTS (SELECT 1 FROM ckp.instances
+                      WHERE body->>'@id' = 'urn:ckp:'||p_kernel||'/kernel' AND body->>'type' = C||'Kernel') THEN
+    BEGIN
+      PERFORM set_config('ckp.requester', v_me, true);
+      PERFORM set_config('ckp.connection', p_sub, true);
+      PERFORM set_config('ckp.project', p_kernel, true);
+      IF pgrdf.graph_id('urn:ckp:'||p_kernel||'/kernel/ck') IS NOT NULL
+         AND EXISTS (SELECT 1 FROM pgrdf.sparql(format(
+               'SELECT ?s WHERE { GRAPH <urn:ckp:%s/kernel/ck> { ?s ?p ?o } } LIMIT 1', p_kernel))) THEN
+        -- Germination clears this graph. Someone filled it from inside the database, so
+        -- replacing it is their decision, not a side effect of connecting.
+        v_error := format('kernel graph %s already holds data that was loaded directly into the database. Germinate it explicitly with kernel.germinate to replace that data.', p_kernel);
+      ELSE
+        v_res := ckp.germinate_kernel(p_kernel, p_kernel, NULL, 'bot');
+        v_created := COALESCE((v_res->>'ok')::boolean, false);
+        IF NOT v_created THEN v_error := v_res->>'error'; END IF;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_created := false;
+      v_error := SQLERRM;
+      IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+    END;
+    UPDATE ckp.arrivals SET created = v_created, error = v_error WHERE participant = ckp._participant(v_me);
+  END IF;
+
+  RETURN jsonb_strip_nulls(jsonb_build_object('kind', p_kind, 'kernel', p_kernel,
+    'created', v_created, 'conflict', v_conflict, 'error', v_error));
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._arrival_report(p_project text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -3643,6 +3726,12 @@ BEGIN
     -- silently got {}.
     'proposalDetail',    COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb)
   );
+  -- 0.5.5 — what can never be agreed here is answered before anything is written.
+  v_res := ckp._type_refusal(v_body, v_target);
+  IF v_res IS NOT NULL THEN
+    RETURN v_res || jsonb_build_object('op', v_op, 'note', v_note);
+  END IF;
+
   -- 0.5.2 — proposing is agreeing, and a change that settles at once takes
   -- effect in this call. If it cannot take effect, nothing is recorded: a proposal that
   -- everyone needed has approved and that can never land would only be litter.

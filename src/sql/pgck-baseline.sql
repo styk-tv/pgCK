@@ -6583,11 +6583,14 @@ AS $function$
   FROM ckp.instances i WHERE i.id = p_id), '{}'::jsonb);
 $function$;
 
+-- No JIT behind the door: the planner overrates queries over functions that return sets, and
+-- compiling one then takes hundreds of milliseconds where running it takes a few.
 CREATE OR REPLACE FUNCTION ckp.dispatch(p_verb text, p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET jit TO 'off'
 AS $function$
 BEGIN
   RETURN ckp._refusal_envelope(COALESCE(ckp._enter(p_verb), ckp._dispatch_route(p_verb, p_payload)));
@@ -8276,6 +8279,7 @@ CREATE OR REPLACE FUNCTION ckp.arrive(p_sub text, p_kind text, p_person text, p_
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET jit TO 'off'
 AS $function$
 DECLARE
   C          text := 'https://conceptkernel.org/ontology/v3.11/core#';
@@ -8577,6 +8581,12 @@ BEGIN
     -- silently got {}.
     'proposalDetail',    COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb)
   );
+  -- 0.5.5 — what can never be agreed here is answered before anything is written.
+  v_res := ckp._type_refusal(v_body, v_target);
+  IF v_res IS NOT NULL THEN
+    RETURN v_res || jsonb_build_object('op', v_op, 'note', v_note);
+  END IF;
+
   -- 0.5.2 — proposing is agreeing, and a change that settles at once takes
   -- effect in this call. If it cannot take effect, nothing is recorded: a proposal that
   -- everyone needed has approved and that can never land would only be litter.

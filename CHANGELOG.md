@@ -59,6 +59,11 @@ All notable changes to `pgCK` are logged here.
 - Fixed: after an update of the shared law, or after adopting a module, a kernel reported `healthy: false` and
   `SURFACE DRIFT` although nothing was wrong. `note` now says that the law was updated or a module was adopted.
 
+**Faster on PostgreSQL with JIT**
+
+- Calls through the door and sign-ins run without the JIT compiler. PostgreSQL overrated some small queries and
+  spent longer on compiling them than on running them.
+
 **Through which client**
 
 - `decision.record`, `kernel.vote` and `kernel.propose_change` take `client`, for example `pgck-mcp 0.5.17`.

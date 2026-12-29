@@ -6,6 +6,7 @@
 -- Part D: a kernel goes to a new owner when the present one says so, and only then.
 -- Part E: a decision and every answer say which client they came through.
 -- Part F: a type is changed only where it is declared.
+-- Part G: a call does not wait for the JIT compiler.
 --
 -- Same method as s97 to s99: every act goes through the function the bridge calls, one per
 -- statement. The events of an act are read in its own transaction, before the worker sends them.
@@ -257,6 +258,7 @@ DO $$
 DECLARE
   C text := 'https://conceptkernel.org/ontology/v3.11/core#'; r record; v jsonb;
   v_before bigint := (SELECT count(*) FROM ckp.instances);
+  v_tried  bigint := (SELECT last_value FROM ckp.ledger_seq_seq);   -- counts what was undone, too
 BEGIN
   FOR r IN SELECT op, t.type, t.home FROM unnest(ARRAY['add_class', 'add_property', 'set_transition_map']) op,
              (VALUES (C||'Vote', 'urn:ckp:core'), (C||'Decision', 'urn:ckp:core'), (C||'NotYetThere', 'urn:ckp:core'),
@@ -269,6 +271,7 @@ BEGIN
       RAISE EXCEPTION 's100 FAIL (F1): % on % — got %', r.op, r.type, v; END IF;
   END LOOP;
   IF (SELECT count(*) FROM ckp.instances) <> v_before THEN RAISE EXCEPTION 's100 FAIL (F1): a refused change left a record'; END IF;
+  IF (SELECT last_value FROM ckp.ledger_seq_seq) <> v_tried THEN RAISE EXCEPTION 's100 FAIL (F1): it was written and undone before the no'; END IF;
   RAISE NOTICE 's100 PASS (F1 the law, a module and another project are refused, for every way to change a type)';
 END $$;
 SELECT pg_temp.act('t1', 'local-eve-s100-three_claude', 's100-three', 'kernel.propose_change', pg_temp.change('add_class', 'urn:ckp:s100-three/type/Ship'));
@@ -277,5 +280,15 @@ SELECT pg_temp.act('t2', 'local-eve-s100-three_claude', 's100-three', 'kernel.pr
 SELECT pg_temp.want('F3 and a public name that nobody here declares', 't2', $$r->>'state' = 'applied'$$);
 SELECT pg_temp.act('t3', 'local-eve-s100-three_claude', 's100-three', 'decision.record', pg_temp.d('still', 'It still decides'));
 SELECT pg_temp.want('F4 and it decides as before', 't3', $$r->'decision'->>'state' = 'settled'$$);
+
+-- ── G. nothing behind the door waits for the JIT compiler ─────────────────────
+DO $$
+DECLARE v text;
+BEGIN
+  SELECT string_agg(f, ', ') INTO v FROM unnest(ARRAY['ckp.dispatch(text,jsonb)', 'ckp.arrive(text,text,text,text,text)']) f
+   WHERE NOT EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid = f::regprocedure AND 'jit=off' = ANY(p.proconfig));
+  IF v IS NOT NULL THEN RAISE EXCEPTION 's100 FAIL (G1): % runs with the JIT compiler', v; END IF;
+  RAISE NOTICE 's100 PASS (G1 a call and a sign-in run without it)';
+END $$;
 
 SELECT 's100 PASS: the owner decides';

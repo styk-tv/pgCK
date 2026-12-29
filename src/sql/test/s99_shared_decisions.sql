@@ -328,6 +328,10 @@ DO $$ BEGIN
   FOR n IN 1..62 LOOP
     PERFORM ckp._dispatch_safe('decision.record', pg_temp.d('t-'||n, 'Point '||n));
   END LOOP; END $$;
+-- one transaction made them all, so say when each was made: the clock of a virtual machine may step
+UPDATE ckp.instances SET ts_created = ts_created + substring(body->>'https://conceptkernel.org/ontology/v3.11/core#topic' from '^t-([0-9]+)$')::int * interval '1 ms'
+ WHERE body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' = 'urn:ckp:s99-n2/kernel/ck'
+   AND body->>'https://conceptkernel.org/ontology/v3.11/core#topic' ~ '^t-[0-9]+$';
 SELECT pg_temp.act('f1', 'local-cat-s99-n2_claude', 's99-n2', 'authority.mine', '{}');
 SELECT pg_temp.want('D8 a chat knows the topic of what is in force, sixty at most', 'f1',
   $$jsonb_array_length(r->'memory'->'topics') = 60 AND r->'memory'->'topics'->>0 = 't-62' AND r->'memory'->>'moreTopics' = '2'$$);
