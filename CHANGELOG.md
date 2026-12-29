@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.5.8 — in progress
+## 0.5.8 — 2026-12-29
 
 **A chat joins a wave by name**
 
