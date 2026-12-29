@@ -24,6 +24,8 @@ All notable changes to `pgCK` are logged here.
 - A change of a type takes less than half the time. It refreshed the statistics of the whole store seven times.
 - `surface.check` no longer measures what each kernel takes on disk, which was half of its time and most of its reply.
   `{"perKernel": true}` adds it, as `storage.perKernel`.
+- `surface.check` answers with the number of kernels on the door, `roster.counts`, not with all their names three times.
+  `{"roster": true}` gives the names. On a door with 500 workspaces that was nine tenths of what every chat reads first.
 
 **What is judged is what is kept**
 
@@ -31,11 +33,28 @@ All notable changes to `pgCK` are logged here.
   seemed to be there. Such a text is judged as text now, and kept as it was sent. The names of a record, a type and a
   property are IRIs or the record is refused, with the new `not_an_iri`. Every version before this one is affected.
   Two doors with 5,700 records had none of that kind.
+- A query that is registered as a verb is a SELECT or an ASK, else the new `not_a_question`. An update was accepted and
+  ran with the rights of the substrate, so a kernel that agrees with itself could write into any graph, the law among them,
+  past votes, ledger and epoch. An update that is stored already does not run any more. Every version before this one is
+  affected. Two doors had none.
+- The title of a goal could add statements to its kernel's board, and with them a type nobody had agreed to. It is text
+  now. A title with a backslash or a line break is kept as well, which was refused before.
+- A verb that every kernel has cannot be replaced by the kernel `pgck`, whose rows those verbs are, nor by anybody when it is
+  one a kernel is changed with (`verb_is_built_in`). A workspace that was called `pgck` could change `decision.record` for
+  everybody.
+- How a record changes, `instance.transition`, is said by the kernel it was made in and what that kernel adopted. A step that
+  stood in any other graph counted too.
+- A type that is not an IRI is refused by name wherever it is sent, with `not_an_iri`, or `type_must_be_iri` for a plain word.
+  It went into a query as it was.
 
 **Smaller**
 
 - `instance.verify` and `instance.explain` find a record by its `@id` as well. `instance.verify` answered `verified: false`
   for a sound record that was named that way.
+- `instance.create` says so when it was sent an `@id`: a new record is named by the door (`id_not_used` in `warnings`).
+- `concept.match` finds a record whose label has a line break.
+- `ckp.boot()` takes the store's lock before it empties the law, like every call that writes. After an update from an older
+  version a claim and the boot could wait for each other, and one of them failed.
 - pgCK installs into a database that has pgRDF already. With pgRDF 0.6.44 `CREATE EXTENSION pgck` failed there.
 - `instance.explain` tells how many statements the graph holds about the record that was asked for, and how many of them
   were inferred. It counted the whole store, up to a second on a large door, and said the same for every record.

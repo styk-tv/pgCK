@@ -739,6 +739,8 @@ CREATE OR REPLACE PROCEDURE ckp.boot(IN p_core_ttl_path text DEFAULT '/ontology/
 AS $procedure$
 DECLARE v_core INT; v_ttl TEXT; v_shapes INT;
 BEGIN
+  -- like every call that writes: a record on its way has the store's lock and waits for the law
+  PERFORM ckp._store_first();
   PERFORM pgrdf.shmem_reset();
   -- P0-A0 (pgCK#23): resolve the core graph BY IRI and record the id it got.
   -- Never assume an id from config. Two paths bound graphs — one by explicit
@@ -1237,6 +1239,19 @@ CREATE OR REPLACE FUNCTION ckp._is_iri(p text)
 AS $function$ SELECT p ~ '^[A-Za-z][A-Za-z0-9+.-]*:.' AND p !~ '[[:space:][:cntrl:]"<>{}|\\^`]' $function$
 ;
 
+-- NULL when p_type can name a type, else the refusal.
+CREATE OR REPLACE FUNCTION ckp._type_name_refusal(p_type text)
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'type', p_type,
+           'error', CASE WHEN position(':' in p_type) = 0 THEN 'type_must_be_iri' ELSE 'not_an_iri' END)
+   WHERE ckp._is_iri(p_type) IS NOT TRUE
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._body_to_ttl(p_body jsonb, p_subj text)
  RETURNS text
  LANGUAGE sql
@@ -1286,7 +1301,7 @@ BEGIN
     ELSIF jsonb_typeof(v_val) = 'boolean' THEN v_obj := v_val::text;
     ELSIF jsonb_typeof(v_val) = 'string'  THEN
       s := v_val #>> '{}';
-      IF s ~ '^[a-z]' AND ckp._is_iri(s) AND (v_d IS NULL OR v_d = '') THEN
+      IF s ~ '^[a-z][a-z0-9+.-]*:' AND ckp._is_iri(s) AND (v_d IS NULL OR v_d = '') THEN
         v_obj := '<'||s||'>';
       ELSE
         v_obj := '"'||replace(replace(replace(replace(s,'\','\\'),'"','\"'),chr(10),'\n'),chr(13),'\r')||'"';
@@ -1304,7 +1319,7 @@ BEGIN
       -- applied per element. NOTE this is the 3-arg overload, the one ckp.seal
       -- actually calls; fixing only the 2-arg sibling changes nothing.
       FOR s IN SELECT jsonb_array_elements_text(v_val) LOOP
-        IF s ~ '^[a-z]' AND ckp._is_iri(s) AND (v_d IS NULL OR v_d = '') THEN
+        IF s ~ '^[a-z][a-z0-9+.-]*:' AND ckp._is_iri(s) AND (v_d IS NULL OR v_d = '') THEN
           v_ttl := v_ttl || '<'||p_subj||'> <'||v_key||'> <'||s||'> .'||chr(10);
         ELSE
           v_obj := '"'||replace(replace(replace(replace(s,'\','\\'),'"','\"'),chr(10),'\n'),chr(13),'\r')||'"';
@@ -1583,7 +1598,7 @@ CREATE OR REPLACE FUNCTION ckp._type_admitted(p_type text, p_project text, p_com
 AS $function$
 DECLARE v_comp_iri text; v_board_iri text; v_ask text; v_q text;
 BEGIN
-  IF p_type IS NULL OR position(':' in p_type) = 0 THEN
+  IF ckp._is_iri(p_type) IS NOT TRUE THEN
     RETURN false;   -- no resolvable type is not an admitted type
   END IF;
   -- 0.4.42: the #46 TRANSITIONAL ALLOWANCE IS DELETED. It read "tolerate it until
@@ -1714,7 +1729,7 @@ DECLARE
     } }
   $q$;
 BEGIN
-  IF p_type IS NULL OR btrim(p_type) = '' THEN
+  IF ckp._is_iri(p_type) IS NOT TRUE THEN
     RETURN v_map;
   END IF;
   v_gs := CASE WHEN p_composed
@@ -2027,6 +2042,7 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'type_is_a_curie', 'sqlstate', '22023', 'type', v_type,
       'hint', 'this looks like a prefixed name (CURIE), not an IRI. Nothing expands prefixes here — pass the absolute IRI, e.g. https://conceptkernel.org/ontology/v3.11/core#Project rather than ckp:Project.');
   END IF;
+  IF ckp._type_name_refusal(v_type) IS NOT NULL THEN RETURN ckp._type_name_refusal(v_type); END IF;
   v_comp := ckp._composed_shapes(v_proj);
   v_ci := pgrdf.graph_iri(v_comp);
   v_bi := format('urn:ckp:%s/kernel/board', v_proj);
@@ -2142,6 +2158,7 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'type_is_a_curie', 'sqlstate', '22023', 'type', v_type,
       'hint', 'this looks like a prefixed name (CURIE), not an IRI. Nothing expands prefixes here — pass the absolute IRI, e.g. https://conceptkernel.org/ontology/v3.11/core#Project rather than ckp:Project.');
   END IF;
+  IF ckp._type_name_refusal(v_type) IS NOT NULL THEN RETURN ckp._type_name_refusal(v_type); END IF;
   -- The same map create and validate resolve keys through. A caller reading this
   -- and a caller writing a body cannot disagree, because there is one map.
   RETURN jsonb_build_object(
@@ -2563,6 +2580,7 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'type_is_a_curie', 'sqlstate', '22023', 'type', v_type,
       'hint', 'this looks like a prefixed name (CURIE), not an IRI. Nothing expands prefixes here — pass the absolute IRI, e.g. https://conceptkernel.org/ontology/v3.11/core#Project rather than ckp:Project.');
   END IF;
+  IF ckp._type_name_refusal(v_type) IS NOT NULL THEN RETURN ckp._type_name_refusal(v_type); END IF;
   v_comp := ckp._composed_shapes(v_proj);
   v_map  := ckp._propmap(v_type, v_proj);
   SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -2827,7 +2845,7 @@ CREATE OR REPLACE FUNCTION ckp._op_to_ttl(p_prop jsonb)
 AS $function$
 DECLARE
   C          text := 'https://conceptkernel.org/ontology/v3.11/core#';
-  v_iri_re   text := '^[A-Za-z][A-Za-z0-9+.:#/_-]*$';
+  v_iri_re   text := '^[A-Za-z][A-Za-z0-9+.-]*:[A-Za-z0-9+.:#/_-]+$';
   v_state_re text := '^[A-Za-z][A-Za-z0-9_-]*$';            -- state names (no quote/space)
   v_op       text := p_prop->>(C||'proposalOp');
   v_detail   jsonb := COALESCE(p_prop->'proposalDetail', '{}'::jsonb);
@@ -3620,7 +3638,7 @@ BEGIN
                       WHEN 'add_property' THEN v_detail->>'targetClass'
                       WHEN 'set_transition_map' THEN v_detail->>'targetClass' END;
   -- a type that is missing or malformed is refused by ckp._op_to_ttl, with its own words
-  IF v_type IS NULL OR v_type !~ '^[A-Za-z][A-Za-z0-9+.:#/_-]*$' THEN RETURN NULL; END IF;
+  IF v_type IS NULL OR v_type !~ '^[A-Za-z][A-Za-z0-9+.-]*:[A-Za-z0-9+.:#/_-]+$' THEN RETURN NULL; END IF;
   v_seg := substring(v_type from '^urn:ckp:([^/:]+)/');
   IF v_seg = v_own THEN RETURN NULL; END IF;
 
@@ -4076,9 +4094,10 @@ BEGIN
   IF v_plan IS NOT NULL AND v_plan->>'kind' = 'sparql' THEN
     -- BIND (not reject): escape the term for the SPARQL string literal so any term is contained —
     -- an injection-shaped term becomes a literal that matches nothing (never breaks the query).
-    v_term_esc := replace(replace(replace(v_term, '\', '\\'), '"', '\"'), chr(10), '\n');
+    v_term_esc := replace(replace(replace(replace(v_term, '\', '\\'), '"', '\"'), chr(10), '\n'), chr(13), '\r');
     v_stmt := replace(v_plan->>'statement', '$graph$', format('urn:ckp:%s/instances', v_proj));
     v_stmt := replace(v_stmt, '$term$', v_term_esc);
+    IF ckp._query_refusal(v_stmt) IS NOT NULL THEN RETURN ckp._query_refusal(v_stmt); END IF;
     -- run + RANK in pgCK (exact > prefix > contains; the governed query supplies the matches).
     SELECT jsonb_agg(jsonb_build_object('id', id, 'label', lbl, 'rank', rnk) ORDER BY rnk, lbl)
       INTO v_rows
@@ -4187,6 +4206,7 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'type_must_be_iri', 'sqlstate', '22023',
       'hint', 'instance.create {type} must be the full class IRI the kernel declares (sh:targetClass), e.g. urn:ckp:<project>/type/Ship');
   END IF;
+  IF ckp._type_name_refusal(v_type) IS NOT NULL THEN RETURN ckp._type_name_refusal(v_type); END IF;
 
   v_local := regexp_replace(v_type, '^.*[/#]', '');
   v_ns    := regexp_replace(v_type, '[^/#]*$', '');
@@ -4198,6 +4218,8 @@ BEGIN
   v_propmap := ckp._propmap(v_type, v_proj);
 
   v_body := jsonb_build_object('type', v_type, '@id', 'ckp://' || v_local || '#' || v_iid);
+  IF v_in ? '@id' THEN
+    v_undecl := v_undecl || jsonb_build_object('code', 'id_not_used', 'key', '@id', 'hint', 'a new record is named by the door'); END IF;
   FOR v_key, v_val IN SELECT key, value FROM jsonb_each(v_in)
   LOOP
     CONTINUE WHEN v_key IN ('type', 'sub', '@id', 'participant');     -- control keys, not data (sub/participant: identity is never payload)
@@ -4730,7 +4752,22 @@ END;
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp.surface_check(p_project text DEFAULT NULL, p_per_kernel boolean DEFAULT false)
+-- 0.6.0 — surface.check is the first thing a chat asks, and the names of all other workspaces, three
+-- times, were nine tenths of its reply. They come when asked for: {"roster": true}.
+CREATE OR REPLACE FUNCTION ckp._roster(p_names boolean)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN p_names THEN r
+              ELSE jsonb_build_object('counts', (SELECT jsonb_object_agg(key, jsonb_array_length(value)) FROM jsonb_each(r) WHERE jsonb_typeof(value) = 'array'),
+                                      'note', '{"roster": true} adds the names.') END
+    FROM ckp.roster() r
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.surface_check(p_project text DEFAULT NULL, p_per_kernel boolean DEFAULT false, p_roster boolean DEFAULT false)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -4775,7 +4812,7 @@ BEGIN
          'PREFIX sh: <http://www.w3.org/ns/shacl#> SELECT ?s WHERE { GRAPH <%s> { ?s a sh:NodeShape } }',
          pgrdf.graph_iri(v_comp)))),
       'modules', '[]'::jsonb,
-      'roster', ckp.roster(),          -- 0.4.90 Q-1
+      'roster', ckp._roster(p_roster),          -- 0.4.90 Q-1
       'storage', ckp._storage(p_per_kernel),   -- 0.4.91
       'engineIdentity', ckp.identity_triple(),   -- 0.4.103 C-17
       'findings', '[]'::jsonb,
@@ -4942,7 +4979,7 @@ BEGIN
     'kernel_graph', jsonb_build_object('iri', v_kiri, 'quads', v_kquads, 'empty', v_kquads = 0),
     'composed_nodeshapes', v_shapes,
     'modules', v_mods,
-    'roster', ckp.roster(),            -- 0.4.90 Q-1
+    'roster', ckp._roster(p_roster),            -- 0.4.90 Q-1
     'storage', ckp._storage(p_per_kernel),     -- 0.4.91
     'engineIdentity', ckp.identity_triple(),     -- 0.4.103 C-17
     'findings', v_find,
@@ -6048,7 +6085,7 @@ BEGIN
   WHEN 'score.tick' THEN
     res := ckp.score_tick(COALESCE(p_payload->>'kernel', v_proj));
   WHEN 'surface.check' THEN
-    res := ckp.surface_check(v_proj, p_payload->'perKernel' = 'true');
+    res := ckp.surface_check(v_proj, COALESCE(p_payload->'perKernel' = 'true', false), COALESCE(p_payload->'roster' = 'true', false));
 
   -- B3: the store-level G-1 audit — the cross-node integrity body locality puts
   -- beyond the instance gate (§4.5). B1a: authority resolved by traversal, with
@@ -6323,6 +6360,8 @@ BEGIN
       ELSIF position(':' in v_etype) = 0 THEN
         res := jsonb_build_object('ok',false,'refused',true,'error','type_must_be_iri',
           'hint','instance.link {type} must be the full class IRI, e.g. urn:ckp:<project>/type/Edge');
+      ELSIF ckp._type_name_refusal(v_etype) IS NOT NULL THEN
+        res := ckp._type_name_refusal(v_etype);
       ELSIF src = tgt THEN
         res := jsonb_build_object('ok',false,'error','no self-loops (v3.7 Edge rule)');
       -- T2 (v0.4.9): when the kernel declares predicates, the link predicate MUST be one of them;
@@ -6365,6 +6404,8 @@ BEGIN
       ELSIF position(':' in v_mtype) = 0 THEN
         res := jsonb_build_object('ok',false,'refused',true,'error','type_must_be_iri',
           'hint','notify {type} must be the full class IRI, e.g. urn:ckp:<project>/type/Message');
+      ELSIF ckp._type_name_refusal(v_mtype) IS NOT NULL THEN
+        res := ckp._type_name_refusal(v_mtype);
       ELSE
         v_mns := regexp_replace(v_mtype, '[^/#]*$', '');
         mid := 'msg-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
@@ -6461,6 +6502,8 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('invalid_to_state',         '22023', 'send `to_state`: the name of the next state'),
   ('type_is_a_curie',          '22023', 'write the type as a full IRI. Prefixes are not expanded here'),
   ('not_an_iri',               '22023', 'a record, a type and a property are named by an IRI: no space, and none of < > " { } | \ ^ `'),
+  ('verb_is_built_in',         '42501', 'every kernel has this verb and nobody replaces it. Take a name of your own, e.g. <workspace>.<verb>'),
+  ('not_a_question',           '22023', 'a registered query is a SELECT or an ASK. A write goes through instance.create or a proposal'),
   ('type_must_be_iri',         '22023', '`type` is the full IRI of the class, as the kernel declares it'),
   ('detail_projects_nothing',  '22023', '`detail` lacks what this operation changes, so nothing would happen'),
   ('op_has_no_projector',      '22023', 'the governed ops project SHAPE and LAW changes only. ADOPTION is not one of them: a module is adopted by sealing a core#Adoption through instance.create {type, adopts, intoProject, intoEpoch, sourceDigest} — learn the declared keys from surface.declared, take sourceDigest from the loader''s record (adoption.check: sourceRecorded), never from doctrine. Affordance registration is the op add_affordance'),
@@ -7020,8 +7063,7 @@ BEGIN
     v_g := 1300000000 + (abs(hashtext(format('urn:ckp:%s/instances', v_proj))) % 90000000);
     PERFORM pgrdf.add_graph(v_g, format('urn:ckp:%s/instances', v_proj));
     PERFORM pgrdf.parse_turtle(
-      format('<%s> a <%s> ; <%s> "%s" .', v_id, v_type, RL,
-             replace(replace(v_lbl, '\', '\\'), '"', '\"')),
+      format('<%s> a <%s> ; <%s> %s .', v_id, v_type, RL, ckp._ttl_string(v_lbl)),
       v_g, format('urn:ckp:%s/instances#', v_proj));
   EXCEPTION WHEN OTHERS THEN
     NULL;  -- projection is a search index, never a write-path gate: a failure must not fail the seal.
@@ -7105,8 +7147,8 @@ BEGIN
 
     IF v_label IS NOT NULL THEN
       v_ttl := v_ttl || format(
-        ' ; rdfs:label "%s"',
-        replace(v_label, '"', '\"'));
+        ' ; rdfs:label %s',
+        ckp._ttl_string(v_label));
     END IF;
     v_ttl := v_ttl || ' .';
   END IF;
@@ -7712,7 +7754,7 @@ CREATE OR REPLACE FUNCTION ckp._shared_type(p_type text, p_project text)
 AS $function$
 DECLARE v_g text;
 BEGIN
-  IF p_type IS NULL OR p_type !~ '^[A-Za-z][A-Za-z0-9+.:#/_-]*$' THEN RETURN false; END IF;
+  IF p_type IS NULL OR p_type !~ '^[A-Za-z][A-Za-z0-9+.-]*:[A-Za-z0-9+.:#/_-]+$' THEN RETURN false; END IF;
   FOR v_g IN SELECT 'urn:ckp:core' UNION SELECT 'urn:ckp:'||p_project||'/kernel/ck' UNION SELECT unnest(ckp._adopted_graphs(p_project)) LOOP
     IF (SELECT COALESCE(j->>'_ask', j->>'boolean') FROM pgrdf.sparql(format(
           'PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#> ASK WHERE { GRAPH <%s> { <%s> ckp:sharedRecords true } }',
@@ -9754,6 +9796,8 @@ BEGIN
   -- exactly that inert applied. Refuse at propose, which is what P0-E promised.
   IF v_op = 'add_affordance' THEN
     v_detail := COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb);
+    IF ckp._verb_refusal(COALESCE(v_target, ckp._project()), v_detail->>'verb') IS NOT NULL THEN
+      RETURN ckp._verb_refusal(COALESCE(v_target, ckp._project()), v_detail->>'verb') || jsonb_build_object('op', v_op); END IF;
     -- 0.4.113 — A DELEGATE PROJECTS A ROUTE, NOT A QUERY.
     -- The door carried a vocabulary for delegated verbs (delegate, inTopic,
     -- outTopic, the 0A000 seam) and no path that could register one: this gate
@@ -9777,6 +9821,8 @@ BEGIN
       RETURN jsonb_build_object('ok', false, 'error', 'detail_projects_nothing', 'sqlstate', '22023', 'op', v_op,
         'hint', 'add_affordance needs detail.verb and detail.query (or detail.verb with delegate:true for a tool-tier verb); without them apply bumps the epoch and registers nothing (P0-E)',
         'got', v_detail);
+    ELSIF ckp._query_refusal(v_detail->>'query', v_detail->'params') IS NOT NULL THEN
+      RETURN ckp._query_refusal(v_detail->>'query', v_detail->'params') || jsonb_build_object('op', v_op);
     END IF;
   END IF;
   -- add_proof_obligation, same P0-E half: an activation must name the obligation,
@@ -9916,6 +9962,7 @@ BEGIN
   IF v_type IS NULL OR v_type !~ '^[A-Za-z]' THEN
     RETURN jsonb_build_object('ok', false, 'error', 'invalid_type', 'sqlstate', '22023', 'type', v_type);
   END IF;
+  IF ckp._type_name_refusal(v_type) IS NOT NULL THEN RETURN ckp._type_name_refusal(v_type); END IF;
 
   -- Derive the type's declared property map. 0.4.51: one definition
   -- (ckp._propmap), and this is the ONE declared exception to it — p_composed
@@ -10379,6 +10426,8 @@ DECLARE
 BEGIN
   IF v_verb IS NULL OR v_verb !~ v_name_re THEN
     RAISE EXCEPTION 'add_affordance: verb must be a safe dotted name, got %', v_verb; END IF;
+  IF ckp._verb_refusal(p_project, v_verb) IS NOT NULL THEN
+    RAISE EXCEPTION 'add_affordance: verb_is_built_in — %', v_verb USING ERRCODE = '42501'; END IF;
   IF (v_detail ? 'query') OR (v_detail ? 'formula') THEN
     RAISE EXCEPTION 'add_affordance: a delegate carries no query or formula (delegate_carries_no_query)'; END IF;
   IF v_in !~ v_subj_re OR v_out !~ v_subj_re THEN
@@ -10411,6 +10460,78 @@ COMMENT ON FUNCTION ckp.register_delegate_affordance(jsonb, text, integer) IS
   'and seals the ckp:Affordance in one act. The tool tier hears the call on event.kernel.<k>.<verb> '
   '(see ckp._carry_delegated) and answers by sealing a completed ckp:Run that realizes this @id.';
 
+-- 0.6.0 — A REGISTERED QUERY ASKS. pgrdf.sparql runs an update as readily as a query, and it runs with
+-- the rights of the substrate. So a verb that was registered as a query could write into any graph,
+-- the law among them, past votes, ledger and epoch. Now the text has to be a SELECT or an ASK:
+-- when it is proposed, when it takes effect, and each time it runs, as older versions may have
+-- stored others. pgRDF's own parser says what a text is, not a look at its first word.
+--
+-- A parameter can stand where only a number, or only a name, may be, so both are tried.
+-- NULL: this is no text pgRDF can read, or not without the values.
+CREATE OR REPLACE FUNCTION ckp._query_form(p_query text, p_params jsonb DEFAULT '[]'::jsonb)
+ RETURNS text
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE v_value text; v_text text; v_name text;
+BEGIN
+  FOREACH v_value IN ARRAY ARRAY['1', 'urn:x'] LOOP
+    v_text := p_query;
+    FOR v_name IN SELECT jsonb_array_elements_text(p_params) LOOP
+      v_text := replace(v_text, '$'||v_name||'$', v_value);
+    END LOOP;
+    BEGIN
+      RETURN upper(pgrdf.sparql_parse(v_text)->>'form');
+    EXCEPTION WHEN syntax_error THEN NULL;
+    END;
+  END LOOP;
+  RETURN NULL;
+END;
+$function$
+;
+
+-- NULL when the text may be registered, else the refusal. Without parameters it is the finished
+-- text, and then NULL means: a SELECT or an ASK, nothing else.
+CREATE OR REPLACE FUNCTION ckp._query_refusal(p_query text, p_params jsonb DEFAULT '[]'::jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE v_params jsonb := CASE WHEN jsonb_typeof(p_params) = 'array' THEN p_params ELSE '[]' END; v_form text; v_told text;
+BEGIN
+  v_form := ckp._query_form(p_query, v_params);
+  -- with parameters, a text that cannot be read yet is judged when it runs
+  IF v_form IN ('SELECT', 'ASK') OR (v_form IS NULL AND v_params <> '[]') THEN RETURN NULL; END IF;
+  IF v_form IS NULL THEN
+    BEGIN PERFORM pgrdf.sparql_parse(p_query); EXCEPTION WHEN OTHERS THEN v_told := SQLERRM; END;
+  END IF;
+  RETURN jsonb_build_object('ok', false, 'refused', true, 'error', 'not_a_question', 'sqlstate', '22023', 'form', v_form,
+    'hint', CASE WHEN v_form IS NULL THEN 'this is not SPARQL that can be read: '||COALESCE(v_told, 'no text')
+                 ELSE 'a registered query is a SELECT or an ASK, this is '||v_form END);
+END;
+$function$
+;
+
+-- 0.6.0 — A VERB OF EVERY KERNEL IS NOT ONE KERNEL'S TO REPLACE. The built-in verbs are the rows of
+-- the kernel `pgck`, and every kernel that has no row of its own uses them. `pgck` is also the name
+-- of a workspace, so its agent could register decision.record and change it for everybody. Nor may
+-- anybody replace the verbs a kernel is changed with, not even for itself: there is no way back.
+-- NULL when p_kernel may register p_verb.
+CREATE OR REPLACE FUNCTION ckp._verb_refusal(p_kernel text, p_verb text)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_build_object('ok', false, 'refused', true, 'error', 'verb_is_built_in', 'sqlstate', '42501', 'verb', p_verb)
+    FROM ckp.affordance_registry r
+   WHERE r.kernel = 'pgck' AND r.verb = p_verb AND r.plane IN ('instance', 'governance') AND NOT COALESCE(r.delegate, false)
+     AND (p_kernel = 'pgck' OR r.plane = 'governance' OR p_verb = 'kernel.germinate')
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.register_query_affordance(p_prop jsonb, p_project text, p_epoch integer)
  RETURNS text
  LANGUAGE plpgsql
@@ -10434,6 +10555,10 @@ BEGIN
   FOR v_p IN SELECT jsonb_array_elements_text(v_params) LOOP
     IF v_p !~ v_name_re THEN RAISE EXCEPTION 'add_affordance: unsafe param name %', v_p; END IF;
   END LOOP;
+  IF ckp._verb_refusal(p_project, v_verb) IS NOT NULL THEN
+    RAISE EXCEPTION 'add_affordance: verb_is_built_in — %', v_verb USING ERRCODE = '42501'; END IF;
+  IF ckp._query_refusal(v_query, v_params) IS NOT NULL THEN
+    RAISE EXCEPTION 'add_affordance: not_a_question — %', ckp._query_refusal(v_query, v_params)->>'hint' USING ERRCODE = '22023'; END IF;
 
   -- COMPILE: the sealed query becomes the plan for (kernel, verb, epoch). §5.3 made real.
   INSERT INTO ckp.plans(kernel, verb, epoch, plan)
@@ -10739,7 +10864,8 @@ AS $function$
   -- no kernel could ever be created through the door. kernel.germinate is the
   -- only verb reachable with no surface -- it refuses anonymous callers and
   -- stamps ownedBy from the verified connection, so reaching it proves an
-  -- identity rather than bypassing one.
+  -- identity rather than bypassing one. 0.6.0: it is found below, as a row of
+  -- `pgck` like every built-in verb. Any kernel's row of that name counted before.
   -- YOUR OWN FIRST, THEN THE SUBSTRATE FLOOR. A row this kernel registered wins;
   -- otherwise the row seeded at install, which belongs to no kernel because
   -- install runs before any kernel exists. Resolving ONLY the floor made every
@@ -10748,7 +10874,7 @@ AS $function$
   -- answer about this kernel rather than a lookup under someone else's name.
   SELECT to_jsonb(r) FROM ckp.affordance_registry r
   WHERE r.verb = p_verb
-    AND (r.kernel = p_kernel OR r.kernel = 'pgck' OR p_verb = 'kernel.germinate')
+    AND r.kernel IN (p_kernel, 'pgck')
   ORDER BY (r.kernel = p_kernel) DESC
   LIMIT 1;
 $function$
@@ -11057,6 +11183,10 @@ BEGIN
       RETURN jsonb_build_object('ok', false, 'error', 'invalid_param', 'sqlstate', '22023', 'param', v_name); END IF;
     v_stmt := replace(v_stmt, '$' || v_name || '$', v_val);
   END LOOP;
+
+  -- and it asks: a plan of an older version may hold an update
+  IF ckp._query_refusal(v_stmt) IS NOT NULL THEN
+    RETURN ckp._query_refusal(v_stmt) || jsonb_build_object('verb', p_verb); END IF;
 
   -- run the GOVERNED query — the text is a sealed kernel fact; only validated values were bound.
   SELECT jsonb_agg(j) INTO v_rows FROM pgrdf.sparql(v_stmt) j;
@@ -11610,7 +11740,7 @@ DECLARE
   v_id     text := p_payload->>'id';
   v_to     text := p_payload->>'to_state';
   v_state_re text := '^[A-Za-z][A-Za-z0-9_-]*$';
-  v_body   jsonb; v_from text; v_type text; v_allowed jsonb; v_has_map boolean; v_src text;
+  v_body   jsonb; v_from text; v_type text; v_allowed jsonb; v_has_map boolean; v_src text; v_law text;
 BEGIN
   IF v_to IS NULL OR v_to !~ v_state_re THEN
     RETURN jsonb_build_object('ok', false, 'error', 'invalid_to_state', 'sqlstate', '22023', 'to_state', v_to);
@@ -11624,23 +11754,25 @@ BEGIN
   v_type := v_body->>'type';
   v_from := COALESCE(v_body->>(N||'lifecycle_state'), v_body->>'state', v_body->>(C||'lifecycle_state'), 'planned');
 
-  -- T3 (v0.4.20, pgCK#7): does the instance's TYPE carry a sealed transition map in ANY kernel
-  -- graph? Resolve project-independently — ckp:allowsTransition only exists in kernel graphs.
-  v_has_map := (v_type IS NOT NULL AND v_type ~ '^[A-Za-z]' AND EXISTS (
+  -- T3 (v0.4.20, pgCK#7): does the instance's TYPE carry a sealed transition map?
+  -- 0.6.0 — in the rules of the kernel the record was made in: the law, its own and what it adopted.
+  -- Any graph of the store counted before, so another kernel could say how these records change.
+  v_law := pgrdf.graph_iri(ckp._composed_shapes(COALESCE(substring(v_body->>(C||'producedBy') FROM '^urn:ckp:([^/]+)/'), ckp._project())));
+  v_has_map := (ckp._is_iri(v_type) AND EXISTS (
     SELECT 1 FROM pgrdf.sparql(format($q$
       PREFIX ckp: <%s>
-      SELECT ?t WHERE { GRAPH ?g { <%s> ckp:allowsTransition ?t } } LIMIT 1
-    $q$, C, v_type)) j));
+      SELECT ?t WHERE { GRAPH <%s> { <%s> ckp:allowsTransition ?t } } LIMIT 1
+    $q$, C, v_law, v_type)) j));
 
   IF v_has_map THEN
-    -- the type's sealed map governs (wherever it lives). from must be a safe state to bind.
+    -- the type's sealed map governs. from must be a safe state to bind.
     v_src := 'kernel';
     IF v_from !~ v_state_re OR NOT EXISTS (
       SELECT 1 FROM pgrdf.sparql(format($q$
         PREFIX ckp: <%s>
-        SELECT ?t WHERE { GRAPH ?g {
+        SELECT ?t WHERE { GRAPH <%s> {
           <%s> ckp:allowsTransition ?t . ?t ckp:fromState "%s" ; ckp:toState "%s" } }
-      $q$, C, v_type, v_from, v_to)) j) THEN
+      $q$, C, v_law, v_type, v_from, v_to)) j) THEN
       RETURN jsonb_build_object('ok', false, 'error', 'invalid_transition', 'sqlstate', '55000',
                                 'from', v_from, 'to', v_to, 'source', v_src);
     END IF;
@@ -11967,6 +12099,9 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'type_required', 'sqlstate', '22004',
       'hint', 'the payload is flat: {"type": "<class IRI>", "<prop>": …}');
   END IF;
+
+  -- a plain word is told below that it is not admitted
+  IF position(':' in v_type) > 0 AND ckp._type_name_refusal(v_type) IS NOT NULL THEN RETURN ckp._type_name_refusal(v_type); END IF;
 
   -- P0-D mechanism 2 parity (pgCK#27): validate PREDICTS seal. seal refuses an
   -- undeclared type before the SHACL gate; validate must report the same, or

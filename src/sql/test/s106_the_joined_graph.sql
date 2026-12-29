@@ -151,22 +151,23 @@ DO $$
 DECLARE v_verb text; v_n int; v_at_lock boolean;
 BEGIN
   FOREACH v_verb IN ARRAY ARRAY['affordances', 'surface.explain', 'surface.typecheck', 'surface.unshaped', 'surface.check', 'instance.validate',
-                                'decision.record', 'instance.create', 'instance.update', 'kernel.propose_change', 'wave.open', 'kernel.germinate'] LOOP
+                                'decision.record', 'instance.create', 'instance.update', 'kernel.propose_change', 'wave.open', 'kernel.germinate', 'CALL ckp.boot()'] LOOP
     PERFORM public.dblink_exec('other', 'BEGIN');
     PERFORM * FROM public.dblink('other', $q$SELECT pgrdf.copy_graph(pgrdf.graph_id('urn:s106:from'), pgrdf.graph_id('urn:s106:to'))$q$) t(n bigint);
     PERFORM public.dblink_exec('door', 'BEGIN');
     PERFORM * FROM public.dblink('door', $q$SELECT set_config('ckp.requester', 'local-kay-s106-two_a', true)||set_config('ckp.project', 's106-two', true)$q$) t(x text);
-    PERFORM public.dblink_send_query('door', format('SELECT ckp._dispatch_safe(%L, %L)', v_verb, CASE v_verb
+    PERFORM public.dblink_send_query('door', CASE WHEN v_verb LIKE 'CALL %' THEN v_verb ELSE format('SELECT ckp._dispatch_safe(%L, %L)', v_verb, CASE v_verb
       WHEN 'decision.record' THEN '{"topic":"waits","decision":"d","reason":"r"}'
       WHEN 'kernel.propose_change' THEN '{"op":"add_class","detail":{"class":"urn:ckp:s106-two/type/Waits"}}'
       WHEN 'wave.open' THEN '{"name":"s106-wave","goal":"g"}'
       WHEN 'instance.update' THEN '{"id":"no-such-record","patch":{"urn:x":"y"}}'
-      ELSE '{"type":"https://conceptkernel.org/ontology/v3.11/core#Task"}' END));
+      ELSE '{"type":"https://conceptkernel.org/ontology/v3.11/core#Task"}' END) END);
     FOR i IN 1..150 LOOP
       v_at_lock := EXISTS (SELECT 1 FROM pg_locks l JOIN door d USING (pid) WHERE l.locktype = 'advisory' AND l.objid = 1885827684 AND NOT l.granted);
       EXIT WHEN v_at_lock OR public.dblink_is_busy('door') = 0;
       PERFORM pg_sleep(0.02);
     END LOOP;
+    -- what it holds already: for boot that would be the law it has emptied
     SELECT count(DISTINCT c.oid) INTO v_n FROM pg_locks l JOIN door d USING (pid) JOIN pg_class c ON c.oid = l.relation
      WHERE c.relkind = 'r' AND c.relname ~ '^_pgrdf_quads_g[0-9]+$' AND l.granted;
     PERFORM public.dblink_exec('other', 'COMMIT');

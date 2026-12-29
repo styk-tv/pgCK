@@ -115,6 +115,7 @@ SUITE=(
   s107_a_full_door.sql
   s108_one_check_for_the_proofs.sql
   s109_what_is_judged_is_what_is_kept.sql
+  s110_what_comes_from_outside_stays_text.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }
