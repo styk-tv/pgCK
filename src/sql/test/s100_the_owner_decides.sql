@@ -5,6 +5,7 @@
 -- Part C: a working rule is read in full by every new chat of the workspaces it binds.
 -- Part D: a kernel goes to a new owner when the present one says so, and only then.
 -- Part E: a decision and every answer say which client they came through.
+-- Part F: a type is changed only where it is declared.
 --
 -- Same method as s97 to s99: every act goes through the function the bridge calls, one per
 -- statement. The events of an act are read in its own transaction, before the worker sends them.
@@ -243,5 +244,38 @@ SELECT pg_temp.act('q4', 'local-eve-s100-one_claude', 's100-one', 'kernel.propos
 SELECT pg_temp.want('E3 a proposal is an answer too', 'q4', $$r->'agreement'->'approvedBy'->0->>'client' = 'client-a 1.0'$$);
 SELECT pg_temp.act('q5', 'local-eve-s100-two_codex', 's100-two', 'decision.record', pg_temp.d('fence', 'A fence'));
 SELECT pg_temp.want('E4 who does not say is not made up', 'q5', $$r->>'ok' = 'true' AND NOT r->'decision' ? 'client'$$);
+
+-- ── F. a type is changed only where it is declared ────────────────────────────
+SELECT pgrdf.parse_turtle('@prefix owl: <http://www.w3.org/2002/07/owl#> . <https://example.org/s100#Thing> a owl:Class .',
+                          pgrdf.add_graph('urn:ckp:module:s100'), 'urn:x') > 0;
+CREATE FUNCTION pg_temp.change(p_op text, p_type text) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT jsonb_build_object('op', p_op, 'detail', CASE p_op
+    WHEN 'add_class' THEN jsonb_build_object('class', p_type, 'properties', '[{"path":"urn:ckp:s100-three/type/size"}]'::jsonb)
+    WHEN 'add_property' THEN jsonb_build_object('targetClass', p_type, 'path', 'urn:ckp:s100-three/type/size')
+    ELSE jsonb_build_object('targetClass', p_type, 'map', '{"open":["closed"]}'::jsonb) END) $$;
+DO $$
+DECLARE
+  C text := 'https://conceptkernel.org/ontology/v3.11/core#'; r record; v jsonb;
+  v_before bigint := (SELECT count(*) FROM ckp.instances);
+BEGIN
+  FOR r IN SELECT op, t.type, t.home FROM unnest(ARRAY['add_class', 'add_property', 'set_transition_map']) op,
+             (VALUES (C||'Vote', 'urn:ckp:core'), (C||'Decision', 'urn:ckp:core'), (C||'NotYetThere', 'urn:ckp:core'),
+                     ('https://example.org/s100#Thing', 'urn:ckp:module:s100'),
+                     ('urn:ckp:s100-one/type/Ship', 'urn:ckp:s100-one/kernel/ck')) t(type, home) LOOP
+    PERFORM pg_temp.act('r-'||r.op||r.type, 'local-eve-s100-three_claude', 's100-three', 'kernel.propose_change', pg_temp.change(r.op, r.type));
+    SELECT s.r INTO v FROM s100 s WHERE k = 'r-'||r.op||r.type;
+    IF v->>'error' IS DISTINCT FROM 'type_declared_elsewhere' OR v->>'declaredIn' <> r.home OR v ? 'proposal'
+       OR v->>'hint' NOT LIKE '%urn:ckp:s100-three/type/%' THEN
+      RAISE EXCEPTION 's100 FAIL (F1): % on % — got %', r.op, r.type, v; END IF;
+  END LOOP;
+  IF (SELECT count(*) FROM ckp.instances) <> v_before THEN RAISE EXCEPTION 's100 FAIL (F1): a refused change left a record'; END IF;
+  RAISE NOTICE 's100 PASS (F1 the law, a module and another project are refused, for every way to change a type)';
+END $$;
+SELECT pg_temp.act('t1', 'local-eve-s100-three_claude', 's100-three', 'kernel.propose_change', pg_temp.change('add_class', 'urn:ckp:s100-three/type/Ship'));
+SELECT pg_temp.want('F2 its own type is made', 't1', $$r->>'state' = 'applied'$$);
+SELECT pg_temp.act('t2', 'local-eve-s100-three_claude', 's100-three', 'kernel.propose_change', pg_temp.change('add_property', 'https://example.org/open#Ship'));
+SELECT pg_temp.want('F3 and a public name that nobody here declares', 't2', $$r->>'state' = 'applied'$$);
+SELECT pg_temp.act('t3', 'local-eve-s100-three_claude', 's100-three', 'decision.record', pg_temp.d('still', 'It still decides'));
+SELECT pg_temp.want('F4 and it decides as before', 't3', $$r->'decision'->>'state' = 'settled'$$);
 
 SELECT 's100 PASS: the owner decides';

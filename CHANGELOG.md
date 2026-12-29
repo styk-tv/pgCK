@@ -30,6 +30,14 @@ All notable changes to `pgCK` are logged here.
 - All rules that bind one workspace have at most 1,000 characters together. One that does not fit is refused with
   `rules_too_long` and the numbers. `rule: false` takes the mark off.
 
+**A type is changed only where it is declared**
+
+- `add_class`, `add_property` and `set_transition_map` are refused with `type_declared_elsewhere` when they name a
+  type of the shared law, of a module or of another project. The answer has `declaredIn` and says how to name a
+  type of your own: `urn:ckp:<project>/type/<Name>`. A public name that nobody here declares stays usable.
+- Fixed: one such change on `ckp:Vote` or `ckp:Decision` could lock a kernel, because nothing could be agreed or
+  decided after it.
+
 **Through which client**
 
 - `decision.record`, `kernel.vote` and `kernel.propose_change` take `client`, for example `pgck-mcp 0.5.17`.

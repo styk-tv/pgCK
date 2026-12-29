@@ -3499,6 +3499,62 @@ $function$
 --
 -- NULL when the change can be carried out, otherwise the refusal. It runs the very steps that
 -- carry the change out, so there is no second copy of their rules, and undoes them.
+-- 0.5.5 — A TYPE IS CHANGED ONLY WHERE IT IS DECLARED. One proposal that put a required field
+-- on core#Vote locked a kernel for good: no vote conformed after it, so nothing could be agreed
+-- any more. On a type of a module it would make a record that two workspaces share valid in one
+-- of them only. NULL when the project may change the type: it is its own, or nobody's here.
+CREATE OR REPLACE FUNCTION ckp._type_refusal(p_prop jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_op     text  := p_prop->>(C||'proposalOp');
+  v_detail jsonb := COALESCE(p_prop->'proposalDetail', '{}'::jsonb);
+  -- the kernel the change is about, whichever one the caller speaks to
+  v_own    text  := COALESCE(substring(p_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/'), p_project);
+  v_type   text;
+  v_seg    text;
+  v_where  text;     -- the graph that declares it
+  v_whose  text;
+BEGIN
+  v_type := CASE v_op WHEN 'add_class' THEN COALESCE(v_detail->>'class', v_detail->>'targetClass', p_prop->>(C||'about'))
+                      WHEN 'add_property' THEN v_detail->>'targetClass'
+                      WHEN 'set_transition_map' THEN v_detail->>'targetClass' END;
+  -- a type that is missing or malformed is refused by ckp._op_to_ttl, with its own words
+  IF v_type IS NULL OR v_type !~ '^[A-Za-z][A-Za-z0-9+.:#/_-]*$' THEN RETURN NULL; END IF;
+  v_seg := substring(v_type from '^urn:ckp:([^/:]+)/');
+  IF v_seg = v_own THEN RETURN NULL; END IF;
+
+  IF v_seg IS NOT NULL THEN
+    v_where := 'urn:ckp:'||v_seg||'/kernel/ck';
+    v_whose := format('the project %s. Propose it there', v_seg);
+  ELSIF left(v_type, length(C)) = C THEN
+    v_where := 'urn:ckp:core';
+  ELSE
+    SELECT g.iri INTO v_where
+      FROM (SELECT 'urn:ckp:core' AS iri UNION SELECT unnest(ckp._adopted_graphs(v_own))
+            UNION SELECT x.iri FROM pgrdf._pgrdf_graphs x WHERE x.iri LIKE 'urn:ckp:module:%') g
+     WHERE (SELECT COALESCE(j->>'_ask', j->>'boolean') FROM pgrdf.sparql(format(
+              'PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+               ASK WHERE { GRAPH <%1$s> { { ?s sh:targetClass <%2$s> } UNION { <%2$s> a rdfs:Class } UNION { <%2$s> a owl:Class } } }',
+              g.iri, v_type)) j LIMIT 1) = 'true'
+     ORDER BY g.iri <> 'urn:ckp:core', g.iri LIMIT 1;
+  END IF;
+  IF v_where IS NULL THEN RETURN NULL; END IF;
+  v_whose := COALESCE(v_whose, CASE v_where
+    WHEN 'urn:ckp:core' THEN 'the law every project shares, and changes with a release of it'
+    ELSE format('the module %s, and changes in that module', v_where) END);
+  RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'type_declared_elsewhere',
+    'type', v_type, 'declaredIn', v_where,
+    'hint', format('%s belongs to %s. For something of your own, make your own type: urn:ckp:%s/type/%s',
+                   v_type, v_whose, v_own, regexp_replace(v_type, '^.*[/#:]', '')));
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._change_refusal(p_prop jsonb, p_project text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -3512,9 +3568,10 @@ DECLARE
   v_error  text  := CASE v_op WHEN 'add_affordance' THEN 'affordance_register_failed'
                               WHEN 'add_proof_obligation' THEN 'obligation_register_failed'
                               ELSE 'policy_apply_refused' END;
-  v_res    jsonb;
+  v_res    jsonb := ckp._type_refusal(p_prop, p_project);
   v_told   text;
 BEGIN
+  IF v_res IS NOT NULL THEN RETURN v_res; END IF;
   BEGIN
     PERFORM ckp._op_to_ttl(p_prop);
   EXCEPTION WHEN OTHERS THEN
@@ -3575,6 +3632,8 @@ BEGIN
   SELECT id, body INTO v_pid, v_prop FROM ckp.instances
     WHERE body->>'@id' = v_about AND body->>'type' = C||'Proposal';
   v_op := v_prop->>(C||'proposalOp');
+  v_ga := ckp._type_refusal(v_prop, v_proj);
+  IF v_ga IS NOT NULL THEN RETURN v_ga; END IF;
 
   -- 4a. GRAPH APPLY (shape ops) — translate the op into the kernel graph (the §5.2 EFFECT).
   BEGIN
@@ -6459,6 +6518,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   -- committed by the same hands that then built the gate. The gate works.
   ('not_owner',                  '42501', 'the acting identity is not the declared owner of the target project; quorum answers whether enough parties AGREED, ownership answers whether THIS party may enact — ask the owner'),
   ('ownership_not_patchable',    '42501', 'who owns a kernel decides who may change it, so no plain update writes ckp:ownedBy; its owner hands it on with set_kernel_policy, field owner'),
+  ('type_declared_elsewhere',    '42501', 'a type is changed only where it is declared: the shared law, a module or another project. Make your own type under urn:ckp:<project>/type/ instead'),
   ('unknown_person',             '42704', 'the new owner of a kernel is a person who has signed in at this door; a kernel owned by a misspelled name could never move again'),
   ('role_required',              '42501', 'this project seals Memberships (Tier-2 roles) and the acting participant holds no Role whose Grant carries the needed permAction; roles NARROW — a project with no Memberships imposes nothing, and the owner is never narrowed by roles they set'),
   ('no_orbit_declared',          '42704', 'the kernel declares no orbitPeriodSeconds/orbitAnchor — no orbit is a real answer, not a zero; declare the law through propose→vote→apply'),

@@ -9,6 +9,7 @@ DROP FUNCTION IF EXISTS ckp._answer_decision(text, text, text);
 
 INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('ownership_not_patchable',    '42501', 'who owns a kernel decides who may change it, so no plain update writes ckp:ownedBy; its owner hands it on with set_kernel_policy, field owner'),
+  ('type_declared_elsewhere',    '42501', 'a type is changed only where it is declared: the shared law, a module or another project. Make your own type under urn:ckp:<project>/type/ instead'),
   ('unknown_person',             '42704', 'the new owner of a kernel is a person who has signed in at this door; a kernel owned by a misspelled name could never move again'),
   ('rules_too_long',             '22023', 'the working rules that bind one workspace may have 1000 characters together, because every new chat reads all of them')
 ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDED.teaches;
@@ -77,6 +78,292 @@ BEGIN
   PERFORM set_config('ckp.governed_act', '', true);
   RETURN jsonb_build_object('ok', true, 'policy', jsonb_build_object('field', 'owner', 'value', p_owner,
                                                                      'was', v_body->>(C||'ownedBy')));
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._type_refusal(p_prop jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_op     text  := p_prop->>(C||'proposalOp');
+  v_detail jsonb := COALESCE(p_prop->'proposalDetail', '{}'::jsonb);
+  -- the kernel the change is about, whichever one the caller speaks to
+  v_own    text  := COALESCE(substring(p_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/'), p_project);
+  v_type   text;
+  v_seg    text;
+  v_where  text;     -- the graph that declares it
+  v_whose  text;
+BEGIN
+  v_type := CASE v_op WHEN 'add_class' THEN COALESCE(v_detail->>'class', v_detail->>'targetClass', p_prop->>(C||'about'))
+                      WHEN 'add_property' THEN v_detail->>'targetClass'
+                      WHEN 'set_transition_map' THEN v_detail->>'targetClass' END;
+  -- a type that is missing or malformed is refused by ckp._op_to_ttl, with its own words
+  IF v_type IS NULL OR v_type !~ '^[A-Za-z][A-Za-z0-9+.:#/_-]*$' THEN RETURN NULL; END IF;
+  v_seg := substring(v_type from '^urn:ckp:([^/:]+)/');
+  IF v_seg = v_own THEN RETURN NULL; END IF;
+
+  IF v_seg IS NOT NULL THEN
+    v_where := 'urn:ckp:'||v_seg||'/kernel/ck';
+    v_whose := format('the project %s. Propose it there', v_seg);
+  ELSIF left(v_type, length(C)) = C THEN
+    v_where := 'urn:ckp:core';
+  ELSE
+    SELECT g.iri INTO v_where
+      FROM (SELECT 'urn:ckp:core' AS iri UNION SELECT unnest(ckp._adopted_graphs(v_own))
+            UNION SELECT x.iri FROM pgrdf._pgrdf_graphs x WHERE x.iri LIKE 'urn:ckp:module:%') g
+     WHERE (SELECT COALESCE(j->>'_ask', j->>'boolean') FROM pgrdf.sparql(format(
+              'PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+               ASK WHERE { GRAPH <%1$s> { { ?s sh:targetClass <%2$s> } UNION { <%2$s> a rdfs:Class } UNION { <%2$s> a owl:Class } } }',
+              g.iri, v_type)) j LIMIT 1) = 'true'
+     ORDER BY g.iri <> 'urn:ckp:core', g.iri LIMIT 1;
+  END IF;
+  IF v_where IS NULL THEN RETURN NULL; END IF;
+  v_whose := COALESCE(v_whose, CASE v_where
+    WHEN 'urn:ckp:core' THEN 'the law every project shares, and changes with a release of it'
+    ELSE format('the module %s, and changes in that module', v_where) END);
+  RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'type_declared_elsewhere',
+    'type', v_type, 'declaredIn', v_where,
+    'hint', format('%s belongs to %s. For something of your own, make your own type: urn:ckp:%s/type/%s',
+                   v_type, v_whose, v_own, regexp_replace(v_type, '^.*[/#:]', '')));
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._change_refusal(p_prop jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_op     text  := p_prop->>(C||'proposalOp');
+  v_detail jsonb := COALESCE(p_prop->'proposalDetail', '{}'::jsonb);
+  v_error  text  := CASE v_op WHEN 'add_affordance' THEN 'affordance_register_failed'
+                              WHEN 'add_proof_obligation' THEN 'obligation_register_failed'
+                              ELSE 'policy_apply_refused' END;
+  v_res    jsonb := ckp._type_refusal(p_prop, p_project);
+  v_told   text;
+BEGIN
+  IF v_res IS NOT NULL THEN RETURN v_res; END IF;
+  BEGIN
+    PERFORM ckp._op_to_ttl(p_prop);
+  EXCEPTION WHEN OTHERS THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'op_translate_failed', 'sqlstate', '22023', 'detail', SQLERRM);
+  END;
+  IF v_op NOT IN ('set_kernel_policy', 'add_affordance', 'add_proof_obligation') THEN
+    RETURN NULL;
+  END IF;
+
+  BEGIN
+    PERFORM set_config('ckp.project', p_project, true);
+    v_res := '{"ok": true}';
+    IF v_op = 'set_kernel_policy' THEN
+      v_res := ckp._set_kernel_policy(p_prop, p_project);
+    ELSIF v_op = 'add_proof_obligation' THEN
+      PERFORM ckp.register_proof_obligation(p_prop, p_project, 0);
+    ELSIF COALESCE((v_detail->>'delegate')::boolean, false) THEN
+      PERFORM ckp.register_delegate_affordance(p_prop, p_project, 0);
+    ELSE
+      PERFORM ckp.register_query_affordance(p_prop, p_project, 0);
+    END IF;
+    RAISE EXCEPTION 'tried out' USING ERRCODE = 'CK002', DETAIL = v_res::text;
+  EXCEPTION
+    WHEN SQLSTATE 'CK002' THEN
+      GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
+      v_res := v_told::jsonb;
+    WHEN OTHERS THEN
+      v_res := jsonb_build_object('ok', false, 'error', v_error, 'sqlstate', '55000', 'detail', SQLERRM);
+  END;
+  -- terms first seen inside an undone block are poisoned in the engine's cache (0.4.71)
+  IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+  RETURN CASE WHEN v_res->>'ok' = 'true' THEN NULL ELSE v_res END;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._enact(p_about text, p_project text, p_approvals integer, p_quorum integer)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C           text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_about     text := p_about;
+  v_proj      text := p_project;
+  v_approvals int  := p_approvals;
+  v_quorum    int  := p_quorum;
+  v_prop      jsonb;
+  v_pid       text;
+  v_op        text;
+  v_epoch     int;
+  v_new_body  jsonb;
+  v_ttl       text;
+  v_ga        jsonb;
+  v_applied   jsonb := jsonb_build_object('graph_changed', false);
+BEGIN
+  SELECT id, body INTO v_pid, v_prop FROM ckp.instances
+    WHERE body->>'@id' = v_about AND body->>'type' = C||'Proposal';
+  v_op := v_prop->>(C||'proposalOp');
+  v_ga := ckp._type_refusal(v_prop, v_proj);
+  IF v_ga IS NOT NULL THEN RETURN v_ga; END IF;
+
+  -- 4a. GRAPH APPLY (shape ops) — translate the op into the kernel graph (the §5.2 EFFECT).
+  BEGIN
+    v_ttl := ckp._op_to_ttl(v_prop);
+  EXCEPTION WHEN OTHERS THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'op_translate_failed', 'sqlstate', '22023', 'detail', SQLERRM);
+  END;
+  IF v_ttl IS NOT NULL THEN
+    v_ga := ckp.apply_shape_ttl(v_ttl, v_proj);
+    IF (v_ga->>'ok') IS DISTINCT FROM 'true' THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'graph_apply_failed', 'sqlstate', '55000', 'detail', v_ga);
+    END IF;
+    v_applied := jsonb_build_object('graph_changed', true, 'applied_quads', v_ga->'applied_quads');
+  END IF;
+
+  -- 4a-bis. KERNEL POLICY — see ckp._set_kernel_policy. No shape projection: _op_to_ttl
+  -- returns NULL for this op and the graph is untouched.
+  IF v_op = 'set_kernel_policy' THEN
+    v_ga := ckp._set_kernel_policy(v_prop, v_proj);
+    IF (v_ga->>'ok') IS DISTINCT FROM 'true' THEN
+      RETURN v_ga;
+    END IF;
+    v_applied := v_applied || jsonb_build_object('policy', v_ga->'policy');
+  END IF;
+
+  -- 4b. CASCADE — epoch advance, and it MUST produce a sealed Materialization
+  --     (P0-E, pgCK#28). The epoch is not a counter: the bump recompiles the
+  --     plan surface (compile_plans + plan_cache_clear inside bump_epoch), and
+  --     the rebuild is SEALED as a first-class ckp:Materialization that
+  --     produces a ckp:Epoch carrying the surface digest. All in THIS txn: if
+  --     the Materialization or Epoch fails its shape gate, the whole apply
+  --     rolls back — a bumped epoch with no valid Materialization cannot
+  --     commit. "Show me the Materialization that produced this epoch, and
+  --     re-derive the surface at that epoch" is answerable from the seals.
+  DECLARE
+    -- this project's epoch, not a fixed kernel's: reading one kernel's epoch
+    -- while bumping another's makes every other kernel restart from 1.
+    -- 0.4.90 (§2): was COALESCE(...,1) while all six read sites use 0 — the two
+    -- planes rendered the SAME absent row as different numbers. One convention now.
+    v_from   int := COALESCE((SELECT epoch FROM ckp.kernel_epoch WHERE kernel = v_proj), 0);
+    v_comp_e int;
+    v_srcd   text;
+    v_surfd  text;
+    v_kiri   text := format('urn:ckp:%s/kernel/ck', v_proj);
+    v_eiri   text;
+    v_miri   text;
+  BEGIN
+    -- bump THIS project's epoch. Hard-coded, it advanced one kernel's epoch on
+    -- every apply by anyone, so every other kernel's epoch never moved and its
+    -- plans were recompiled under a name it does not own.
+    v_epoch := ckp.bump_epoch(v_proj);           -- recompiles plans + clears cache (same txn)
+    v_comp_e := ckp._composed_shapes(v_proj);    -- rebuild the enforcement surface from the new shapes
+    v_srcd  := ckp._surface_digest(pgrdf.add_graph(v_kiri));   -- the governed source shapes
+    v_surfd := ckp._surface_digest(v_comp_e);                  -- the enforcement surface produced
+    v_eiri  := format('urn:ckp:%s/epoch/%s', v_proj, v_epoch);
+    v_miri  := format('urn:ckp:%s/materialization/%s', v_proj, v_epoch);
+    -- the Epoch resource: the position, named by the digest of its surface.
+    -- 0.4.67: TWO digest planes, each named for what it pins. surfaceDigest is
+    -- the COPY plane — this store's bytes, what surface.check compares in-store
+    -- and what the digest-match obligation consults; it moves on reload and is
+    -- never cross-bench identity. structuralDigest is the plane that survives
+    -- reload (first-degree bnode-signature algorithm, fleet-shared) — the one a
+    -- third party CAN recompute from the published modules, and the one a
+    -- cross-store verifier cites. Nobody minted early: this key ships in the
+    -- same act as the code that derives it.
+    PERFORM ckp.seal('epoch-'||v_proj||'-'||v_epoch, jsonb_build_object(
+      'type', C||'Epoch', '@id', v_eiri,
+      C||'epoch', to_jsonb(v_epoch),
+      C||'surfaceDigest', v_surfd,
+      C||'structuralDigest', ckp._structural_digest(v_comp_e)));
+    -- 0.4.97 (E-1): the live epoch row records the surface it ran under, from the
+    -- SAME v_surfd that was just sealed into the Epoch. One computation, three
+    -- writers — the table cannot drift from the seal, which is the whole failure
+    -- D-1 was about one layer over.
+    UPDATE ckp.kernel_epoch SET surface_digest = v_surfd WHERE kernel = v_proj;
+
+    -- the Materialization: the sealed rebuild that produced that epoch.
+    PERFORM ckp.seal('mat-'||v_proj||'-'||v_epoch, jsonb_build_object(
+      'type', C||'Materialization', '@id', v_miri,
+      C||'materializes', v_kiri,
+      C||'fromEpoch', to_jsonb(v_from),
+      C||'toEpoch', to_jsonb(v_epoch),
+      C||'sourceDigest', v_srcd,
+      C||'surfaceDigest', v_surfd,
+      C||'producesEpoch', v_eiri));
+  END;
+
+  -- 4c. QUERY AFFORDANCE (Tier 2 3/3b) — an add_affordance carrying query text is compiled into
+  --     ckp.plans + registered plane='query', keyed to the new epoch (governed, sealed).
+  IF v_op = 'add_affordance' AND (v_prop->'proposalDetail' ? 'query') THEN
+    BEGIN
+      PERFORM ckp.register_query_affordance(v_prop, v_proj, v_epoch);
+      v_applied := v_applied || jsonb_build_object('query_affordance', v_prop->'proposalDetail'->>'verb');
+    EXCEPTION WHEN OTHERS THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'affordance_register_failed', 'sqlstate', '55000', 'detail', SQLERRM);
+    END;
+  END IF;
+
+  -- 4c-bis. DELEGATE AFFORDANCE (0.4.113, finding-1790274701975363000) — an
+  --     add_affordance with delegate:true projects a ROUTE: the registry row
+  --     (delegate=true, the declared topics) that ckp._dispatch_route resolves
+  --     to the 0A000 seam, and the sealed ckp:Affordance that declares it —
+  --     both halves in one act, the 0.4.85/0.4.105 rule. No plan is compiled:
+  --     the tool tier computes. Until this branch existed the door could
+  --     describe a delegated verb and never route one.
+  IF v_op = 'add_affordance' AND COALESCE((v_prop->'proposalDetail'->>'delegate')::boolean, false) THEN
+    BEGIN
+      PERFORM ckp.register_delegate_affordance(v_prop, v_proj, v_epoch);
+      v_applied := v_applied || jsonb_build_object('delegate_affordance', v_prop->'proposalDetail'->>'verb');
+    EXCEPTION WHEN OTHERS THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'affordance_register_failed', 'sqlstate', '55000', 'detail', SQLERRM);
+    END;
+  END IF;
+
+  -- 4d. PROOF OBLIGATION (0.4.65, §5b) — the seal-exit dual of 4c: where
+  --     add_affordance opens a dispatch entry, add_proof_obligation closes the
+  --     seal's exit with a check every future seal of the target type must
+  --     satisfy. The registry row is the projected change (P0-E honoured);
+  --     removal travels the same governed road with detail.active=false.
+  IF v_op = 'add_proof_obligation' THEN
+    BEGIN
+      PERFORM ckp.register_proof_obligation(v_prop, v_proj, v_epoch);
+      v_applied := v_applied || jsonb_build_object('proof_obligation', v_prop->'proposalDetail'->>'obligation',
+                                                   'obligation_active', COALESCE(v_prop->'proposalDetail'->>'active','true'));
+    EXCEPTION WHEN OTHERS THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'obligation_register_failed', 'sqlstate', '55000', 'detail', SQLERRM);
+    END;
+  END IF;
+
+  v_new_body := v_prop || jsonb_build_object(C||'proposalState', 'applied', C||'appliedEpoch', v_epoch::text);
+  PERFORM set_config('ckp.governed_act', 'on', true);
+  PERFORM ckp.seal(v_pid, v_new_body);
+  PERFORM set_config('ckp.governed_act', '', true);
+
+  -- 0.4.90 (L-6 / R5.3, CK.Lib.Js) — THE SUCCESS PATH CARRIES THE PAIR TOO.
+  -- The REFUSAL path returned approvals AND quorum (see quorum_not_met above);
+  -- the success path returned approvals alone, so a caller reading a successful
+  -- apply could not tell 1-of-1 from 3-of-3 without a second read. The pair is
+  -- the whole meaning: an approval count without the bar it cleared is not a
+  -- number. `rehearsal` states the standing rule out loud rather than leaving
+  -- the reader to infer it — quorum 1 means proposer, voter and applier may be
+  -- the same identity, which is a rehearsal of governance, not consensus, and
+  -- this substrate says so every time rather than once in a document.
+  RETURN jsonb_build_object('ok', true, 'proposal', v_about, 'state', 'applied', 'epoch', v_epoch,
+                            'op', v_op, 'approvals', v_approvals, 'quorum', v_quorum,
+                            'rehearsal', (v_quorum = 1),
+                            'quorumNote', CASE WHEN v_quorum = 1
+                              THEN 'quorum 1 — proposer, voter and applier may be one identity. This is REHEARSAL, not consensus.'
+                              ELSE format('quorum %s cleared by %s DISTINCT non-anonymous identities', v_quorum, v_approvals) END,
+                            'applied', v_applied,
+                            'verified', ckp.verify(v_pid));
 END;
 $function$
 ;
