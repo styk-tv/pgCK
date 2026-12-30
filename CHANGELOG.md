@@ -27,6 +27,8 @@ All notable changes to `pgCK` are logged here.
   as they were. A fault has no code.
 - `instance.get` without an id, or with one that is not there, has a code as well. A `filter` that is no list, or that has
   no `op`, is refused in words. The caller got a sentence of PostgreSQL before.
+- `registryDigest` of `surface.refusals` changes with every text of the list, not only with its codes. A client that keeps the
+  list until the digest changes had the old texts for good.
 - `not_your_workspace` and `not_your_record` name the kernel in `kernel`, and the `hint` says what to do in this case.
 - `instance.validate` says when this caller may not make an adoption or a supersession, in `reference.refusal`.
 - A record that its shapes refuse comes back with `violations`, the same list that `instance.validate` gives. The code, the

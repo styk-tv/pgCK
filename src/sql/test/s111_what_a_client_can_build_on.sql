@@ -272,6 +272,13 @@ SELECT pg_temp.ok('and it says which field that was', r->>'param' = 'limit' AND 
   FROM (SELECT pg_temp.act('instance.query', '{"type":"urn:ckp:s111/type/Pen","limit":"all"}') r) x;
 SELECT pg_temp.ok('what was said before is still said', g->>'error' LIKE '%no instance resolves%' AND g->>'sqlstate' = '42704' AND n->>'ok' = 'true', concat_ws(' ', g, n))
   FROM (SELECT pg_temp.act('instance.get', '{"id":"nothing"}') g, pg_temp.act('instance.query', '{"type":"urn:ckp:s111/type/Pen","filter":null}') n) x;
+-- A client keeps the list of codes until its digest changes. It was made from the names alone, so a new text never arrived.
+BEGIN;
+CREATE TEMP TABLE reg AS SELECT pg_temp.act('surface.refusals', '{}') r;
+SELECT pg_temp.ok('the same list has the same digest', r->>'registryDigest' = pg_temp.act('surface.refusals', '{}')->>'registryDigest' AND r->>'note' LIKE '%`code`%', r->>'registryDigest') FROM reg;
+UPDATE ckp.refusal_registry SET teaches = teaches||' (new)' WHERE code = 'id_required';
+SELECT pg_temp.ok('a new text changes it', r->>'registryDigest' <> n->>'registryDigest' AND r->'count' = n->'count', n->>'registryDigest') FROM reg, LATERAL (SELECT pg_temp.act('surface.refusals', '{}') n) x;
+ROLLBACK;
 SELECT pg_temp.ok('an answer has no code', NOT r ? 'code', r::text) FROM (SELECT pg_temp.act('adoption.check', '{}') r) x;
 CREATE FUNCTION pg_temp.try(p_type text, p_more jsonb, p_who text) RETURNS jsonb LANGUAGE sql AS $$
   SELECT pg_temp.act('instance.validate', jsonb_build_object('type', pg_temp.c(p_type)) || p_more, p_who, CASE p_who WHEN 's111' THEN 'local-kay-s111_a' ELSE 'local-zoe-s111z_a' END) $$;

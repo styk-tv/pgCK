@@ -1800,16 +1800,16 @@ BEGIN
   -- (a check that is not a verb does not exist): the closed set of refusal
   -- codes, their typed sqlstate classes, and what each teaches.
   WHEN 'surface.refusals' THEN
-    -- 0.4.90 (Q-2 + Q-3). registryDigest is sha256 over the ORDERED
-    -- code set, so a client caches on the digest and re-reads only when the set
-    -- actually moves. plane rides per row and is NULL where the classification
+    -- 0.4.90 (Q-2 + Q-3). registryDigest is sha256 over the ordered list, so a
+    -- client caches on the digest and re-reads only when the list moves. 0.6.1: over
+    -- everything it says, not the names alone, or a new text never arrives. plane rides per row and is NULL where the classification
     -- would be a guess (see the registry table comment).
     -- NOTE: jsonb_strip_nulls is deliberately NOT applied to plane — a stripped
     -- key and an explicit null are different answers, and "we did not classify
     -- this one" must survive the wire. Only `teaches` is stripped when absent.
     res := jsonb_build_object('ok', true,
       'count', (SELECT count(*) FROM ckp.refusal_registry),
-      'registryDigest', (SELECT encode(digest(string_agg(code, E'\n' ORDER BY code), 'sha256'), 'hex')
+      'registryDigest', (SELECT encode(digest(string_agg(jsonb_build_array(code, sqlstate, teaches, plane)::text, E'\n' ORDER BY code), 'sha256'), 'hex')
                            FROM ckp.refusal_registry),
       'planes', (SELECT jsonb_object_agg(k, c) FROM (
                    SELECT COALESCE(plane,'unclassified') k, count(*) c
@@ -1820,9 +1820,10 @@ BEGIN
                     || jsonb_build_object('plane', plane)
                     ORDER BY sqlstate, code)
                   FROM ckp.refusal_registry), '[]'::jsonb),
-      'note', 'an ok:false whose error is not in this set is fault-shaped, not a refusal. '
-              'plane:null means the classification would be a guess — 22023 and 42704 each '
-              'carry codes of both planes; cache on registryDigest, not on count.');
+      'note', 'an ok:false without a `code` is a fault, not a refusal. `error` is the code too, or a sentence '
+              'when the record itself was refused. The sqlstate in a reply is the one of that case and can '
+              'differ from the one here. plane:null means the classification would be a guess — 22023 and 42704 each '
+              'carry codes of both planes; cache on registryDigest, not on count: it also changes with a text.');
 
   WHEN 'surface.declared' THEN
     res := ckp.surface_declared(p_payload, v_proj);
