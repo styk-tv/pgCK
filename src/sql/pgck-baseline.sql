@@ -1534,9 +1534,11 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_workspace', 'kernel', v_kernel,
       'hint', format('which modules belong to %s is said by that workspace or its person. Ask it to adopt the module, or to replace the adoption', v_kernel));
   END IF;
-  -- 0.6.3: whoever may adopt, no module weakens the law
-  IF p_op = 'adopt_module' AND NOT EXISTS (SELECT 1 FROM ckp.instances i WHERE i.id = p_id AND i.body->>(C||'adopts') = p_body->>(C||'adopts'))
-     AND ckp._weakens_law(p_body->>(C||'adopts')) IS NOT NULL THEN RETURN ckp._weakens_law(p_body->>(C||'adopts')); END IF;
+  -- 0.6.3: whoever may adopt, no module weakens the law, and every rule is about one field
+  IF p_op = 'adopt_module' AND NOT EXISTS (SELECT 1 FROM ckp.instances i WHERE i.id = p_id AND i.body->>(C||'adopts') = p_body->>(C||'adopts')) THEN
+    v_no := COALESCE(ckp._weakens_law(p_body->>(C||'adopts')), ckp._speaks_ahead(p_body->>(C||'adopts'), v_kernel), ckp._two_paths(p_body->>(C||'adopts'), v_kernel));
+    IF v_no IS NOT NULL THEN RETURN v_no; END IF;
+  END IF;
   v_rule := ckp._agreement_rule(v_kernel);
   IF NOT v_door OR v_rule IS NULL OR v_rule = 'bot'
      OR (CASE p_op WHEN 'drop_module' THEN NOT EXISTS (SELECT 1 FROM ckp._adoptions(v_kernel) a WHERE a.id = p_id)   -- ended already
@@ -1710,6 +1712,35 @@ AS $function$
 $function$
 ;
 
+-- What a graph speaks about whose name begins like this.
+CREATE OR REPLACE FUNCTION ckp._subjects(p_graph bigint, p_begins text)
+ RETURNS TABLE(id bigint, name text)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  SELECT DISTINCT d.id, d.lexical_value FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary d ON d.id = q.subject_id
+   WHERE q.graph_id = COALESCE(p_graph, -1) AND d.term_type = 1 AND starts_with(d.lexical_value, p_begins)
+$function$
+;
+
+-- Why a module does not fit: it says something about a rule of this kernel's own types that is not there. The door
+-- makes up those names, and a module that knows one ahead would change a type that is still to come.
+CREATE OR REPLACE FUNCTION ckp._speaks_ahead(p_iri text, p_project text)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'module_apply_refused', 'module', p_iri, 'shape', s.name,
+           'detail', format('%s has no rule %s', p_project, s.name),
+           'hint', format('%s says something about %s. Rules of the own types of %s are called like this, and there is no such rule. Take it out of the module, or use a name of your own', p_iri, s.name, p_project))
+    FROM ckp._subjects(pgrdf.graph_id(p_iri), format('urn:ckp:%s/shape/', p_project)) s
+   WHERE NOT ckp._says_of(pgrdf.graph_id(format('urn:ckp:%s/kernel/ck', p_project)), s.id) ORDER BY s.name LIMIT 1
+$function$
+;
+
 -- Why a module does not fit beside the others of a kernel: with it a rule would have two sh:path. The engine takes
 -- one of them, and not always the same, so nobody could be shown what they agree to. p_instead: the one it replaces.
 CREATE OR REPLACE FUNCTION ckp._two_paths(p_iri text, p_project text, p_instead text DEFAULT NULL)
@@ -1726,12 +1757,15 @@ DECLARE
 BEGIN
   RETURN (SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'module_apply_refused', 'module', p_iri, 'shape', x.shape,
                    'detail', format('the rule %s would be about more than one field: %s', x.shape, x.fields),
-                   'hint', format('with %s the rule %s has more than one sh:path: %s. A rule is about one field. Give the rule in the module a name of its own', p_iri, x.shape, x.fields))
-            FROM (SELECT CASE WHEN s.term_type = 1 THEN s.lexical_value ELSE '[]' END AS shape, string_agg(DISTINCT CASE WHEN o.term_type = 1 THEN o.lexical_value ELSE '[]' END, ', ') AS fields
+                   'hint', format('with %s the rule %s has more than one sh:path: %s. A rule is about one field. Give the rule in the module a name of its own. A module that takes the place of another one is proposed with replaces', p_iri, x.shape, x.fields))
+            FROM (SELECT CASE WHEN s.term_type = 1 THEN s.lexical_value ELSE '[]' END AS shape, string_agg(DISTINCT w.field, ', ') AS fields
                     FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+                         -- a path without a name is known by what is said of it
+                         CROSS JOIN LATERAL (SELECT CASE WHEN o.term_type = 1 THEN o.lexical_value ELSE (SELECT '[ '||string_agg(DISTINCT ckp._short(ip.lexical_value)||' '||CASE WHEN io.term_type = 2 THEN '[]' ELSE io.lexical_value END, ' ; ')||' ]'
+                           FROM pgrdf._pgrdf_quads i JOIN pgrdf._pgrdf_dictionary ip ON ip.id = i.predicate_id JOIN pgrdf._pgrdf_dictionary io ON io.id = i.object_id WHERE i.graph_id = ANY (v_all) AND i.subject_id = q.object_id) END AS field) w
                    WHERE q.graph_id = ANY (v_all) AND q.predicate_id = v_path AND NOT q.is_inferred
                      AND q.subject_id IN (SELECT m.subject_id FROM pgrdf._pgrdf_quads m WHERE m.graph_id = v_this AND m.predicate_id = v_path)
-                   GROUP BY q.subject_id, s.term_type, s.lexical_value HAVING count(DISTINCT CASE WHEN o.term_type = 1 THEN o.lexical_value ELSE '[]' END) > 1
+                   GROUP BY q.subject_id, s.term_type, s.lexical_value HAVING count(DISTINCT w.field) > 1
                    ORDER BY 1 LIMIT 1) x);
 END;
 $function$
@@ -4446,7 +4480,7 @@ BEGIN
       v_card := v_card || jsonb_build_object('replaces', (ckp._module_card(v_old->>'adopts', NULL, false) - 'comment')
         || jsonb_build_object('types', ckp._type_cards(v_goes, pgrdf.graph_id(v_old->>'adopts'), p_project), 'typeCount', cardinality(v_goes))); END IF;
   END IF;
-  v_now := v_now || jsonb_build_object('no', ckp._two_paths(v_iri, p_project, v_old->>'adopts'));
+  v_now := v_now || jsonb_build_object('no', COALESCE(ckp._speaks_ahead(v_iri, p_project), ckp._two_paths(v_iri, p_project, v_old->>'adopts')));
   IF v_now->'no' <> 'null' THEN RETURN v_now->'no' || jsonb_build_object('op', p_op); END IF;
   RETURN jsonb_build_object('ok', true, 'detail', jsonb_strip_nulls(jsonb_build_object('adopts', v_iri, 'sourceDigest', v_now->'sourceDigest', 'structuralDigest', v_now->'structuralDigest',
     'replaces', v_old->'iri')) || jsonb_build_object('module', v_card));
@@ -4553,6 +4587,8 @@ DECLARE
 BEGIN
   IF v_no IS NOT NULL THEN RETURN v_no; END IF;
   SELECT i.body->>(C||'adopts') INTO v_other FROM ckp.instances i WHERE v_detail->>'replaces' IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) AND i.body->>'type' = C||'Adoption' LIMIT 1;
+  -- 0.6.3: another module may have brought a second field for one of its rules since it was proposed
+  IF p_prop->>(C||'proposalOp') = 'adopt_module' AND COALESCE(ckp._speaks_ahead(v_iri, p_project), ckp._two_paths(v_iri, p_project, v_other)) IS NOT NULL THEN RETURN ckp._rules_changed(p_project); END IF;
   FOR a IN SELECT x.id, COALESCE(i.body->>'@id', 'urn:ckp:instance:'||x.id) AS iri FROM ckp._adoptions(p_project) x JOIN ckp.instances i ON i.id = x.id
             WHERE x.adopts = ANY (v_iris || v_other) ORDER BY x.made, x.id LOOP
     v_name := 'supersession-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
@@ -4654,6 +4690,7 @@ AS $function$
             OR (p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND o.lexical_value IN ('http://www.w3.org/ns/shacl#NodeShape', 'http://www.w3.org/2000/01/rdf-schema#Class'))
             OR (NOT q.is_inferred AND p.lexical_value IN ('http://www.w3.org/1999/02/22-rdf-syntax-ns#first', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#rest', 'http://www.w3.org/2000/01/rdf-schema#label')))
   ), off AS MATERIALIZED (SELECT s FROM q WHERE p = 'deactivated' AND ov = 'true'
+  ), ajar AS MATERIALIZED (SELECT q.s FROM q WHERE q.p = 'closed' GROUP BY q.s HAVING count(DISTINCT q.ov) > 1   -- closed and not closed
   ), aim AS MATERIALIZED (             -- which shape judges which type
     SELECT q.s, q.ov AS kind FROM q WHERE q.p = 'targetClass' AND q.ot = 1 AND q.s NOT IN (SELECT s FROM off)
     UNION SELECT b.s, d.lexical_value FROM (SELECT q.s FROM q WHERE q.p = ':type' GROUP BY q.s HAVING bool_or(q.ov = 'http://www.w3.org/ns/shacl#NodeShape')
@@ -4676,9 +4713,11 @@ AS $function$
   ), say AS MATERIALIZED (             -- every statement about a part of a rule
     SELECT x.kind, x.ns, x.ps, q.p, q.o, q.ot, q.ov,
            CASE WHEN x.ps IS NULL THEN q.p NOT IN ('targetClass', 'targetSubjectsOf', 'targetObjectsOf', 'targetNode', 'property', 'closed', 'ignoredProperties', 'message', 'name', 'description', 'severity', 'order')
-                  OR (q.p = 'property' AND x.ns IN (SELECT s FROM path))
+                  OR (q.p = 'property' AND x.ns IN (SELECT s FROM path)) OR (q.p = 'closed' AND x.ns IN (SELECT s FROM ajar))
                 ELSE q.p NOT IN ('path', 'minCount', 'maxCount', 'datatype', 'nodeKind', 'class', 'in', 'pattern', 'minLength', 'message', 'severity', 'name', 'description', 'order', 'group', 'deactivated', 'defaultValue')
-                  OR (q.p = 'path' AND (q.ot <> 1 OR q.s IN (SELECT s FROM path WHERE n > 1))) END AS more
+                  OR (q.p = 'path' AND (q.ot <> 1 OR q.s IN (SELECT s FROM path WHERE n > 1)))
+                  -- what is no number, and a list with nothing in it
+                  OR (q.p IN ('minCount', 'maxCount', 'minLength') AND q.ov !~ '^[0-9]+$') OR (q.p = 'in' AND q.ov = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#nil') END AS more
       FROM part x JOIN q ON q.s = COALESCE(x.ps, x.ns) AND q.p NOT LIKE ':%' AND q.p <> 'deactivated'
   ), deep AS (                         -- what stands under a statement that no row can say
     SELECT s.ns, s.ps, s.o AS node, s.p||' '||CASE WHEN s.ot = 2 THEN '' ELSE s.ov END AS said, 1 AS n, s.ot, s.p IN ('node', 'property', 'not', 'qualifiedValueShape') AS ref FROM say s WHERE s.more
@@ -4760,9 +4799,21 @@ AS $function$
 $function$
 ;
 
+-- The same in short, to see later whether a change does what it was shown to do. '-' for no such rule. How a
+-- field is called is no rule either.
+CREATE OR REPLACE FUNCTION ckp._rule_mark(p_rule jsonb)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN c.v = 'null' THEN '-' ELSE left(md5(jsonb_build_array((c.v->0) - 'label', c.v->1)::text), 16) END FROM (SELECT ckp._rule_core(p_rule) AS v) c
+$function$
+;
+
 -- What is different between two of them, for a person to read: at most 20 rules that come and 20 that
 -- go, one that changes in both. First the types of the law, then rules for any type. `kinds` are the types it is
--- about, '*' for any, and `base` what is needed to see later whether it is still so. That a type
+-- about, '*' for any, `base` what is needed to see later whether it is still so, and `does` what is so afterwards. That a type
 -- inherits is told of one that was there, not of every new one. p_was NULL: what it was is not known.
 CREATE OR REPLACE FUNCTION ckp._book_change(p_was jsonb, p_is jsonb, p_had text[] DEFAULT NULL, p_has text[] DEFAULT NULL)
  RETURNS jsonb
@@ -4771,7 +4822,7 @@ CREATE OR REPLACE FUNCTION ckp._book_change(p_was jsonb, p_is jsonb, p_had text[
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
   WITH d AS MATERIALIZED (
-    SELECT key, a.value->0 AS was, b.value->0 AS now, COALESCE(b.value, a.value)->0 AS says, ckp._rule_core(a.value) AS core
+    SELECT key, a.value->0 AS was, b.value->0 AS now, ckp._rule_mark(b.value) AS does, COALESCE(b.value, a.value)->0 AS says, ckp._rule_core(a.value) AS core
       FROM jsonb_each(COALESCE(p_was, '{}')) a FULL JOIN jsonb_each(p_is) b USING (key)
      WHERE ckp._rule_core(a.value) IS DISTINCT FROM ckp._rule_core(b.value)
        AND NOT (COALESCE(b.value, a.value)->0 ? 'inherits' AND (CASE WHEN a.key IS NULL THEN p_had ELSE p_has END) IS NOT NULL
@@ -4785,7 +4836,7 @@ AS $function$
     'rules', jsonb_build_object('added', COALESCE(jsonb_agg(now || CASE WHEN brings THEN '{"comes": true}' ELSE '{}' END::jsonb ORDER BY comes) FILTER (WHERE now IS NOT NULL AND comes <= 20), '[]'), 'addedCount', count(now))
       || CASE WHEN p_was IS NULL THEN '{}' ELSE jsonb_build_object('removed', COALESCE(jsonb_agg(was || CASE WHEN ends THEN '{"goes": true}' ELSE '{}' END::jsonb ORDER BY goes) FILTER (WHERE was IS NOT NULL AND goes <= 20), '[]'), 'removedCount', count(was)) END,
     'kinds', COALESCE(jsonb_agg(DISTINCT COALESCE(says->>'type', '*')), '[]'),
-    'base', COALESCE(jsonb_object_agg(key, core), '{}')) FROM n
+    'base', COALESCE(jsonb_object_agg(key, core), '{}'), 'does', COALESCE(jsonb_object_agg(key, does), '{}')) FROM n
 $function$
 ;
 
@@ -5060,7 +5111,21 @@ AS $function$
 $function$
 ;
 
--- The second look, and what is different. `base` is for ckp._outdated and goes to nobody.
+-- What ends a proposal that would do something else than what was shown.
+CREATE OR REPLACE FUNCTION ckp._rules_changed(p_project text)
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'rules_changed', 'kernel', p_project,
+    'hint', format('what this changes in %s is not what it was when it was proposed, so it does not take effect. Look at it and propose it again', p_project))
+$function$
+;
+
+-- The second look, and what is different. `base` is for ckp._outdated and ckp._settle, and goes to nobody. It says
+-- `differs` when a proposal that was shown to somebody does something else by now: two that wait can do together
+-- what neither does alone.
 CREATE OR REPLACE FUNCTION ckp._look_after(p_prop jsonb, p_project text, p_was jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -5076,6 +5141,8 @@ DECLARE
   v_is     jsonb;
   v_has    text[];
   v_change jsonb;
+  v_book   jsonb;
+  v_shown  jsonb := (SELECT s.base->'does' FROM ckp.shown s WHERE s.proposal = p_prop->>'@id');
   v_kinds  text[];
   v_ids    text[];
   v_no     text[];
@@ -5100,9 +5167,11 @@ BEGIN
 
   v_has := ckp._types_in(v_comp);
   IF p_was ? 'agreed' THEN
-    v_change := ckp._book_change(NULLIF(p_was->'agreed', 'null'), ckp._book(pgrdf.graph_id(v_detail->>'adopts')), NULL, v_has);
+    v_book := ckp._book(pgrdf.graph_id(v_detail->>'adopts'));
+    v_change := ckp._book_change(NULLIF(p_was->'agreed', 'null'), v_book, NULL, v_has);
   ELSE
-    v_change := ckp._book_change(p_was->'book', ckp._book(v_comp), ARRAY(SELECT jsonb_array_elements_text(p_was->'had')), v_has);
+    v_book := ckp._book(v_comp);
+    v_change := ckp._book_change(p_was->'book', v_book, ARRAY(SELECT jsonb_array_elements_text(p_was->'had')), v_has);
   END IF;
   v_kinds := ckp._and_below(ARRAY(SELECT jsonb_array_elements_text(v_change->'kinds') UNION (SELECT jsonb_array_elements_text(p_was->'had') EXCEPT SELECT unnest(v_has))), v_comp);
   SELECT COALESCE(sum(n.value::bigint), 0) INTO v_count FROM jsonb_each_text(p_was->'counts') n WHERE '*' = ANY (v_kinds) OR n.key = ANY (v_kinds);
@@ -5117,8 +5186,11 @@ BEGIN
         || CASE WHEN v_count > cardinality(v_ids) THEN jsonb_build_object('checked', cardinality(v_ids)) ELSE '{}' END)
     || CASE WHEN v_type IS NOT NULL AND v_change->'base' <> '{}' THEN ckp._used_by(p_project, v_kinds) ELSE '{}' END
     -- a module that changed is found by its digest. Of its rules only what they change is looked at again.
-    || CASE v_op WHEN 'drop_module' THEN '{}' WHEN 'adopt_module' THEN CASE WHEN p_was ? 'agreed' THEN '{}' ELSE jsonb_build_object('base', jsonb_build_object('rules', (SELECT COALESCE(jsonb_object_agg(b.key, b.value), '{}') FROM jsonb_each(v_change->'base') b WHERE b.value <> 'null'))) END
-       ELSE jsonb_build_object('base', jsonb_build_object('rules', v_change->'base')) END;
+    || jsonb_build_object('base', jsonb_build_object('does', v_change->'does')
+      || CASE v_op WHEN 'drop_module' THEN '{}' WHEN 'adopt_module' THEN CASE WHEN p_was ? 'agreed' THEN '{}' ELSE jsonb_build_object('rules', (SELECT COALESCE(jsonb_object_agg(b.key, b.value), '{}') FROM jsonb_each(v_change->'base') b WHERE b.value <> 'null')) END
+         ELSE jsonb_build_object('rules', v_change->'base') END
+      -- everything that was shown is so, and nothing else has changed
+      || CASE WHEN EXISTS (SELECT 1 FROM jsonb_each_text(v_shown) s WHERE s.value <> ckp._rule_mark(v_book->s.key)) OR EXISTS (SELECT 1 FROM jsonb_object_keys(v_change->'does') k WHERE NOT v_shown ? k) THEN '{"differs": true}' ELSE '{}' END::jsonb);
 END;
 $function$
 ;
@@ -5199,8 +5271,7 @@ BEGIN
     v_now := ckp._book(COALESCE(pgrdf.graph_id(format('urn:ckp:%s/shapes/composed', p_project)), pgrdf.graph_id('urn:ckp:core'))); END IF;
   IF (v_base ? 'today' AND v_base->'today' IS DISTINCT FROM COALESCE(ckp._today(p_prop, p_project), 'null'))
      OR EXISTS (SELECT 1 FROM jsonb_each(v_base->'rules') b WHERE b.value IS DISTINCT FROM ckp._rule_core(v_now->b.key)) THEN
-    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'rules_changed', 'kernel', p_project,
-      'hint', format('what this changes in %s is not what it was when it was proposed, so it does not take effect. Look at it and propose it again', p_project));
+    RETURN ckp._rules_changed(p_project);
   END IF;
   RETURN NULL;
 END;
@@ -9440,6 +9511,7 @@ BEGIN
     -- The change lands in the kernel it is about, whichever kernel the last voice spoke to.
     PERFORM set_config('ckp.project', v_project, true);
     v_res := ckp._enact(p_about, v_project, v_n, v_q);
+    IF v_res->'shows'->'base' ? 'differs' THEN v_res := ckp._rules_changed(v_project); END IF;   -- 0.6.3
     IF (v_res->>'ok') IS DISTINCT FROM 'true' THEN
       RAISE EXCEPTION 'enactment refused' USING ERRCODE = 'CK001', DETAIL = v_res::text;
     END IF;
@@ -9449,12 +9521,12 @@ BEGIN
     IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
     v_res := CASE WHEN SQLSTATE = 'CK001' THEN v_detail::jsonb
                   ELSE COALESCE(ckp._unreadable_rule(v_prop->>(C||'proposalOp'), SQLERRM), jsonb_build_object('ok', false, 'refused', true, 'error', SQLERRM, 'sqlstate', SQLSTATE)) END;
-    IF v_res->>'error' = 'module_changed' THEN   -- in the very moment it was to take effect
+    IF v_res->>'error' IN ('module_changed', 'rules_changed') THEN   -- in the very moment it was to take effect
       RETURN jsonb_build_object('ok', true, 'proposal', p_about, 'approvals', v_n, 'quorum', v_q) || ckp._turned_down(v_pid, v_prop, v_res); END IF;
     RETURN v_res || jsonb_build_object('proposal', p_about, 'state', 'pending', 'agreement', v_a);
   END;
   PERFORM set_config('ckp.project', COALESCE(v_was, ''), true);
-  RETURN ckp._keep_shown(p_about, v_res) || jsonb_build_object('agreement', ckp._agreement(p_about));
+  RETURN ckp._keep_shown(p_about, v_res #- '{shows,base}') || jsonb_build_object('agreement', ckp._agreement(p_about));
 END;
 $function$
 ;

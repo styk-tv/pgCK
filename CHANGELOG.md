@@ -23,10 +23,12 @@ All notable changes to `pgCK` are logged here.
 - A change that waits is tried out by the steps that will carry it out, and undone. One that can't take effect is refused
   before anybody is asked, and so is a `pattern` that is no pattern.
 - A module with which a rule would be about two fields is refused with `module_apply_refused`, also when the other field comes
-  from another module. The engine took one of the two, and not always the same.
+  from another module. The engine took one of the two, and not always the same. So is a module that says something about a
+  rule of the kernel's own types that is not there.
 - What was shown is what takes effect. When the rules a proposal would change are others by now, it ends with
-  `rules_changed`. `outdated` in `proposal.recall` says so before anybody votes. Two changes that have nothing to do with each
-  other both take effect.
+  `rules_changed`. `outdated` in `proposal.recall` says so before anybody votes. With the last yes it is compared once more:
+  two changes that wait can do together what neither does alone, and then the second one ends as well. Two changes that have
+  nothing to do with each other both take effect.
 - `authority.mine` has `proposals`: how many wait, and up to three that wait for the person or for this workspace, their own
   first.
 - `event.kernel.<kernel>.proposal` tells when a change starts to wait, with every vote on it, and when it ends. `vote {by,

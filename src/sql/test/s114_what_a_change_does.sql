@@ -407,6 +407,40 @@ SELECT pg_temp.ok('one that takes the place of the other may say it otherwise', 
   FROM pg_temp.adopt('x', 's114-bot', 'tin3') a CROSS JOIN LATERAL (SELECT i.body->>'@id' AS id FROM ckp._adoptions('s114-bot') d JOIN ckp.instances i ON i.id = d.id WHERE d.adopts = pg_temp.m('tin')) o
        CROSS JOIN LATERAL pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('tin3'), 'replaces', o.id))) r;
 
+-- a path without a name is known by what is said of it
+SELECT pg_temp.load('back1', '<urn:s114/Bk> a owl:Class . <urn:s114/BkS> a sh:NodeShape ; sh:targetClass <urn:s114/Bk> ; sh:property <urn:s114/BkP> . <urn:s114/BkP> sh:path [ sh:inversePath <urn:s114/a> ] ; sh:maxCount 1 .'),
+  pg_temp.load('back2', '<urn:s114/BkP> sh:path [ sh:inversePath <urn:s114/a> ] .'), pg_temp.load('back3', '<urn:s114/BkP> sh:path [ sh:inversePath <urn:s114/z> ] .'), pg_temp.adopt('x', 's114-bot', 'back1') \g /dev/null
+SELECT pg_temp.ok('the same way back is no second field, another one is', a->>'state' = 'applied' AND b->>'code' = 'module_apply_refused' AND b->>'hint' LIKE '%[ sh:inversePath urn:s114/a ], [ sh:inversePath urn:s114/z ]%', concat_ws(' ', a, b)) FROM pg_temp.adopt('x', 's114-bot', 'back2') a CROSS JOIN LATERAL pg_temp.adopt('y', 's114-bot', 'back3') b WHERE a IS NOT NULL;
+-- the names of the own rules are made up by the door
+SELECT pg_temp.load('ahead', '<urn:ckp:s114-bot/shape/shed--00302544> sh:path <urn:s114/x> .'), pg_temp.load('ahead2', '<urn:ckp:s114-two/shape/shed--00302544> sh:path <urn:s114/x> .') \g /dev/null
+SELECT pg_temp.ok('no module knows one ahead', a->>'code' = 'module_apply_refused' AND a->>'shape' = 'urn:ckp:s114-bot/shape/shed--00302544' AND b->>'state' = 'applied' AND pg_temp.off('ahead2') = 'applied', concat_ws(' ', a, b)) FROM pg_temp.adopt('x', 's114-bot', 'ahead') a CROSS JOIN pg_temp.adopt('y', 's114-bot', 'ahead2') b;
+SELECT pg_temp.ok('an adoption that is made directly is asked the same: '||k, r->>'code' = c, r::text) FROM (VALUES ('second-own', 'module_apply_refused'), ('ahead', 'module_apply_refused'), ('word1', 'law_weakened')) v(k, c)
+  CROSS JOIN LATERAL pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', pg_temp.c('Adoption'), 'adopts', pg_temp.m(k), 'intoProject', 'urn:ckp:project:s114-bot', 'sourceDigest', repeat('a', 64), 'intoEpoch', 1)) r;
+-- what no row can say is said to be there
+SELECT pg_temp.load('odd'||n, says) FROM (VALUES (1, '<urn:s114/Tub> a owl:Class . <urn:s114/TubS> a sh:NodeShape ; sh:targetClass <urn:s114/Tub> ; sh:closed true ; sh:ignoredProperties ( ) ; sh:property <urn:s114/TubP> . <urn:s114/TubP> sh:path <urn:s114/name> ; sh:minCount 1 .'),
+  (2, '<urn:s114/TubS> sh:closed false .'), (3, '<urn:s114/TubP> sh:minCount -1 .'), (4, '<urn:s114/TubP> sh:in ( ) .')) v(n, says) \g /dev/null
+SELECT pg_temp.adopt('x', 's114-bot', 'odd1') \g /dev/null
+SELECT pg_temp.ok('nothing is changed without being shown: odd'||n, r->>'state' = 'applied' AND jsonb_array_length(x) = 1 AND x->0->>'other' = 'true' AND pg_temp.off('odd'||n) = 'applied', r::text) FROM unnest(ARRAY[2, 3, 4]) n CROSS JOIN LATERAL pg_temp.adopt('x', 's114-bot', 'odd'||n) r CROSS JOIN LATERAL (SELECT r->'shows'->'rules'->'added' AS x) y;
+
+-- two that wait can do together what neither does alone. Whoever agrees to them was shown something else
+CREATE FUNCTION pg_temp.yes(p_k text) RETURNS jsonb LANGUAGE sql AS $$ SELECT pg_temp.ida('yes '||p_k, 's114-sole', 'kernel.vote', pg_temp.vote(p_k)) $$;
+CREATE FUNCTION pg_temp.good() RETURNS text LANGUAGE sql AS $$ SELECT COALESCE(r->>'code', r->>'ok') FROM pg_temp.bot('good', 's114-sole', 'instance.create', jsonb_build_object('type', pg_temp.c('Signal'), 'about', 'urn:s114:x', 'signalPolarity', 'assent')) r $$;
+SELECT pg_temp.load(k, x) FROM (VALUES ('body', '<urn:s114/H> a sh:NodeShape ; sh:property [ sh:path <urn:s114/never> ; sh:minCount 1 ] .'), ('aimed', '<urn:s114/H> sh:targetClass c:Signal .'), ('rule', pg_temp.shape('Hat', 'size')), ('mute', '<urn:s114/HatShape/size> sh:deactivated true .'),
+  ('cap', pg_temp.shape('Cap', 'size')), ('hush', '<urn:s114/CapShape/size> sh:deactivated true .'), ('one', '<urn:s114/Q> sh:path <urn:s114/a> .'), ('other', '<urn:s114/Q> sh:path <urn:s114/b> .'), ('sock', pg_temp.shape('Sock', 'size')), ('sock2', pg_temp.shape('Sock', 'size')), ('shoe', pg_temp.shape('Shoe', 'size'))) v(k, x) \g /dev/null
+SELECT pg_temp.adopt('t '||k, 's114-sole', k) FROM unnest(ARRAY['body', 'aimed', 'rule', 'mute', 'cap', 'hush', 'one', 'other', 'sock', 'sock2', 'shoe']) k \g /dev/null
+SELECT pg_temp.ok('alone it changes nothing: '||k, r->>'state' = 'pending' AND r->'shows'->'rules' @> '{"added": [], "removed": []}', r::text) FROM unnest(ARRAY['body', 'aimed', 'mute', 'hush', 'one', 'other']) k CROSS JOIN LATERAL pg_temp.r('t '||k) r;
+SELECT pg_temp.yes('t '||k) FROM unnest(ARRAY['body', 'rule', 'hush', 'one', 'sock']) k \g /dev/null
+SELECT pg_temp.ok('the first of two takes effect: '||k, r->>'state' = 'applied', r::text) FROM unnest(ARRAY['body', 'rule', 'hush', 'one', 'sock']) k CROSS JOIN LATERAL pg_temp.r('yes t '||k) r;
+SELECT pg_temp.ok('the second would do something that nobody was shown: '||k, r->>'ok' = 'true' AND r->>'state' = 'rejected' AND r->'refusal'->>'code' = 'rules_changed' AND NOT r ? 'applied', r::text) FROM unnest(ARRAY['aimed', 'mute', 'cap', 'other']) k CROSS JOIN LATERAL pg_temp.yes('t '||k) r;
+SELECT pg_temp.ok('and nothing of it is there', pg_temp.good() = 'true' AND NOT EXISTS (SELECT 1 FROM unnest(ckp._adopted_graphs('s114-sole')) g WHERE g IN (pg_temp.m('aimed'), pg_temp.m('mute'), pg_temp.m('cap'), pg_temp.m('other')))
+    AND pg_temp.bot('x', 's114-sole', 'instance.create', '{"type":"urn:s114/Hat"}')->>'code' = 'shape_violation', concat_ws(' ', pg_temp.r('good'), pg_temp.r('x')));
+SELECT pg_temp.ok('two that have nothing to do with each other, or say the same: '||k, r->>'state' = 'applied', r::text) FROM unnest(ARRAY['sock2', 'shoe']) k CROSS JOIN LATERAL pg_temp.yes('t '||k) r;
+SELECT pg_temp.ok('proposed again it shows what it does', r->>'state' = 'pending' AND x->'added'->0->>'law' = 'true' AND x->'added'->0->>'path' = 'urn:s114/never' AND r->'shows'->'records'->>'unmet' = '1', r::text) FROM pg_temp.adopt('again', 's114-sole', 'aimed') r CROSS JOIN LATERAL (SELECT r->'shows'->'rules' AS x) y;
+SELECT pg_temp.ok('and that is what the person gets', r->>'state' = 'applied' AND r->'shows'->'rules' = pg_temp.r('again')->'shows'->'rules' AND pg_temp.good() = 'shape_violation', concat_ws(' ', r, pg_temp.r('good'))) FROM pg_temp.yes('again') r;
+SELECT pg_temp.bot('x', 's114-sole', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', pg_temp.m('aimed')))) \g /dev/null
+SELECT pg_temp.ok('and it can be taken back', pg_temp.yes('x')->>'state' = 'applied' AND pg_temp.good() = 'true', pg_temp.r('good')::text);
+SELECT pg_temp.ok('what was needed to compare is not kept', count(*) = 0, string_agg(s.proposal, ' ')) FROM ckp.shown s JOIN ckp.instances i ON i.body->>'@id' = s.proposal WHERE i.body->>pg_temp.c('proposalState') = 'applied' AND s.base IS NOT NULL;
+
 -- what is applied is what is shown
 SELECT pg_temp.load(k, x) FROM (VALUES
   ('owlkind', '<urn:s114/A> a owl:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'), ('rdfskind', '<urn:s114/B> a rdfs:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'),
