@@ -13,9 +13,10 @@ All notable changes to `pgCK` are logged here.
 - `shows`, in the reply of `kernel.propose_change` and in `proposal.recall`, says what a change does. `rules` has what will be
   asked for and what no longer will, field by field, in the words of `add_class`. `records` says how many records of this
   kernel are concerned and how many of them would not meet the rules, with examples: these can't be changed any more until
-  they are put right. Records of a type below the one that changes are looked at too. Retired records don't count, and neither
+  they are put right. A rule about the values of a field counts the records that have such a value. Records of a type below the one that changes are looked at too. Retired records don't count, and neither
   do votes, proposals and the other records only the door writes. `before` and `after` are for a policy and a state map, and
-  `usedBy` names the kernels that have adopted the rules that change. A module that adds to a type of the law shows that first.
+  `usedBy` names the kernels that have adopted the rules that change. A module that adds to a type of the law shows that first,
+  under the name the law gives it.
   Rules of types that come or go with the change are marked `comes` and `goes` and stand last, so with many of them what
   changes for the types that stay is still seen. `shared: true` marks a type whose records everybody may change afterwards.
 - A change that waits is tried out by the steps that will carry it out, and undone. One that can't take effect is refused
@@ -38,8 +39,10 @@ All notable changes to `pgCK` are logged here.
   the law, opens the records of a type of the law to everybody, or adds to its states, is refused with `law_weakened`. So is
   one that says what a word of the rules themselves means, for example that `sh:path` is a kind of something else, or that
   a name of its own is the same as one of the law. The hint names what it is. It took effect before, and nobody was told.
-- What a module says only after it was adopted, and what follows from it, stays out of the rules in the same way. After the
-  update the rules of every kernel are joined once more, so this holds for the modules that are there already.
+- What a module says only after it was adopted stays out of the rules in the same way. After the update the rules of every
+  kernel are joined once more, so this holds for the modules that are there already.
+- A rule is what is said, never what is concluded. A module that made two values the same, without naming the law, changed what
+  a rule of the law accepts, or left the kernel unable to record anything.
 - `owl:InverseFunctionalProperty` in a module is refused for now: the engine takes any two things with such a property for the
   same, whatever its values are (pgRDF#203).
 
@@ -56,8 +59,8 @@ All notable changes to `pgCK` are logged here.
 - `applied` has `removed_quads`, and `graph_changed` is true when something is only taken away.
 - `drop_module {adopts}` takes a list too, all of them or none. When the content of several modules was gone, none of them could
   be removed, and the kernel could record nothing. A module whose content is gone is shown with its name and `missing`.
-- When two types have the same field with another datatype, a record gets the datatype of its own type, then the one of a type
-  above it. It could get the other one, and was refused.
+- A field gets its datatype from the rules its record is judged by: those of its type, of the types above it, and those for any
+  type. What another type says about the same field counted too, and records were refused for it.
 - Somebody who is signed in while a new workspace connects can reach its kernel at once. It took a new connection before.
 
 

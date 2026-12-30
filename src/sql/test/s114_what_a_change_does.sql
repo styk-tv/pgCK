@@ -306,6 +306,47 @@ SELECT pg_temp.ok('a conclusion from names of its own is taken back', pg_temp.ad
     AND EXISTS (SELECT 1 FROM pgrdf.sparql('SELECT ?o WHERE { GRAPH <urn:ckp:s114-bot/shapes/composed> { <https://conceptkernel.org/ontology/v3.11/core#SignalShape> <http://www.w3.org/2002/07/owl#sameAs> ?o } }') j WHERE j->>'o' = 'urn:s114/x'), concat_ws(' ', pg_temp.r('x'), pg_temp.r('sig')));
 SELECT pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', jsonb_build_array(pg_temp.m('plain'), pg_temp.m('twins'))))) \g /dev/null
 
+-- what follows from a module makes no rule: a value or a field of the law that is said to be the same as another
+CREATE FUNCTION pg_temp.says(p text) RETURNS text LANGUAGE sql AS $$ SELECT COALESCE(r->>'code', r->>'ok') FROM pg_temp.bot('says', 's114-bot', 'instance.create', jsonb_build_object('type', pg_temp.c('Signal'), 'about', 'urn:s114:x', 'signalPolarity', p)) r $$;
+CREATE FUNCTION pg_temp.again() RETURNS text LANGUAGE plpgsql AS $$   -- joined again a few times, because it did not always come out the same
+DECLARE v text[] := '{}';
+BEGIN
+  FOR n IN 1..4 LOOP UPDATE ckp.composed SET made_of = ''; v := v || pg_temp.says('assent') || pg_temp.says('whatever'); END LOOP;
+  RETURN (SELECT string_agg(DISTINCT CASE WHEN n % 2 = 1 THEN 'good ' ELSE 'bad ' END||x, ', ' ORDER BY CASE WHEN n % 2 = 1 THEN 'good ' ELSE 'bad ' END||x) FROM unnest(v) WITH ORDINALITY u(x, n));
+END $$;
+CREATE FUNCTION pg_temp.off(p_name text) RETURNS text LANGUAGE sql AS $$ SELECT pg_temp.bot('off', 's114-bot', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', pg_temp.m(p_name))))->>'state' $$;
+SELECT pg_temp.load(k, '<urn:s114/f> a owl:FunctionalProperty . '||x) FROM (VALUES ('value', '<urn:s114/z> <urn:s114/f> "assent", "whatever" .'), ('field', '<urn:s114/z> <urn:s114/f> c:signalPolarity, <urn:aaa/y> .'),
+  ('word', '<urn:s114/z> owl:sameAs "assent", "whatever" .')) v(k, x) \g /dev/null
+SELECT pg_temp.ok('a '||k||' of the law is not the same as another one', pg_temp.adopt('x', 's114-bot', k)->>'state' = 'applied' AND pg_temp.again() = 'bad shape_violation, good true' AND pg_temp.off(k) = 'applied', concat_ws(' ', pg_temp.again(), pg_temp.r('x'), pg_temp.r('off')))
+  FROM unnest(ARRAY['value', 'field', 'word']) k;
+
+-- a rule for another type says nothing about the records of this one
+SELECT pg_temp.load('token', '<urn:s114/Tok> a owl:Class . <urn:s114/TokShape> a sh:NodeShape ; sh:targetClass <urn:s114/Tok> ; sh:property [ sh:path c:signalPolarity ; sh:datatype <http://www.w3.org/2001/XMLSchema#token> ; sh:minCount 0 ] .') \g /dev/null
+SELECT pg_temp.ok('a datatype another type gives a field of the law', pg_temp.adopt('x', 's114-bot', 'token')->>'state' = 'applied' AND pg_temp.again() = 'bad shape_violation, good true'
+    AND pg_temp.bot('y', 's114-bot', 'instance.create', jsonb_build_object('type', 'urn:s114/Tok', pg_temp.c('signalPolarity'), 'x'))->>'ok' = 'true' AND pg_temp.off('token') = 'applied', concat_ws(' ', pg_temp.r('x'), pg_temp.r('says'), pg_temp.r('y'), pg_temp.r('off')));
+SELECT pg_temp.load('named', '<urn:s114/On> a sh:NodeShape ; sh:property [ sh:path <urn:s114/when> ; sh:datatype <http://www.w3.org/2001/XMLSchema#date> ] . '||string_agg(format('<urn:s114/%1$s> a owl:Class . <urn:s114/%1$sShape> a sh:NodeShape ; sh:targetClass <urn:s114/%1$s> ; %2$s .', k, x), ' '))
+  FROM (VALUES ('Trip', 'sh:node <urn:s114/On> ; sh:property [ sh:path <urn:s114/when> ; sh:minCount 1 ]'), ('Call', 'sh:property [ sh:path <urn:s114/when> ; sh:datatype <http://www.w3.org/2001/XMLSchema#dateTime> ]'), ('Note', 'sh:property [ sh:path <urn:s114/when> ; sh:nodeKind sh:IRI ]')) v(k, x) \g /dev/null
+SELECT pg_temp.adopt('x', 's114-bot', 'named') \g /dev/null
+SELECT pg_temp.ok('each gets what its own rules say, also those it only refers to: '||k, pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', 'urn:s114/'||k, pg_temp.f('when'), v))->>'ok' = ok, pg_temp.r('x')::text)
+  FROM (VALUES ('Trip', '2026-12-31', 'true'), ('Call', '2026-12-31T10:00:00Z', 'true'), ('Call', '2026-12-31', 'false'), ('Note', 'urn:s114/x', 'true'), ('Note', '2026-12-31', 'false')) v(k, v, ok);
+
+-- a rule about the values of a field, and one that nobody can meet
+SELECT pg_temp.load(k, x) FROM (VALUES ('values', '<urn:s114/OS> a sh:NodeShape ; sh:targetObjectsOf c:signalPolarity ; sh:nodeKind sh:IRI .'), ('legs', '<urn:s114/LS> a sh:NodeShape ; sh:targetObjectsOf <urn:s114/legs> ; sh:maxInclusive 4 .'),
+  ('nobody', '<urn:s114/NS> a sh:NodeShape ; sh:targetNode <urn:s114/nobody> ; sh:property [ sh:path <urn:s114/x> ; sh:minCount 1 ] .')) v(k, x) \g /dev/null
+SELECT pg_temp.make('s114-bot', 'Bug', '{}'), pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-bot', 'Bug')))) \g /dev/null
+SELECT pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', pg_temp.t('s114-bot', 'Bug'), pg_temp.f('legs'), n)) FROM unnest(ARRAY[2, 4, 6, 8, 8]) n \g /dev/null
+SELECT pg_temp.ok('a rule about a value: the records that have it', (x->>'unmet')::int - (x->>'unmetBefore')::int = (SELECT count(*) FROM ckp.instances i WHERE i.body->>'type' = pg_temp.c('Signal') AND ckp._record_kernel(i.body) = 's114-bot') AND jsonb_array_length(x->'examples') = 3 AND pg_temp.says('assent') = 'shape_violation' AND pg_temp.off('values') = 'applied',
+    concat_ws(' ', x, pg_temp.r('says'), pg_temp.r('off'))) FROM pg_temp.adopt('x', 's114-bot', 'values') r CROSS JOIN LATERAL (SELECT r->'shows'->'records' AS x) y;
+SELECT pg_temp.ok('also when it is a number', (x->>'unmet')::int - (x->>'unmetBefore')::int = 3 AND pg_temp.off('legs') = 'applied', concat_ws(' ', x, pg_temp.r('off'))) FROM pg_temp.adopt('x', 's114-bot', 'legs') r CROSS JOIN LATERAL (SELECT r->'shows'->'records' AS x) y;
+SELECT pg_temp.ok('a rule nobody can meet is not adopted', r->>'code' = 'shape_violation' AND r->>'note' LIKE 'The change could not take effect%' AND pg_temp.says('assent') = 'true', concat_ws(' ', r, pg_temp.r('says'))) FROM pg_temp.adopt('x', 's114-bot', 'nobody') r;
+SELECT pg_temp.adopt('x', 's114-bot', 'legs'), pg_temp.load('legs', '<urn:s114/NS> a sh:NodeShape ; sh:targetNode <urn:s114/nobody> ; sh:property [ sh:path <urn:s114/x> ; sh:minCount 1 ] .') \g /dev/null
+SELECT pg_temp.ok('learned later it refuses everything, and the module can be taken out', pg_temp.says('assent') = 'shape_violation' AND pg_temp.off('legs') = 'applied' AND pg_temp.says('assent') = 'true', concat_ws(' ', pg_temp.r('says'), pg_temp.r('off')));
+
+-- a type of the law is called what the law calls it
+SELECT pg_temp.load('names', 'c:Signal rdfs:label "A harmless note"@en . <urn:s114/SS> a sh:NodeShape ; sh:targetClass c:Signal ; sh:property [ sh:path <urn:s114/x> ; sh:minCount 0 ; sh:maxCount 3 ] .') \g /dev/null
+SELECT pg_temp.ok('a type of the law keeps its name', x->0->>'law' = 'true' AND x->0->>'typeLabel' IS DISTINCT FROM 'A harmless note' AND r::text NOT LIKE '%A harmless note%' AND pg_temp.off('names') = 'applied', r::text)
+  FROM pg_temp.adopt('x', 's114-bot', 'names') r CROSS JOIN LATERAL (SELECT r->'shows'->'rules'->'added' AS x) y;
+
 -- what is applied is what is shown
 SELECT pg_temp.load(k, x) FROM (VALUES
   ('owlkind', '<urn:s114/A> a owl:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'), ('rdfskind', '<urn:s114/B> a rdfs:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'),
@@ -321,7 +362,7 @@ SELECT pg_temp.ok('more for a shape that others refer to by its name', r->>'stat
 SELECT pg_temp.ok('everybody may change the records of a type: that is shown', r->'shows'->'rules'->'added' = '[{"type":"urn:s114/Seat","typeLabel":"Seat","shared":true}]' AND r->'shows'->'records'->>'count' = '1' AND r->'shows'->'records'->>'unmet' = '0', r::text) FROM pg_temp.adopt('os', 's114-bot', 'open2') r;
 SELECT pg_temp.ok('and it is so', ckp._shared_type('urn:s114/Seat', 's114-bot'));
 SELECT pg_temp.ok('a type that is the same as one with rules: '||k, r->>'state' = 'applied' AND r->'shows'->'records'->>'unmetBefore' = b AND r->'shows'->'records'->>'unmet' = '1' AND r->'shows'->'rules'->'added' @> row_ AND pg_temp.bot('x', 's114-bot', 'instance.create', '{"type":"urn:s114/Seat"}')->>'code' = 'shape_violation', concat_ws(' ', r, pg_temp.r('x')))
-  FROM (VALUES ('twin', '0', '[{"type":"urn:s114/Seat","inherits":"urn:s114/Stool"}]'::jsonb), ('alias', '1', '[{"type":"urn:s114/Seat","path":"urn:s114/back","minCount":1}]')) v(k, b, row_) CROSS JOIN LATERAL pg_temp.adopt('ot', 's114-bot', k) r;
+  FROM (VALUES ('twin', '0', '[{"type":"urn:s114/Seat","inherits":"urn:s114/Stool"}]'::jsonb), ('alias', '1', '[{"type":"urn:s114/Seat","inherits":"urn:s114/Chair"}]')) v(k, b, row_) CROSS JOIN LATERAL pg_temp.adopt('ot', 's114-bot', k) r;
 
 -- two types that disagree about a field they both have
 SELECT pg_temp.bot('t1', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-bot', 'Day'), 'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.f('on'), 'datatype', 'http://www.w3.org/2001/XMLSchema#date'))))) \g /dev/null
