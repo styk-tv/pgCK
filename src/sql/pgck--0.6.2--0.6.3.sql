@@ -388,11 +388,11 @@ CREATE OR REPLACE FUNCTION ckp._weakening(p_graph bigint, p_law bigint, p_own bi
  SET search_path TO 'ckp', 'public', 'pg_temp'
  SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
-  SELECT q.subject_id, q.predicate_id, q.object_id FROM pgrdf._pgrdf_quads q
-   WHERE q.graph_id = COALESCE(p_graph, -1) AND q.predicate_id = ANY (ARRAY(SELECT d.id FROM pgrdf._pgrdf_dictionary d
-         WHERE d.lexical_value IN ('http://www.w3.org/ns/shacl#deactivated', 'http://www.w3.org/ns/shacl#severity', 'http://www.w3.org/ns/shacl#ignoredProperties',
-                                   'https://conceptkernel.org/ontology/v3.11/core#sharedRecords', 'https://conceptkernel.org/ontology/v3.11/core#allowsTransition')))
-     AND EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1) AND l.subject_id = q.subject_id)
+  SELECT q.subject_id, q.predicate_id, q.object_id FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
+   WHERE q.graph_id = COALESCE(p_graph, -1) AND q.subject_id IN (SELECT l.subject_id FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1))
+     AND (p.lexical_value IN ('https://conceptkernel.org/ontology/v3.11/core#sharedRecords', 'https://conceptkernel.org/ontology/v3.11/core#allowsTransition')
+          OR (p.lexical_value LIKE 'http://www.w3.org/ns/shacl#%' AND substr(p.lexical_value, 28) <> ALL (ARRAY['property', 'node', 'and', 'or', 'xone', 'not', 'sparql', 'class', 'nodeKind',
+                                   'targetClass', 'targetSubjectsOf', 'targetObjectsOf', 'targetNode'])))
      AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id IN (COALESCE(p_law, -1), COALESCE(p_own, -1)) AND l.subject_id = q.subject_id AND l.predicate_id = q.predicate_id AND l.object_id = q.object_id)
 $function$
 ;
@@ -481,6 +481,31 @@ AS $function$
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp._two_paths(p_iri text, p_project text, p_instead text DEFAULT NULL)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE
+  v_this bigint   := COALESCE(pgrdf.graph_id(p_iri), -1);
+  v_all  bigint[] := ARRAY(SELECT DISTINCT COALESCE(pgrdf.graph_id(g), -1) FROM unnest(ARRAY[p_iri, 'urn:ckp:core', format('urn:ckp:%s/kernel/ck', p_project)] || ckp._adopted_graphs(p_project)) g WHERE g = p_iri OR g IS DISTINCT FROM p_instead);
+  v_path bigint   := COALESCE((SELECT d.id FROM pgrdf._pgrdf_dictionary d WHERE d.lexical_value = 'http://www.w3.org/ns/shacl#path' AND d.term_type = 1), -1);
+BEGIN
+  RETURN (SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'module_apply_refused', 'module', p_iri, 'shape', x.shape,
+                   'detail', format('the rule %s would be about more than one field: %s', x.shape, x.fields),
+                   'hint', format('with %s the rule %s has more than one sh:path: %s. A rule is about one field. Give the rule in the module a name of its own', p_iri, x.shape, x.fields))
+            FROM (SELECT CASE WHEN s.term_type = 1 THEN s.lexical_value ELSE '[]' END AS shape, string_agg(DISTINCT CASE WHEN o.term_type = 1 THEN o.lexical_value ELSE '[]' END, ', ') AS fields
+                    FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+                   WHERE q.graph_id = ANY (v_all) AND q.predicate_id = v_path AND NOT q.is_inferred
+                     AND q.subject_id IN (SELECT m.subject_id FROM pgrdf._pgrdf_quads m WHERE m.graph_id = v_this AND m.predicate_id = v_path)
+                   GROUP BY q.subject_id, s.term_type, s.lexical_value HAVING count(DISTINCT CASE WHEN o.term_type = 1 THEN o.lexical_value ELSE '[]' END) > 1
+                   ORDER BY 1 LIMIT 1) x);
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._says_of(p_graph bigint, p_subject bigint)
  RETURNS boolean
  LANGUAGE sql
@@ -503,7 +528,7 @@ AS $function$
              WHEN x.part THEN format('%s says something about a part of a rule of the law that has no name of its own: %s %s. A name that begins with _: stands for the same thing in every file, so this would change the rule for every kernel. Take it out of the module, and write [ ] or a name of your own', p_iri, ckp._short(x.p), ckp._short(x.o))
              WHEN x.p LIKE '%#sharedRecords' THEN format('%s says that everybody may change the records of %s. That is a type of the law, and only the law or the kernel itself says that of it. Take this statement out of the module', p_iri, ckp._short(x.s))
              WHEN x.p LIKE '%#allowsTransition' THEN format('%s says which state of %s leads where. That is a type of the law, and only the law or the kernel itself says that of it. Take this statement out of the module', p_iri, ckp._short(x.s))
-             WHEN x.kind = 1 THEN format('%s says %s about %s. That is a rule of the law, which every kernel shares, and a module can not switch it off or weaken it. Take this statement out of the module, and give a type of your own the rules you need', p_iri, ckp._short(x.p), ckp._short(x.s))
+             WHEN x.kind = 1 THEN format('%s says %s about %s. That is a rule of the law, which every kernel shares. A module can add to it with sh:property, but not change it or switch it off. Take this statement out of the module, and give a type of your own the rules you need', p_iri, ckp._short(x.p), ckp._short(x.s))
              WHEN x.o LIKE '%#InverseFunctionalProperty' THEN format('%s says that %s is an owl:InverseFunctionalProperty. The engine then takes everything that has this property for one and the same thing, whatever the value is (pgRDF#203). Take this statement out of the module until that is mended', p_iri, ckp._short(x.s))
              ELSE format('%s says: %s %s %s. All rules are written in these words or belong to the law, and with a statement about them a module could change every rule. Take it out of the module, and use a name of your own', p_iri, ckp._short(x.s), ckp._short(x.p), ckp._short(x.o)) END)
     FROM (SELECT w.kind, CASE WHEN s.term_type = 1 THEN s.lexical_value ELSE '[]' END AS s, p.lexical_value AS p, CASE WHEN o.term_type = 2 THEN '[]' ELSE left(o.lexical_value, 200) END AS o,
@@ -1161,6 +1186,8 @@ BEGIN
       v_card := v_card || jsonb_build_object('replaces', (ckp._module_card(v_old->>'adopts', NULL, false) - 'comment')
         || jsonb_build_object('types', ckp._type_cards(v_goes, pgrdf.graph_id(v_old->>'adopts'), p_project), 'typeCount', cardinality(v_goes))); END IF;
   END IF;
+  v_now := v_now || jsonb_build_object('no', ckp._two_paths(v_iri, p_project, v_old->>'adopts'));
+  IF v_now->'no' <> 'null' THEN RETURN v_now->'no' || jsonb_build_object('op', p_op); END IF;
   RETURN jsonb_build_object('ok', true, 'detail', jsonb_strip_nulls(jsonb_build_object('adopts', v_iri, 'sourceDigest', v_now->'sourceDigest', 'structuralDigest', v_now->'structuralDigest',
     'replaces', v_old->'iri')) || jsonb_build_object('module', v_card));
 END;
@@ -1314,8 +1341,10 @@ AS $function$
              AND bool_or(q.ov = 'http://www.w3.org/2000/01/rdf-schema#Class')) b JOIN pgrdf._pgrdf_dictionary d ON d.id = b.s
      WHERE d.term_type = 1 AND b.s NOT IN (SELECT s FROM off)
     UNION SELECT q.s, NULL FROM q WHERE q.p IN ('targetSubjectsOf', 'targetObjectsOf', 'targetNode', 'target') AND q.s NOT IN (SELECT s FROM off)
+  ), path AS MATERIALIZED (            -- a shape with a field of its own judges the values of that, and not the record
+    SELECT q.s, count(DISTINCT q.o) AS n FROM q WHERE q.p = 'path' GROUP BY q.s
   ), part AS MATERIALIZED (            -- the fields of it, and with ps = NULL the type as a whole
-    SELECT a.kind, a.s AS ns, p.o AS ps FROM aim a JOIN q p ON p.s = a.s AND p.p = 'property' AND p.o NOT IN (SELECT s FROM off)
+    SELECT a.kind, a.s AS ns, p.o AS ps FROM aim a JOIN q p ON p.s = a.s AND p.p = 'property' AND p.o NOT IN (SELECT s FROM off) WHERE a.s NOT IN (SELECT s FROM path)
     UNION ALL SELECT a.kind, a.s, NULL FROM aim a
   ), member AS (                       -- lists, in their order
     SELECT q.s AS list, q.s AS at, 1 AS n FROM q WHERE q.p = 'first' OR q.p = ':first'
@@ -1328,8 +1357,9 @@ AS $function$
   ), say AS MATERIALIZED (             -- every statement about a part of a rule
     SELECT x.kind, x.ns, x.ps, q.p, q.o, q.ot, q.ov,
            CASE WHEN x.ps IS NULL THEN q.p NOT IN ('targetClass', 'targetSubjectsOf', 'targetObjectsOf', 'targetNode', 'property', 'closed', 'ignoredProperties', 'message', 'name', 'description', 'severity', 'order')
+                  OR (q.p = 'property' AND x.ns IN (SELECT s FROM path))
                 ELSE q.p NOT IN ('path', 'minCount', 'maxCount', 'datatype', 'nodeKind', 'class', 'in', 'pattern', 'minLength', 'message', 'severity', 'name', 'description', 'order', 'group', 'deactivated', 'defaultValue')
-                  OR (q.p = 'path' AND q.ot <> 1) END AS more
+                  OR (q.p = 'path' AND (q.ot <> 1 OR q.s IN (SELECT s FROM path WHERE n > 1))) END AS more
       FROM part x JOIN q ON q.s = COALESCE(x.ps, x.ns) AND q.p NOT LIKE ':%' AND q.p <> 'deactivated'
   ), deep AS (                         -- what stands under a statement that no row can say
     SELECT s.ns, s.ps, s.o AS node, s.p||' '||CASE WHEN s.ot = 2 THEN '' ELSE s.ov END AS said, 1 AS n, s.ot, s.p IN ('node', 'property', 'not', 'qualifiedValueShape') AS ref FROM say s WHERE s.more

@@ -376,6 +376,37 @@ SELECT pg_temp.load('later', string_agg(ttl, ' ')) FROM parts \g /dev/null
 SELECT pg_temp.ok('learned later it does nothing, and what others say with these words stays', pg_temp.again() = 'bad shape_violation, good true' AND pg_temp.kite() = 'true false false false false'
     AND pg_temp.off('later') = 'applied' AND pg_temp.off('beside') = 'applied', concat_ws(' ', pg_temp.again(), pg_temp.kite(), pg_temp.r('off')));
 
+-- A field for a whole shape: then it judges the values of that field, and no longer the record
+CREATE FUNCTION pg_temp.empty(p_type text) RETURNS text LANGUAGE sql AS $$ SELECT COALESCE(r->>'code', r->>'ok') FROM pg_temp.bot('empty', 's114-bot', 'instance.create', jsonb_build_object('type', p_type)) r $$;
+CREATE TEMP TABLE words AS SELECT n, 'word'||n AS k, says FROM unnest(ARRAY['sh:path <urn:s114/x>', 'sh:path ( c:about c:about )', 'sh:path [ sh:inversePath c:about ]', 'sh:closed true', 'sh:minCount 0', 'sh:message "Fine"', 'sh:in ( "x" )', 'sh:whatever 1']) WITH ORDINALITY x(says, n);
+SELECT pg_temp.load(k, 'c:SignalShape '||says||' .') FROM words \g /dev/null
+SELECT pg_temp.ok('about a shape of the law a module says only what adds to it: '||says, r->>'code' = 'law_weakened' AND r->>'hint' LIKE '%SignalShape%' AND r->>'hint' LIKE '%add to it with sh:property%', concat_ws(' ', says, r)) FROM words CROSS JOIN LATERAL pg_temp.adopt('x', 's114-bot', k) r;
+SELECT pg_temp.load('later2', pg_temp.shape('Kin', 'use')), pg_temp.adopt('x', 's114-bot', 'later2'), pg_temp.load('later2', string_agg('c:SignalShape '||says||' .', ' ')) FROM words \g /dev/null
+SELECT pg_temp.ok('learned later it does nothing', pg_temp.again() = 'bad shape_violation, good true' AND pg_temp.empty(pg_temp.c('Signal')) = 'shape_violation' AND pg_temp.off('later2') = 'applied', concat_ws(' ', pg_temp.again(), pg_temp.r('empty'), pg_temp.r('off')));
+SELECT pg_temp.load('adds', 'c:SignalShape sh:property [ sh:path <urn:s114/more> ; sh:maxCount 1 ] ; sh:nodeKind sh:IRI ; sh:targetClass <urn:s114/Sg> .') \g /dev/null
+SELECT pg_temp.ok('what adds to it is welcome', r->>'state' = 'applied' AND pg_temp.again() = 'bad shape_violation, good true' AND pg_temp.empty('urn:s114/Sg') = 'shape_violation' AND pg_temp.off('adds') = 'applied', concat_ws(' ', r, pg_temp.r('empty'))) FROM pg_temp.adopt('x', 's114-bot', 'adds') r;
+
+-- the same with a type of the kernel, and with one of another module: that is for those who agree to say, and it is shown
+SELECT pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-bot', 'Chest'), 'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.f('name'), 'minCount', 1))))),
+  pg_temp.load('tin', pg_temp.shape('Tin', 'name')), pg_temp.adopt('x', 's114-bot', 'tin') \g /dev/null
+CREATE FUNCTION pg_temp.node_(p_says text, p_what text) RETURNS text LANGUAGE sql AS $$
+  SELECT '<'||s.lexical_value||'>' FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+   WHERE q.graph_id = pgrdf.graph_id('urn:ckp:s114-bot/kernel/ck') AND p.lexical_value LIKE '%#'||p_says AND o.lexical_value = p_what AND s.lexical_value LIKE '%/chest-%' $$;
+CREATE TEMP TABLE field AS SELECT * FROM (VALUES ('own', pg_temp.node_('targetClass', pg_temp.t('s114-bot', 'Chest')), pg_temp.node_('path', 'urn:s114/name'), pg_temp.t('s114-bot', 'Chest')), ('others', '<urn:s114/TinShape>', '<urn:s114/TinShape/name>', 'urn:s114/Tin')) v(k, shape, part, type);
+SELECT pg_temp.load('whole-'||k, shape||' sh:path <urn:s114/x> .'), pg_temp.load('second-'||k, part||' sh:path <aaa:y> .'), pg_temp.load('same-'||k, part||' sh:path <urn:s114/name> .') FROM field \g /dev/null
+SELECT pg_temp.ok('a field for a whole shape takes its rules away, and that is shown: '||k, pg_temp.r('empty') IS NOT NULL AND r->>'state' = 'applied' AND jsonb_array_length(x->'removed') = 1 AND x->'removed'->0->>'path' = 'urn:s114/name' AND x->'removed'->0->>'minCount' = '1'
+    AND jsonb_array_length(x->'added') = 1 AND x->'added'->0->>'path' = 'urn:s114/x' AND x->'added'->0->>'other' = 'true' AND pg_temp.empty(type) = 'true' AND pg_temp.off('whole-'||k) = 'applied' AND pg_temp.empty(type) = 'shape_violation', concat_ws(' ', r, pg_temp.r('empty')))
+  FROM field CROSS JOIN LATERAL pg_temp.adopt('x', 's114-bot', 'whole-'||k) r CROSS JOIN LATERAL (SELECT r->'shows'->'rules' AS x) y;
+SELECT pg_temp.ok('a rule is about one field: '||k, r->>'code' = 'module_apply_refused' AND r->>'hint' LIKE '%aaa:y, urn:s114/name%' AND '<'||(r->>'shape')||'>' = part, r::text) FROM field CROSS JOIN LATERAL pg_temp.adopt('x', 's114-bot', 'second-'||k) r;
+SELECT pg_temp.ok('the same field again is no second one: '||k, r->>'state' = 'applied' AND r->'shows'->'rules'->>'addedCount' = '0' AND pg_temp.off('same-'||k) = 'applied', r::text) FROM field CROSS JOIN LATERAL pg_temp.adopt('x', 's114-bot', 'same-'||k) r;
+SELECT pg_temp.load('tin2', pg_temp.shape('Tin', 'name')||'<urn:s114/TinShape/name> sh:maxCount 1 . <urn:s114/Two> a sh:NodeShape ; sh:targetClass <urn:s114/Tin> ; sh:property [ sh:path <urn:s114/a>, <urn:s114/b> ] .'),
+  pg_temp.load('tin3', replace(pg_temp.shape('Tin', 'name'), 'sh:path <urn:s114/name>', 'sh:path <urn:s114/title>')) \g /dev/null
+SELECT pg_temp.ok('nor within one module', r->>'code' = 'module_apply_refused' AND r->>'hint' LIKE '%urn:s114/a, urn:s114/b%', r::text) FROM pg_temp.adopt('x', 's114-bot', 'tin2') r;
+SELECT pg_temp.ok('one that takes the place of the other may say it otherwise', a->>'code' = 'module_apply_refused' AND r->>'state' = 'applied' AND pg_temp.bot('y', 's114-bot', 'instance.create', '{"type":"urn:s114/Tin","urn:s114/title":"t"}')->>'ok' = 'true' AND pg_temp.empty('urn:s114/Tin') = 'shape_violation'
+    AND pg_temp.off('tin3') = 'applied', concat_ws(' ', a, r, pg_temp.r('y'), pg_temp.r('empty')))
+  FROM pg_temp.adopt('x', 's114-bot', 'tin3') a CROSS JOIN LATERAL (SELECT i.body->>'@id' AS id FROM ckp._adoptions('s114-bot') d JOIN ckp.instances i ON i.id = d.id WHERE d.adopts = pg_temp.m('tin')) o
+       CROSS JOIN LATERAL pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('tin3'), 'replaces', o.id))) r;
+
 -- what is applied is what is shown
 SELECT pg_temp.load(k, x) FROM (VALUES
   ('owlkind', '<urn:s114/A> a owl:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'), ('rdfskind', '<urn:s114/B> a rdfs:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'),

@@ -22,6 +22,8 @@ All notable changes to `pgCK` are logged here.
   `law: true` stands only at a type the law declares, and types and fields of the law keep the names it gives them.
 - A change that waits is tried out by the steps that will carry it out, and undone. One that can't take effect is refused
   before anybody is asked, and so is a `pattern` that is no pattern.
+- A module with which a rule would be about two fields is refused with `module_apply_refused`, also when the other field comes
+  from another module. The engine took one of the two, and not always the same.
 - What was shown is what takes effect. When the rules a proposal would change are others by now, it ends with
   `rules_changed`. `outdated` in `proposal.recall` says so before anybody votes. Two changes that have nothing to do with each
   other both take effect.
@@ -36,8 +38,9 @@ All notable changes to `pgCK` are logged here.
 
 **Security**
 
-- No module switches the law off. One that says `sh:deactivated`, `sh:severity` or `sh:ignoredProperties` about a shape of
-  the law, opens the records of a type of the law to everybody, or adds to its states, is refused with `law_weakened`. So is
+- No module switches the law off. About a shape of the law it can say only what adds to it, for example one more `sh:property`.
+  One that says `sh:deactivated`, `sh:severity`, `sh:path` or another word of SHACL about it, opens the records of a type of the
+  law to everybody, or adds to its states, is refused with `law_weakened`. So is
   one that says what a word of the rules themselves means, for example that `sh:path` is a kind of something else, or that
   a name of its own is the same as one of the law. The hint names what it is. It took effect before, and nobody was told.
 - What a module says only after it was adopted stays out of the rules in the same way. After the update the rules of every
