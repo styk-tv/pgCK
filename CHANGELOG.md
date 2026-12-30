@@ -3,6 +3,31 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.6.2 — in progress
+
+**Adopting a module needs the same agreement as any other change**
+
+- `kernel.propose_change` has two new ops. `adopt_module {adopts}` makes a module part of the rules of a kernel, and
+  `drop_module {adopts}` takes it out. Both wait for whoever the kernel says has to agree. The agent of a kernel where only the
+  person decides could adopt a module with a plain record, and it was in force at once.
+- A plain adoption, a plain supersession of an adoption, and another `sourceDigest` in one are refused with `needs_agreement`
+  where the agent does not decide alone. The refusal has the `op` and the `detail` to send instead. Under the rule `bot`
+  they work as before.
+- A module that was updated is adopted with `adopt_module` once more: the new adoption takes the place of every earlier one, in
+  one step. `replaces` names the old adoption when the module has a new name.
+- What was agreed on is what takes effect. A module that changed since it was proposed is not adopted: `module_changed`.
+- The proposal says in `detail.module` what it is about: the module's name, its types and the number of its shapes, and for a
+  removal how many records the kernel has of each type.
+- A module whose graph is gone can be removed or replaced. It stopped its kernel from recording anything, the proposal to
+  remove it included.
+- When a workspace changes rules that others have adopted, each of them gets a message, and `changedModules` in
+  `authority.mine` and `surface.check` names what is no longer as it was adopted.
+
+**Changed**
+
+- `wave.status` of a closed wave shows everybody who had a seat, with their task. It showed only the caller's own.
+
+
 ## 0.6.1 — 2026-12-30
 
 **Security**

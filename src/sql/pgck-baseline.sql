@@ -1419,8 +1419,12 @@ $function$
 -- Who came through the door names a kernel and a record that are there: an adoption for a kernel
 -- that is still to come would judge it from its first day. A script in the database, which is how
 -- a door is prepared, may be early.
+-- 0.6.2 — AND WHO HAS TO AGREE IS SAID BY THE KERNEL. A module is a change of its rules like any
+-- other. Where the agent decides alone the plain record is enough, otherwise it is refused with what
+-- to propose instead. p_op is what the record would do: it adopts, or its supersession removes. p_id
+-- is a record that is there already: a note on it changes no rules.
 -- NULL when p_participant may make this record.
-CREATE OR REPLACE FUNCTION ckp._adoption_refusal(p_body jsonb, p_participant text)
+CREATE OR REPLACE FUNCTION ckp._adoption_refusal(p_body jsonb, p_participant text, p_id text DEFAULT NULL, p_op text DEFAULT 'adopt_module')
  RETURNS jsonb
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
@@ -1436,13 +1440,14 @@ DECLARE
   v_no     jsonb;
   v_door   boolean := EXISTS (SELECT 1 FROM ckp.arrivals a WHERE a.participant = p_participant);
   v_loaded bigint;
+  v_rule   text;
 BEGIN
   IF p_body->>'type' = C||'Supersession' THEN
     IF v_target IS NULL THEN RETURN NULL; END IF;   -- the shape asks for it
     -- every record that answers to the name, not the first one
     FOR v_old IN SELECT * FROM ckp.instances i WHERE i.body->>'@id' = v_target OR i.id = substring(v_target from '^urn:ckp:instance:(.*)$') LOOP
       v_found := true;
-      v_no := CASE WHEN v_old.body->>'type' = C||'Adoption' THEN ckp._adoption_refusal(v_old.body, p_participant)
+      v_no := CASE WHEN v_old.body->>'type' = C||'Adoption' THEN ckp._adoption_refusal(v_old.body, p_participant, v_old.id, 'drop_module')
                    ELSE ckp._record_refusal(v_old.id, v_old.body, p_participant) END;
       IF v_no->>'error' <> 'unknown_kernel' THEN RETURN v_no; END IF;
     END LOOP;
@@ -1454,13 +1459,25 @@ BEGIN
   IF NOT v_door AND ckp._kernel_owner(v_kernel) IS NULL THEN RETURN NULL; END IF;
   -- one that was loaded, and never made here, is there as well
   v_loaded := pgrdf.graph_id('urn:ckp:'||v_kernel||'/kernel/ck');
-  IF v_kernel IS NULL OR (ckp._agreement_rule(v_kernel) IS NULL AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_loaded)) THEN
+  IF v_kernel IS NULL OR (ckp._agreement_rule(v_kernel) IS NULL AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = COALESCE(v_loaded, -1))) THEN
     RETURN jsonb_strip_nulls(jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'unknown_kernel', 'kernel', v_kernel,
       'hint', format('intoProject names no kernel that is here: %s. Write urn:ckp:project:<kernel>. A kernel is there once its workspace has connected, or with kernel.germinate', v_into)));
   END IF;
-  IF EXISTS (SELECT 1 FROM ckp._voice(p_participant, v_kernel) w WHERE w.role IN ('own-bot', 'person')) THEN RETURN NULL; END IF;
-  RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_workspace', 'kernel', v_kernel,
-    'hint', format('which modules belong to %s is said by that workspace or its person. Ask it to adopt the module, or to replace the adoption', v_kernel));
+  IF NOT EXISTS (SELECT 1 FROM ckp._voice(p_participant, v_kernel) w WHERE w.role IN ('own-bot', 'person')) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_workspace', 'kernel', v_kernel,
+      'hint', format('which modules belong to %s is said by that workspace or its person. Ask it to adopt the module, or to replace the adoption', v_kernel));
+  END IF;
+  v_rule := ckp._agreement_rule(v_kernel);
+  IF NOT v_door OR v_rule IS NULL OR v_rule = 'bot'
+     OR (CASE p_op WHEN 'drop_module' THEN NOT EXISTS (SELECT 1 FROM ckp._adoptions(v_kernel) a WHERE a.id = p_id)   -- ended already
+                  ELSE EXISTS (SELECT 1 FROM ckp.instances i WHERE i.id = p_id AND i.body->>(C||'sourceDigest') = p_body->>(C||'sourceDigest')) END) THEN
+    RETURN NULL;
+  END IF;
+  RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'needs_agreement', 'kernel', v_kernel, 'agreement', v_rule, 'op', p_op,
+    'detail', jsonb_strip_nulls(jsonb_build_object('adopts', p_body->>(C||'adopts'), 'sourceDigest', CASE WHEN p_op = 'adopt_module' THEN p_body->>(C||'sourceDigest') END)),
+    'hint', format('%s is a change of the rules of %s, and there %s. Send this op and this detail with kernel.propose_change',
+      CASE p_op WHEN 'adopt_module' THEN 'adopting a module' ELSE 'removing a module' END, v_kernel,
+      CASE v_rule WHEN 'bot+bot' THEN 'another workspace has to agree' WHEN 'bot+human' THEN 'its person has to agree as well' ELSE 'its person decides' END));
 END;
 $function$
 ;
@@ -1496,11 +1513,12 @@ DECLARE
                            (SELECT string_agg(extversion, ' ' ORDER BY extname) FROM pg_extension WHERE extname IN ('pgck', 'pgrdf')));
 BEGIN
   -- One graph at a time, by its number. Asked for several at once, PostgreSQL opens every graph
-  -- of the door: 530 ms with 2,000 of them, instead of 1. So does a plan that is kept for any graph.
+  -- of the door: 530 ms with 2,000 of them, instead of 1. So does a plan that is kept for any graph,
+  -- and a number that is NULL: then nothing says any more which graph is meant. -1 is no graph.
   FOR v_iri IN SELECT DISTINCT unnest(p_iris) ORDER BY 1 LOOP
     SELECT graph_id INTO v_id FROM pgrdf._pgrdf_graphs WHERE iri = v_iri;
     SELECT count(*)||' '||COALESCE(sum(hash_record_extended((q.subject_id, q.predicate_id, q.object_id, q.is_inferred), 0)), 0)
-      INTO v_mark FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_id;
+      INTO v_mark FROM pgrdf._pgrdf_quads q WHERE q.graph_id = COALESCE(v_id, -1);
     v_all := v_all||E'\n'||v_iri||' '||v_mark;
   END LOOP;
   RETURN v_all;
@@ -2404,7 +2422,7 @@ BEGIN
       'verdict', CASE WHEN v_has_src THEN 'complete for recorded loads'
                       ELSE 'UNKNOWN — engine predates loader-side recording' END,
       'counters', ckp._engine_counters()),
-    'note', 'drifted:true means an adopted module''s graph no longer matches its first-composition pin — the module was swapped, edited or removed under an unsuperseded Adoption. null means nothing was there to compare. A legitimate update arrives as a NEW Adoption + Supersession, which re-pins.');
+    'note', 'drifted:true means an adopted module''s graph no longer matches its first-composition pin — the module was swapped, edited or removed under an unsuperseded Adoption. null means nothing was there to compare. kernel.propose_change {op: adopt_module} agrees to the module as it is now, and re-pins.');
 END;
 $function$
 ;
@@ -2618,7 +2636,7 @@ BEGIN
     v_n := (v_sizes->>a.adopts)::bigint;
     IF v_n IS NULL THEN
       v_g := pgrdf.graph_id(a.adopts);
-      SELECT count(*) INTO v_n FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_g AND NOT q.is_inferred;
+      SELECT count(*) INTO v_n FROM pgrdf._pgrdf_quads q WHERE q.graph_id = COALESCE(v_g, -1) AND NOT q.is_inferred;
       IF a.adopts IS NOT NULL THEN v_sizes := v_sizes || jsonb_build_object(a.adopts, v_n); END IF;
     END IF;
     -- 0.4.111: the OTHER half of malformed. The adopts IRI can name a real
@@ -3767,6 +3785,325 @@ END;
 $function$
 ;
 
+-- 0.6.2 — A MODULE IN FEW WORDS, for whoever has to agree to it: its name, whose rules these are, the
+-- types it is about and the number of its shapes. Only what the module says itself is read, and only
+-- in its own graph. With p_leaves it is about to leave the rules of that kernel: then only the types
+-- that nothing else there declares, with the number of records the kernel has of each.
+CREATE OR REPLACE FUNCTION ckp._module_card(p_iri text, p_leaves text DEFAULT NULL, p_types boolean DEFAULT true)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE
+  C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  OWL      text := 'http://www.w3.org/2002/07/owl#';
+  RDFS     text := 'http://www.w3.org/2000/01/rdf-schema#';
+  SH       text := 'http://www.w3.org/ns/shacl#';
+  v_graph  bigint := COALESCE(pgrdf.graph_id(p_iri), -1);   -- NULL would open every graph, see _graph_marks
+  v_about  bigint;     -- who speaks for it: its header, its own name, or the kernel whose rules it holds
+  v_head   jsonb;
+  v_types  text[];
+  v_stays  text[] := '{}';
+  v_iri    text;
+  v_list   jsonb;
+  v_rules  bigint;
+BEGIN
+  SELECT q.subject_id INTO v_about
+    FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
+         JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+   WHERE q.graph_id = v_graph AND NOT q.is_inferred
+     AND (s.lexical_value = p_iri OR (p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND o.lexical_value IN (OWL||'Ontology', C||'Kernel')))
+   ORDER BY o.lexical_value = OWL||'Ontology' DESC, s.lexical_value = p_iri DESC, s.lexical_value LIMIT 1;
+  SELECT jsonb_object_agg(x.word, x.said) INTO v_head
+    FROM (SELECT DISTINCT ON (word) CASE p.lexical_value WHEN RDFS||'label' THEN 'label' ELSE 'comment' END AS word,
+                 left(o.lexical_value, CASE p.lexical_value WHEN RDFS||'label' THEN 200 ELSE 600 END) AS said
+            FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+           WHERE q.graph_id = v_graph AND q.subject_id = COALESCE(v_about, -1) AND NOT q.is_inferred AND p.lexical_value IN (RDFS||'label', RDFS||'comment')
+           ORDER BY word, COALESCE(o.language_tag, 'en') NOT LIKE 'en%', o.lexical_value) x;
+  v_head := COALESCE(v_head, '{}') || jsonb_strip_nulls(jsonb_build_object('iri', p_iri, 'from', substring(p_iri from '^urn:ckp:([a-z0-9-]+)/kernel/ck$')));
+  IF NOT p_types THEN RETURN v_head; END IF;
+
+  v_types := ckp._types_in(v_graph);
+  SELECT count(DISTINCT q.subject_id) INTO v_rules
+    FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+   WHERE q.graph_id = v_graph AND NOT q.is_inferred AND p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND o.lexical_value = SH||'NodeShape';
+  IF p_leaves IS NOT NULL THEN
+    FOR v_iri IN SELECT 'urn:ckp:core' UNION SELECT format('urn:ckp:%s/kernel/ck', p_leaves) UNION SELECT unnest(ckp._adopted_graphs(p_leaves)) LOOP
+      IF v_iri <> p_iri THEN v_stays := v_stays || ckp._types_in(pgrdf.graph_id(v_iri)); END IF;
+    END LOOP;
+    v_types := ARRAY(SELECT unnest(v_types) EXCEPT SELECT unnest(v_stays));
+  END IF;
+  SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('type', y.iri, 'label', y.label, 'records', y.records)) ORDER BY y.records DESC NULLS LAST, y.iri), '[]') INTO v_list
+    FROM (SELECT t.iri, n.records,
+                 (SELECT left(l.lexical_value, 200) FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary l ON l.id = q.object_id
+                   WHERE q.graph_id = v_graph AND NOT q.is_inferred AND p.lexical_value = RDFS||'label'
+                     AND q.subject_id = (SELECT d.id FROM pgrdf._pgrdf_dictionary d WHERE d.lexical_value = t.iri AND d.term_type = 1 LIMIT 1)
+                   ORDER BY COALESCE(l.language_tag, 'en') NOT LIKE 'en%', l.lexical_value LIMIT 1) AS label
+            FROM unnest(v_types) t(iri)
+                 LEFT JOIN LATERAL (SELECT count(*) AS records FROM ckp.instances i WHERE i.body->>'type' = t.iri AND ckp._record_kernel(i.body) = p_leaves) n ON p_leaves IS NOT NULL
+           ORDER BY n.records DESC NULLS LAST, t.iri LIMIT 20) y;
+  RETURN v_head || jsonb_build_object('types', v_list, 'typeCount', cardinality(v_types), 'rules', v_rules);
+END;
+$function$
+;
+
+-- The types a graph declares, or has a shape for.
+CREATE OR REPLACE FUNCTION ckp._types_in(p_graph bigint)
+ RETURNS text[]
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  SELECT COALESCE(array_agg(DISTINCT CASE p.lexical_value WHEN 'http://www.w3.org/ns/shacl#targetClass' THEN o.lexical_value ELSE s.lexical_value END), '{}')
+    FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
+         JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+   WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
+     AND ((p.lexical_value = 'http://www.w3.org/ns/shacl#targetClass' AND o.term_type = 1)
+          OR (p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND s.term_type = 1
+              AND o.lexical_value IN ('http://www.w3.org/2002/07/owl#Class', 'http://www.w3.org/2000/01/rdf-schema#Class')))
+$function$
+;
+
+-- What the module is right now: {"structuralDigest", "sourceDigest"}, the second one only when the
+-- loader noted it. NULL when it is not here, or empty.
+CREATE OR REPLACE FUNCTION ckp._module_now(p_iri text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE v_graph bigint := pgrdf.graph_id(p_iri);
+BEGIN
+  IF v_graph IS NULL OR NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_graph AND NOT q.is_inferred) THEN RETURN NULL; END IF;
+  RETURN jsonb_strip_nulls(jsonb_build_object('structuralDigest', ckp._structural_digest(v_graph),
+    'sourceDigest', (SELECT to_jsonb(g)->>'source_sha256' FROM pgrdf._pgrdf_graphs g WHERE g.graph_id = v_graph)));
+END;
+$function$
+;
+
+-- The detail of adopt_module and drop_module, as it goes into the proposal, or the refusal. Nobody is
+-- asked about something that is not there, that is so already or that nothing would come of. What
+-- the module is and says is written here and never by the caller, because others agree to it.
+CREATE OR REPLACE FUNCTION ckp._module_detail(p_op text, p_detail jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C       text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_no    jsonb := jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'op', p_op);
+  v_iri   text := p_detail->>'adopts';
+  v_said  text := p_detail->>'sourceDigest';
+  v_key   text;
+  v_now   jsonb;
+  v_card  jsonb;
+  v_in    record;    -- the adoption that is in force
+  v_old   jsonb;     -- the one that is to be replaced
+BEGIN
+  IF jsonb_typeof(p_detail) <> 'object' THEN
+    RETURN v_no || jsonb_build_object('error', 'invalid_param', 'param', 'detail', 'hint', 'detail is an object: {"adopts": "<IRI of the module>"}'); END IF;
+  SELECT k INTO v_key FROM jsonb_object_keys(p_detail) k
+   WHERE NOT k = ANY (CASE p_op WHEN 'adopt_module' THEN ARRAY['adopts', 'sourceDigest', 'replaces', 'structuralDigest', 'module'] ELSE ARRAY['adopts', 'module'] END) ORDER BY 1 LIMIT 1;
+  IF v_key IS NOT NULL THEN
+    RETURN v_no || jsonb_build_object('error', 'invalid_param', 'param', v_key, 'hint', CASE p_op
+      WHEN 'adopt_module' THEN 'the detail of adopt_module has adopts, and sourceDigest and replaces when needed. The kernel is the one the proposal is about'
+      ELSE 'the detail of drop_module has adopts, the module. Every adoption of it in this kernel ends' END); END IF;
+  IF COALESCE(btrim(v_iri), '') = '' THEN
+    RETURN v_no || jsonb_build_object('error', 'missing_param', 'sqlstate', '22004', 'param', 'adopts', 'hint', 'adopts is the IRI of the module, e.g. urn:ckp:module:wave'); END IF;
+  IF jsonb_typeof(p_detail->'adopts') <> 'string' OR ckp._is_iri(v_iri) IS NOT TRUE THEN
+    RETURN v_no || jsonb_build_object('error', 'not_an_iri', 'param', 'adopts', 'value', p_detail->'adopts', 'hint', 'adopts is the IRI of the module, e.g. urn:ckp:module:wave'); END IF;
+  SELECT m.adoption, m.source_digest, p.structural_digest INTO v_in FROM ckp._modules(p_project) m LEFT JOIN ckp.adoption_pins p ON p.adoption = m.adoption WHERE m.module = v_iri;
+
+  IF p_op = 'drop_module' THEN
+    IF v_in.adoption IS NULL THEN
+      RETURN v_no || jsonb_build_object('error', 'not_adopted', 'sqlstate', '42704', 'kernel', p_project, 'module', v_iri,
+        'hint', format('%s has not adopted %s, so there is nothing to remove. adoption.check lists what it has', p_project, v_iri)); END IF;
+    RETURN jsonb_build_object('ok', true, 'detail', jsonb_build_object('adopts', v_iri, 'module', ckp._module_card(v_iri, p_project) || '{"adopted": true}'));
+  END IF;
+
+  v_now := ckp._module_now(v_iri);
+  IF v_now IS NULL THEN
+    RETURN v_no || jsonb_build_object('error', 'unknown_module', 'sqlstate', '42704', 'module', v_iri,
+      'hint', format('no module is here under %s. Its graph has this very name, and is loaded into the store before it is adopted', v_iri)); END IF;
+  IF p_detail ? 'sourceDigest' AND COALESCE(v_said !~ '^[0-9a-f]{64}$', true) THEN
+    RETURN v_no || jsonb_build_object('error', 'invalid_param', 'param', 'sourceDigest', 'hint', 'sourceDigest is the SHA-256 of the file of the module, 64 characters 0-9 a-f. Leave it out, and the one that was noted at loading is taken'); END IF;
+  SELECT k INTO v_key FROM unnest(ARRAY['sourceDigest', 'structuralDigest']) k WHERE p_detail ? k AND v_now ? k AND p_detail->>k IS DISTINCT FROM v_now->>k LIMIT 1;
+  IF v_key IS NOT NULL THEN
+    RETURN v_no || jsonb_build_object('error', 'digest_mismatch', 'module', v_iri, 'param', v_key, 'given', p_detail->v_key, 'here', v_now->v_key,
+      'hint', format('the module that is here under %s is another one: its %s is not the one you gave. Look at it with surface.grounding, and leave the digest out to adopt what is here', v_iri, v_key)); END IF;
+  v_now := v_now || jsonb_build_object('sourceDigest', COALESCE(v_now->>'sourceDigest', v_said));
+  IF v_now->>'sourceDigest' IS NULL THEN
+    RETURN v_no || jsonb_build_object('error', 'missing_param', 'sqlstate', '22004', 'param', 'sourceDigest',
+      'hint', format('nothing was noted when %s was loaded, so give the SHA-256 of its file in sourceDigest', v_iri)); END IF;
+  IF COALESCE(v_in.structural_digest, v_now->>'structuralDigest') = v_now->>'structuralDigest' AND v_in.source_digest = v_now->>'sourceDigest' THEN
+    RETURN v_no || jsonb_build_object('error', 'already_adopted', 'sqlstate', '55000', 'kernel', p_project, 'module', v_iri, 'adoption', v_in.adoption,
+      'hint', format('%s has adopted %s as it is, there is nothing to agree on', p_project, v_iri)); END IF;
+  v_card := ckp._module_card(v_iri) || CASE WHEN v_in.adoption IS NOT NULL THEN '{"adopted": true}' ELSE '{}' END::jsonb;
+  IF p_detail ? 'replaces' THEN
+    SELECT jsonb_build_object('iri', COALESCE(i.body->>'@id', 'urn:ckp:instance:'||i.id), 'adopts', a.adopts) INTO v_old FROM ckp._adoptions(p_project) a JOIN ckp.instances i ON i.id = a.id
+     WHERE p_detail->>'replaces' IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) LIMIT 1;
+    IF v_old IS NULL THEN
+      RETURN v_no || jsonb_build_object('error', 'unknown_instance', 'sqlstate', '42704', 'id', p_detail->'replaces',
+        'hint', format('replaces names an adoption that is in force in %s, by its @id. adoption.check lists them. An earlier adoption of the same module is replaced without it', p_project)); END IF;
+    IF v_old->>'adopts' <> v_iri THEN
+      v_card := v_card || jsonb_build_object('replaces', ckp._module_card(v_old->>'adopts', NULL, false) - 'comment'); END IF;
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'detail', jsonb_strip_nulls(jsonb_build_object('adopts', v_iri, 'sourceDigest', v_now->'sourceDigest', 'structuralDigest', v_now->'structuralDigest',
+    'replaces', v_old->'iri')) || jsonb_build_object('module', v_card));
+END;
+$function$
+;
+
+-- The module that a record is about to take out of the rules, NULL when it takes none. It is judged
+-- without that module: one whose graph is gone keeps its kernel from recording anything, and what
+-- removes it has to get past that. For a proposal and its votes only then, they do not remove it yet.
+CREATE OR REPLACE FUNCTION ckp._leaving(p_body jsonb)
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C      text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_prop jsonb := p_body;
+  v_old  text;
+  v_iri  text;
+BEGIN
+  IF p_body->>'type' = C||'Supersession' THEN
+    v_old := p_body->>(C||'supersedes');
+  ELSIF p_body->>'type' IN (C||'Proposal', C||'Vote') THEN
+    IF p_body->>'type' = C||'Vote' THEN
+      SELECT i.body INTO v_prop FROM ckp.instances i WHERE i.body->>'@id' = p_body->>(C||'about') AND i.body->>'type' = C||'Proposal' LIMIT 1; END IF;
+    CASE v_prop->>(C||'proposalOp')
+      WHEN 'drop_module'  THEN v_iri := v_prop->'proposalDetail'->>'adopts';
+      WHEN 'adopt_module' THEN v_old := v_prop->'proposalDetail'->>'replaces';
+      ELSE NULL; END CASE;
+  END IF;
+  IF v_old IS NOT NULL THEN
+    SELECT i.body->>(C||'adopts') INTO v_iri FROM ckp.instances i WHERE v_old IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) AND i.body->>'type' = C||'Adoption' LIMIT 1; END IF;
+  IF v_iri IS NOT NULL AND p_body->>'type' <> C||'Supersession' AND ckp._module_now(v_iri) IS NOT NULL THEN RETURN NULL; END IF;
+  RETURN v_iri;
+END;
+$function$
+;
+
+-- What was agreed on has to be what is there. NULL when it is, or the change is of another kind.
+CREATE OR REPLACE FUNCTION ckp._module_moved(p_prop jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_op     text  := p_prop->>'https://conceptkernel.org/ontology/v3.11/core#proposalOp';
+  v_detail jsonb := p_prop->'proposalDetail';
+  v_iri    text  := v_detail->>'adopts';
+  v_now    jsonb;
+BEGIN
+  IF v_op = 'drop_module' AND NOT EXISTS (SELECT 1 FROM ckp._adoptions(p_project) a WHERE a.adopts = v_iri) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'not_adopted', 'kernel', p_project, 'module', v_iri,
+      'hint', format('%s was removed from the rules of %s since this was proposed. There is nothing left to do', v_iri, p_project));
+  ELSIF v_op = 'adopt_module' THEN
+    v_now := ckp._module_now(v_iri);
+    IF v_now->>'structuralDigest' IS DISTINCT FROM v_detail->>'structuralDigest' OR v_now->>'sourceDigest' <> v_detail->>'sourceDigest' THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'module_changed', 'kernel', p_project, 'module', v_iri,
+        'hint', format('%s %s since this was proposed, so nothing was changed in %s. Look at it and propose it again', v_iri, CASE WHEN v_now IS NULL THEN 'is gone' ELSE 'has changed' END, p_project));
+    END IF;
+  END IF;
+  RETURN NULL;
+END;
+$function$
+;
+
+-- Adopt or remove, once it is agreed. The old adoptions end first: one whose graph is gone keeps the
+-- kernel from recording anything else.
+CREATE OR REPLACE FUNCTION ckp._change_modules(p_prop jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_detail jsonb := p_prop->'proposalDetail';
+  v_iri    text  := v_detail->>'adopts';
+  v_other  text;      -- the module that goes, when it has another name
+  v_ended  text[] := '{}';
+  v_name   text;
+  v_id     text;
+  v_no     jsonb := ckp._module_moved(p_prop, p_project);
+  a        record;
+BEGIN
+  IF v_no IS NOT NULL THEN RETURN v_no; END IF;
+  SELECT i.body->>(C||'adopts') INTO v_other FROM ckp.instances i WHERE v_detail->>'replaces' IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) AND i.body->>'type' = C||'Adoption' LIMIT 1;
+  FOR a IN SELECT x.id, COALESCE(i.body->>'@id', 'urn:ckp:instance:'||x.id) AS iri FROM ckp._adoptions(p_project) x JOIN ckp.instances i ON i.id = x.id
+            WHERE x.adopts IN (v_iri, v_other) ORDER BY x.made, x.id LOOP
+    v_name := 'supersession-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
+    PERFORM ckp._seal_own(v_name, jsonb_build_object('type', C||'Supersession', '@id', 'ckp://Supersession#'||v_name, C||'supersedes', a.iri, C||'intoProject', 'urn:ckp:project:'||p_project));
+    v_ended := v_ended || a.id;
+  END LOOP;
+  IF p_prop->>(C||'proposalOp') = 'drop_module' THEN RETURN jsonb_build_object('ok', true, 'dropped', to_jsonb(v_ended)); END IF;
+
+  v_id := 'adoption-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
+  PERFORM ckp._seal_own(v_id, jsonb_build_object('type', C||'Adoption', '@id', 'ckp://Adoption#'||v_id, C||'adopts', v_iri, C||'intoProject', 'urn:ckp:project:'||p_project,
+    C||'sourceDigest', v_detail->>'sourceDigest', C||'intoEpoch', COALESCE((SELECT e.epoch FROM ckp.kernel_epoch e WHERE e.kernel = p_project), 0) + 1));
+  -- it was joined to the rules just now, and may have changed since it was looked at above
+  IF EXISTS (SELECT 1 FROM ckp.adoption_pins p WHERE p.adoption = v_id AND p.structural_digest <> v_detail->>'structuralDigest') THEN
+    RETURN ckp._module_moved(jsonb_set(p_prop, '{proposalDetail,structuralDigest}', '""'), p_project); END IF;
+  RETURN jsonb_build_object('ok', true, 'adoption', v_id, 'replaced', to_jsonb(v_ended));
+END;
+$function$
+;
+
+-- The modules of a kernel that are not what they were when it adopted them. Their rules are in force
+-- as they are now, so whoever agreed to them is told.
+CREATE OR REPLACE FUNCTION ckp._changed_modules(p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_graph bigint;
+  v_list  jsonb := '[]';
+  m       record;
+BEGIN
+  IF p_project IS NULL OR to_regclass('ckp.adoption_pins') IS NULL THEN RETURN v_list; END IF;   -- ckp.boot() has not run yet
+  FOR m IN SELECT x.module, x.adoption, p.graph_digest, p.structural_digest FROM ckp._modules(p_project) x LEFT JOIN ckp.adoption_pins p ON p.adoption = x.adoption ORDER BY x.place LOOP
+    v_graph := pgrdf.graph_id(m.module);
+    CONTINUE WHEN v_graph IS NOT NULL AND (m.structural_digest IS NULL OR m.structural_digest = ckp._structural_digest(v_graph));
+    v_list := v_list || jsonb_build_array((ckp._module_card(m.module, NULL, false) - 'comment') || jsonb_build_object('adoption', m.adoption));
+  END LOOP;
+  RETURN v_list;
+END;
+$function$
+;
+
+-- Tell every kernel that adopted this module that it has changed.
+CREATE OR REPLACE FUNCTION ckp._tell_adopters(p_iri text)
+ RETURNS void
+ LANGUAGE sql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  INSERT INTO ckp.outbox (ledger_seq, subject, payload, headers)
+  SELECT l.seq, format('event.kernel.%s.module', k.kernel),
+         convert_to(jsonb_build_object('module', ckp._module_card(p_iri, NULL, false) - 'comment', 'change', 'changed', 'adoption', m.adoption)::text, 'UTF8'),
+         jsonb_build_object('Ck-Seq', l.seq::text, 'Content-Type', 'application/json',
+           'Nats-Msg-Id', format('module-%s-%s', pg_current_xact_id(), k.kernel), 'by', concat_ws('_', ckp._me(), ckp._session()))
+    FROM (SELECT DISTINCT ckp._project_of(i.body->>'https://conceptkernel.org/ontology/v3.11/core#intoProject') AS kernel FROM ckp.instances i
+           WHERE i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Adoption' AND i.body->>'https://conceptkernel.org/ontology/v3.11/core#adopts' = p_iri) k
+         CROSS JOIN LATERAL ckp._modules(k.kernel) m
+         CROSS JOIN LATERAL (SELECT max(g.seq) AS seq FROM ckp.ledger g) l
+   WHERE m.module = p_iri AND p_iri IS DISTINCT FROM format('urn:ckp:%s/kernel/ck', k.kernel)
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._change_refusal(p_prop jsonb, p_project text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -3779,7 +4116,7 @@ DECLARE
   v_detail jsonb := COALESCE(p_prop->'proposalDetail', '{}'::jsonb);
   v_error  text  := CASE v_op WHEN 'add_affordance' THEN 'affordance_register_failed'
                               WHEN 'add_proof_obligation' THEN 'obligation_register_failed'
-                              ELSE 'policy_apply_refused' END;
+                              WHEN 'set_kernel_policy' THEN 'policy_apply_refused' ELSE 'module_apply_refused' END;
   v_res    jsonb := ckp._type_refusal(p_prop, p_project);
   v_told   text;
 BEGIN
@@ -3789,7 +4126,7 @@ BEGIN
   EXCEPTION WHEN OTHERS THEN
     RETURN jsonb_build_object('ok', false, 'error', 'op_translate_failed', 'sqlstate', '22023', 'detail', SQLERRM);
   END;
-  IF v_op NOT IN ('set_kernel_policy', 'add_affordance', 'add_proof_obligation') THEN
+  IF v_op NOT IN ('set_kernel_policy', 'add_affordance', 'add_proof_obligation', 'adopt_module', 'drop_module') THEN
     RETURN NULL;
   END IF;
 
@@ -3800,6 +4137,8 @@ BEGIN
       v_res := ckp._set_kernel_policy(p_prop, p_project);
     ELSIF v_op = 'add_proof_obligation' THEN
       PERFORM ckp.register_proof_obligation(p_prop, p_project, 0);
+    ELSIF v_op IN ('adopt_module', 'drop_module') THEN
+      v_res := ckp._change_modules(p_prop, p_project);
     ELSIF COALESCE((v_detail->>'delegate')::boolean, false) THEN
       PERFORM ckp.register_delegate_affordance(p_prop, p_project, 0);
     ELSE
@@ -3869,6 +4208,18 @@ BEGIN
       RETURN v_ga;
     END IF;
     v_applied := v_applied || jsonb_build_object('policy', v_ga->'policy');
+  END IF;
+
+  -- 4a-ter. MODULES (0.6.2) — see ckp._change_modules. Before the epoch, whose digests then are those
+  -- of the rules with the module, or without it.
+  IF v_op IN ('adopt_module', 'drop_module') THEN
+    BEGIN
+      v_ga := ckp._change_modules(v_prop, v_proj);
+    EXCEPTION WHEN OTHERS THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'module_apply_refused', 'sqlstate', '55000', 'detail', SQLERRM);
+    END;
+    IF (v_ga->>'ok') IS DISTINCT FROM 'true' THEN RETURN v_ga; END IF;
+    v_applied := v_applied || (v_ga - 'ok');
   END IF;
 
   -- 4b. CASCADE — epoch advance, and it MUST produce a sealed Materialization
@@ -3979,6 +4330,7 @@ BEGIN
   PERFORM set_config('ckp.governed_act', 'on', true);
   PERFORM ckp.seal(v_pid, v_new_body);
   PERFORM set_config('ckp.governed_act', '', true);
+  IF (v_applied->>'applied_quads')::bigint > 0 THEN PERFORM ckp._tell_adopters(format('urn:ckp:%s/kernel/ck', v_proj)); END IF;
 
   RETURN jsonb_build_object('ok', true, 'proposal', v_about, 'state', 'applied', 'epoch', v_epoch,
                             'op', v_op, 'approvals', v_approvals, 'quorum', v_quorum,
@@ -4014,6 +4366,9 @@ BEGIN
   IF v_res->>'state' = 'pending' AND (v_res->>'ok')::boolean THEN
     RETURN v_res || jsonb_build_object('ok', false, 'refused', true, 'error', 'quorum_not_met', 'sqlstate', '55000');
   END IF;
+  -- 0.6.2: who voted has voted, but who asks for it to be done is told that it was not
+  IF v_res ? 'refusal' THEN
+    RETURN (v_res - 'refusal') || jsonb_build_object('ok', false, 'refused', true, 'sqlstate', v_res->'refusal'->'sqlstate', 'error', v_res->'refusal'->'code', 'hint', v_res->'refusal'->'hint'); END IF;
   RETURN v_res;
 END;
 $function$
@@ -4902,6 +5257,7 @@ DECLARE
   v_law    text := (SELECT v FROM ckp.config WHERE k = 'core_digest');   -- NULL: loaded before 0.5.5
   v_pin    text;
   v_known  boolean;   -- every part of the surface has a record of its own
+  v_moved  jsonb;     -- the modules that are not what was adopted
 BEGIN
   -- 0.4.81 — CORE-ONLY SHORT-CIRCUIT. With no kernel named there is no kernel
   -- graph to name, and building 'urn:ckp:'||NULL||'/kernel/ck' produced a NULL
@@ -4919,7 +5275,7 @@ BEGIN
       'composed_nodeshapes', (SELECT count(*) FROM pgrdf.sparql(format(
          'PREFIX sh: <http://www.w3.org/ns/shacl#> SELECT ?s WHERE { GRAPH <%s> { ?s a sh:NodeShape } }',
          pgrdf.graph_iri(v_comp)))),
-      'modules', '[]'::jsonb,
+      'modules', '[]'::jsonb, 'changedModules', '[]'::jsonb,
       'roster', ckp._roster(p_roster),          -- 0.4.90 Q-1
       'storage', ckp._storage(p_per_kernel),   -- 0.4.91
       'engineIdentity', ckp.identity_triple(),   -- 0.4.103 C-17
@@ -4958,6 +5314,7 @@ BEGIN
                              (SELECT iri FROM pgrdf._pgrdf_graphs WHERE graph_id = v_comp)));
 
   v_known := v_law IS NOT NULL AND v_pin_src IS NOT NULL;
+  v_moved := ckp._changed_modules(v_proj);
 
   -- Every adopted module: present, non-empty and as adopted, or named.
   FOR v_iri, v_id IN SELECT m.module, m.adoption FROM ckp._modules(v_proj) m ORDER BY m.place LOOP
@@ -4971,9 +5328,9 @@ BEGIN
     v_pin := (SELECT p.structural_digest FROM ckp.adoption_pins p WHERE p.adoption = v_id);
     IF v_pin IS NULL THEN
       v_known := false;
-    ELSIF v_pin <> ckp._structural_digest(pgrdf.graph_id(v_iri)) THEN
+    ELSIF v_moved @> jsonb_build_array(jsonb_build_object('iri', v_iri)) THEN
       v_find := v_find || jsonb_build_array(format(
-        'MODULE DRIFT: %s is not what it was when it was adopted. An update arrives as a new Adoption and a Supersession.', v_iri));
+        'MODULE DRIFT: %s is not what it was when it was adopted. kernel.propose_change {op: adopt_module} agrees to it as it is now.', v_iri));
     END IF;
   END LOOP;
 
@@ -5086,7 +5443,7 @@ BEGIN
                                   'match', v_pin_src IS NOT DISTINCT FROM v_act_src),
     'kernel_graph', jsonb_build_object('iri', v_kiri, 'quads', v_kquads, 'empty', v_kquads = 0),
     'composed_nodeshapes', v_shapes,
-    'modules', v_mods,
+    'modules', v_mods, 'changedModules', v_moved,
     'roster', ckp._roster(p_roster),            -- 0.4.90 Q-1
     'storage', ckp._storage(p_per_kernel),     -- 0.4.91
     'engineIdentity', ckp.identity_triple(),     -- 0.4.103 C-17
@@ -6228,7 +6585,7 @@ BEGIN
   WHEN 'authority.mine' THEN
     PERFORM ckp._note_chat(p_payload->>'threadName', p_payload->>'tool', p_payload->>'was');
     res := ckp.authority_of(NULL) || ckp._arrival_report(v_proj)
-           || jsonb_build_object('memory', ckp._memory(v_proj)) || ckp._my_wave();
+           || jsonb_build_object('memory', ckp._memory(v_proj), 'changedModules', ckp._changed_modules(v_proj)) || ckp._my_wave();
 
   -- 0.4.51 — THE CHECKER SURFACE. Every one of these answered a question this
   -- kernel had to answer with a hand-written psql probe in PASS-30, which is a
@@ -6647,11 +7004,18 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('not_a_question',           '22023', 'a registered query is a SELECT or an ASK. A write goes through instance.create or a proposal'),
   ('type_must_be_iri',         '22023', '`type` is the full IRI of the class, as the kernel declares it'),
   ('detail_projects_nothing',  '22023', '`detail` lacks what this operation changes, so nothing would happen'),
-  ('op_has_no_projector',      '22023', 'the governed ops project SHAPE and LAW changes only. ADOPTION is not one of them: a module is adopted by sealing a core#Adoption through instance.create {type, adopts, intoProject, intoEpoch, sourceDigest} — learn the declared keys from surface.declared, take sourceDigest from the loader''s record (adoption.check: sourceRecorded), never from doctrine. Affordance registration is the op add_affordance'),
+  ('op_has_no_projector',      '22023', 'a proposal changes shapes, verbs, policies or the modules of a kernel, and this op is none of these. A module joins the rules with adopt_module {adopts} and leaves them with drop_module {adopts}. Where the agent decides alone, a core#Adoption through instance.create does the same: its declared keys are in surface.declared, its sourceDigest in adoption.check (sourceRecorded). A verb is registered with add_affordance'),
   ('no self-loops (v3.7 Edge rule)', '22023', '`source` and `target` are the same record'),
   -- 42704 undefined_object — the name cited resolves to nothing declared
   ('unknown_proposal',         '42704', 'lookup is by the proposal @id (ckp://Proposal#…) — a bare local id matches nothing'),
   ('unknown_kernel',           '42704', 'no kernel of this name exists here. It is created when its workspace connects, or with kernel.germinate'),
+  ('unknown_module',           '42704', 'no module is here under this name. Its graph has this very name, and is loaded into the store before it is adopted'),
+  ('not_adopted',              '42704', 'this kernel has not adopted that module, so there is nothing to remove. adoption.check lists what it has'),
+  ('digest_mismatch',          '22023', 'the module that is here is another one than the one with this digest. Look at it, and leave the digest out to adopt what is here'),
+  ('already_adopted',          '55000', 'this kernel has adopted that module as it is, so there is nothing to agree on'),
+  ('module_changed',           '55000', 'the module has changed since the proposal, so what was agreed on is not what is here. Look at it and propose it again'),
+  ('module_apply_refused',     '55000', 'the kernel did not take the module: `detail` says which check refused it'),
+  ('needs_agreement',          '42501', 'the agent does not decide this alone in that kernel. Send `op` and `detail` of this reply with kernel.propose_change'),
   ('unknown_instance',         '42704', 'no record has this id. Use the id or the @id a reply gave you'),
   ('unknown_affordance',       '42704', 'this kernel has no such verb. authority.mine names the kernel you speak to'),
   ('unknown_derived_affordance','42704', 'no calculated verb of this name is registered here. One is added with kernel.propose_change {op: add_affordance}'),
@@ -7760,6 +8124,22 @@ END;
 $function$
 ;
 
+-- 0.6.2 — a proposal that can not take effect any more, because what it is about is not there as it
+-- was. It ends, and says why. The vote that found it out counts as given.
+CREATE OR REPLACE FUNCTION ckp._turned_down(p_id text, p_prop jsonb, p_no jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE C text := 'https://conceptkernel.org/ontology/v3.11/core#';
+BEGIN
+  PERFORM ckp._seal_own(p_id, p_prop || jsonb_build_object(C||'proposalState', 'rejected', C||'reason', p_no->>'hint'));
+  RETURN jsonb_build_object('state', 'rejected', 'agreement', ckp._agreement(p_prop->>'@id'), 'refusal', jsonb_build_object('sqlstate', p_no->'sqlstate', 'hint', p_no->'hint', 'code', p_no->'error'));
+END;
+$function$
+;
+
 -- Ask the rule, and act on the answer: enact a settled change, close a rejected one, or
 -- report what it is waiting for. Safe for anyone to call, because it decides nothing.
 -- An enactment that fails leaves nothing behind and says why.
@@ -7779,6 +8159,7 @@ DECLARE
   v_project text;
   v_was     text  := current_setting('ckp.project', true);
   v_res     jsonb;
+  v_no      jsonb;
   v_detail  text;
 BEGIN
   SELECT id, body INTO v_pid, v_prop FROM ckp.instances
@@ -7800,7 +8181,11 @@ BEGIN
     PERFORM ckp.seal(v_pid, v_prop || jsonb_build_object(C||'proposalState', 'rejected'));
     PERFORM set_config('ckp.governed_act', '', true);
     RETURN v_res || jsonb_build_object('state', 'rejected');
-  ELSIF v_a->>'state' <> 'settled' THEN
+  END IF;
+  -- 0.6.2: looked at with every vote, so that nobody is asked any longer about what is not there
+  v_no := ckp._module_moved(v_prop, v_project);
+  IF v_no IS NOT NULL THEN RETURN v_res || ckp._turned_down(v_pid, v_prop, v_no); END IF;
+  IF v_a->>'state' <> 'settled' THEN
     RETURN v_res || jsonb_build_object('state', 'pending');
   END IF;
 
@@ -7817,6 +8202,8 @@ BEGIN
     IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
     v_res := CASE WHEN SQLSTATE = 'CK001' THEN v_detail::jsonb
                   ELSE jsonb_build_object('ok', false, 'refused', true, 'error', SQLERRM, 'sqlstate', SQLSTATE) END;
+    IF v_res->>'error' = 'module_changed' THEN   -- in the very moment it was to take effect
+      RETURN jsonb_build_object('ok', true, 'proposal', p_about, 'approvals', v_n, 'quorum', v_q) || ckp._turned_down(v_pid, v_prop, v_res); END IF;
     RETURN v_res || jsonb_build_object('proposal', p_about, 'state', 'pending', 'agreement', v_a);
   END;
   PERFORM set_config('ckp.project', COALESCE(v_was, ''), true);
@@ -7852,7 +8239,7 @@ BEGIN
   -- 0.6.1: who made one could change it, and so move a module out of another kernel's rules or back in
   ELSIF v_old->>'type' IN (C||'Adoption', C||'Supersession')
         AND EXISTS (SELECT 1 FROM unnest(FIXED) f WHERE p_body->>f IS DISTINCT FROM v_old->>f) THEN
-    v_what := format('what %s says is fixed. Create a Supersession of the adoption that is no longer to count, and adopt anew', v_old->>'@id');
+    v_what := format('what %s says is fixed. Adopt anew with kernel.propose_change {op: adopt_module}, or create a Supersession of the adoption that is no longer to count', v_old->>'@id');
   ELSIF v_type = C||'Decision' THEN
     v_what := 'a decision is made with decision.record, answered with kernel.vote and withdrawn with instance.retire';
   -- 0.5.8: a wave with a state is one that chats join. Without it, it is a note on a board.
@@ -9608,7 +9995,8 @@ BEGIN
                                 AND NOT EXISTS (SELECT 1 FROM s o WHERE o.chat = v_chat AND o.state IN ('offered', 'taken'))
                               ORDER BY s.nth DESC LIMIT 1)
                 SELECT COALESCE(jsonb_agg(ckp._seat(s.iri) ORDER BY s.nth), '[]'::jsonb) FROM s
-                 WHERE s.state IN ('offered', 'taken') OR s.iri IN (SELECT had.iri FROM had)),
+                 -- 0.6.2: once it is closed, everybody who had one, with the task: that is what remains of it
+                 WHERE s.state IN ('offered', 'taken') OR s.iri IN (SELECT had.iri FROM had) OR ckp._wave(v_wave)->>'state' = 'closed'),
       'claims', jsonb_build_object('settled', (SELECT count(*) FROM ckp._wave_claims(v_wave, 'settled')),
         'waiting', (SELECT COALESCE(jsonb_agg(ckp._claim_short(w.iri)), '[]'::jsonb) FROM ckp._wave_claims(v_wave, 'waiting') w)));
 
@@ -9943,7 +10331,8 @@ DECLARE
   -- each is "an OVERRIDE, sealed only through propose->vote->apply". No projector
   -- could write a Kernel property, so the route the law mandates did not exist and
   -- all seven were unreachable. This is that route.
-  v_ops    text[] := ARRAY['add_class','add_property','set_transition_map','add_affordance','add_proof_obligation','set_kernel_policy'];
+  -- 0.6.2 — adopt_module and drop_module: ckp._change_modules makes the Adoption, or the Supersession.
+  v_ops    text[] := ARRAY['add_class','add_property','set_transition_map','add_affordance','add_proof_obligation','set_kernel_policy','adopt_module','drop_module'];
   v_op     text := p_payload->>'op';
   -- ckp.dispatch calls this with v_proj -- the bare project SEGMENT ('pgck'),
   -- not a URN, despite the parameter name. Defaulting `about` to it produced a
@@ -9962,6 +10351,7 @@ DECLARE
   v_target text := substring(v_about from '^urn:ckp:([a-z0-9-]+)/');
   v_res    jsonb;
   v_detail_text text;
+  v_shown  jsonb := '{}';    -- what the reply says of the detail
   v_note   text := 'The change could not take effect, so nothing was recorded. Correct it and propose again.';
 BEGIN
   -- 1. INJECTION-SAFE FIELD GATE (mirrors ProposalShape; makes step 2's TTL construction safe).
@@ -10019,11 +10409,8 @@ BEGIN
   END IF;
   IF v_op IS NULL OR NOT (v_op = ANY(v_ops)) THEN
     RETURN jsonb_build_object('ok', false, 'error', 'op_has_no_projector', 'sqlstate', '22023', 'op', v_op,
-                              -- 0.4.112 (rule 19): a refusal that closes a route must OPEN the
-                              -- intended one. Measured: a stranger seat read the six-op list and
-                              -- was left with no next act — the closed world refused correctly
-                              -- and taught nothing (USER-EXPERIENCE-PASS-5 D-2).
-                              'hint', 'a governed op is refused at propose unless it can project a change (P0-E, pgCK#28). If your intent is ADOPTING A MODULE: adoption is not a governance op — seal a core#Adoption via instance.create (learn the declared keys from surface.declared; dry-run first with instance.validate, which now answers the reference questions too)',
+                              -- 0.4.112 (rule 19): a refusal that closes a route must OPEN the intended one.
+                              'hint', 'a governed op is refused at propose unless it can project a change (P0-E, pgCK#28). To make a module part of the rules use adopt_module {adopts: <module IRI>}, to take one out drop_module {adopts}. Where the agent decides alone, a core#Adoption through instance.create does the same (its declared keys are in surface.declared, instance.validate tries it out)',
                               'allowed', to_jsonb(v_ops));
   END IF;
   IF v_about IS NULL OR v_about !~ '^[A-Za-z][A-Za-z0-9+.:#/_-]*$' THEN
@@ -10053,6 +10440,15 @@ BEGIN
     END IF;
   END;
 
+  -- 0.6.2: what a module is, is looked up here and goes into the proposal
+  v_detail := COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb);
+  IF v_op IN ('adopt_module', 'drop_module') THEN
+    v_res := ckp._module_detail(v_op, v_detail, v_target);
+    IF v_res->>'ok' <> 'true' THEN RETURN v_res; END IF;
+    v_detail := v_res->'detail';
+    v_shown  := jsonb_build_object('detail', v_detail);
+  END IF;
+
   v_pid := 'proposal-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
 
   -- 2. AUTHORITATIVE SHACL GATE — validate against ProposalShape (core graph). Values are
@@ -10079,7 +10475,7 @@ BEGIN
     -- accept BOTH spellings: the door historically took 'detail' while the
     -- sealed key is 'proposalDetail', so a caller using the name it reads back
     -- silently got {}.
-    'proposalDetail',    COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb)
+    'proposalDetail',    v_detail
   );
   -- 0.5.5 — what can never be agreed here is answered before anything is written.
   v_res := ckp._type_refusal(v_body, v_target);
@@ -10100,6 +10496,7 @@ BEGIN
                  v_body || jsonb_build_object(C||'producedBy', 'urn:ckp:'||v_target||'/kernel/ck'), v_target)
                  || '{"refused": true}', v_res);
     END IF;
+    IF v_res ? 'refusal' THEN v_res := (v_res - 'refusal') || jsonb_build_object('ok', false, 'refused', true, 'sqlstate', v_res->'refusal'->'sqlstate', 'error', v_res->'refusal'->'code', 'hint', v_res->'refusal'->'hint'); END IF;
     IF (v_res->>'ok') IS DISTINCT FROM 'true' THEN
       RAISE EXCEPTION 'enactment refused' USING ERRCODE = 'CK001', DETAIL = v_res::text;
     END IF;
@@ -10109,7 +10506,7 @@ BEGIN
     RETURN (v_detail_text::jsonb - 'proposal' - 'state' - 'agreement')
         || jsonb_build_object('op', v_op, 'note', v_note);
   END;
-  RETURN v_res || jsonb_build_object('proposal', v_pid, 'proposal_iri', 'ckp://Proposal#'||v_pid,
+  RETURN v_res || v_shown || jsonb_build_object('proposal', v_pid, 'proposal_iri', 'ckp://Proposal#'||v_pid,
                                      'op', v_op, 'verified', ckp.verify(v_pid));
 END;
 $function$
@@ -11187,7 +11584,7 @@ BEGIN
   -- 0.6.1 — an adoption ends in one way, so that there is one place to look. Retired it stayed in force.
   IF v_type IN (C||'Adoption', C||'Supersession') THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record', 'id', v_id,
-      'hint', CASE WHEN v_type = C||'Adoption' THEN format('an adoption ends when it is replaced: create a Supersession with supersedes %s', v_body->>'@id')
+      'hint', CASE WHEN v_type = C||'Adoption' THEN format('an adoption ends when its module is removed or replaced: kernel.propose_change {op: drop_module} or {op: adopt_module}, or a Supersession with supersedes %s where the agent decides alone', v_body->>'@id')
                    ELSE 'what was replaced stays so. Adopt the module again if it is to belong to the rules once more' END);
   END IF;
   -- Declared vocabulary only, from here:
@@ -11542,9 +11939,10 @@ BEGIN
     END;
   END IF;
 
-  -- 0.6.1 — which modules belong to a kernel's rules is said by that kernel
-  IF p_body->>'type' IN (N||'Adoption', N||'Supersession') THEN
-    DECLARE v_no jsonb := ckp._adoption_refusal(p_body, v_participant);
+  -- 0.6.1 — which modules belong to a kernel's rules is said by that kernel, and 0.6.2 by its
+  -- agreement. What was agreed on is sealed by whoever gave the last yes, for the kernel.
+  IF p_body->>'type' IN (N||'Adoption', N||'Supersession') AND current_setting('ckp.governed_act', true) IS DISTINCT FROM 'on' THEN
+    DECLARE v_no jsonb := ckp._adoption_refusal(p_body, v_participant, p_instance_id);
     BEGIN
       IF v_no IS NOT NULL THEN
         PERFORM ckp._refuse_seal(v_no); END IF;
@@ -11575,12 +11973,8 @@ BEGIN
     -- gated by the poison it removes. Derived from the SEALED target, so a
     -- caller cannot exclude arbitrary graphs by asserting supersedes at random:
     -- a supersedes that names no sealed Adoption excludes nothing.
-    IF v_type = 'https://conceptkernel.org/ontology/v3.11/core#Supersession' THEN
-      SELECT a.body->>'https://conceptkernel.org/ontology/v3.11/core#adopts' INTO v_excl
-        FROM ckp.instances a
-       WHERE p_body->>'https://conceptkernel.org/ontology/v3.11/core#supersedes' IN (a.body->>'@id', 'urn:ckp:instance:'||a.id)
-         AND a.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Adoption';
-    END IF;
+    -- 0.6.2: the same for the proposal to remove it and the votes on it, see ckp._leaving.
+    v_excl := ckp._leaving(p_body);
     v_comp := ckp._composed_shapes(v_project, v_excl);
     -- P0-D mechanism 2 (pgCK#27): fail closed on the UNDECLARED TYPE, BEFORE
     -- validation runs. This is the half that produced the live defect — an

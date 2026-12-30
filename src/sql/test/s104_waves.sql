@@ -247,8 +247,13 @@ SELECT pg_temp.want('F4 every chat that had one hears it', 'f3', $$pg_temp.told(
 SELECT pg_temp.act('f5', 'kay-s104-two_c', 'authority.mine');
 SELECT pg_temp.want('F5 then it is in no wave', 'f5', $$r->'wave' = 'null'$$);
 SELECT pg_temp.act('f6', 'kay-s104-two_c', 'wave.status', '{"wave":"s104 Wave"}');
-SELECT pg_temp.want('F6 and can see why', 'f6', $$pg_temp.seats(r) = 'two:c:ended' AND r->'seats'->0 @> '{"reason":"released","endedBy":{"workspace":"s104-one","chat":"b","name":"Beta"}}'
-  AND r->'claims'->'settled' = '3'$$);
+SELECT pg_temp.want('F6 and can see why', 'f6', $$r->'claims'->'settled' = '3'
+  AND r->'seats' @> '[{"workspace":"s104-two","chat":"c","state":"ended","reason":"released","endedBy":{"workspace":"s104-one","chat":"b","name":"Beta"}}]'$$);
+-- 0.6.2: what remains of a closed wave is who did what, for everybody who saw it while it was open
+SELECT pg_temp.act('f6b', 'kay-s104-one_a', 'wave.status', '{"wave":"s104 Wave"}');
+SELECT pg_temp.want('F6b everybody who was in it, with the task', 'f6b', $$jsonb_path_exists(r, '$.seats[*].task')
+  AND (SELECT string_agg(DISTINCT s->>'chat', ' ' ORDER BY s->>'chat') FROM jsonb_array_elements(r->'seats') s WHERE s->>'state' = 'ended') = 'a b c d2'
+  AND (SELECT count(*) FROM jsonb_array_elements(r->'seats') s WHERE s->>'state' IN ('taken', 'offered')) = 0$$);
 SELECT pg_temp.act('f7', 'kay-s104-two_c', 'wave.join', '{"wave":"s104 Wave","quote":"q"}');
 SELECT pg_temp.want('F7 nobody joins a closed wave', 'f7', $$r->>'error' = 'wave_closed'$$);
 SELECT pg_temp.act('f8', 'kay-s104-one_b', 'wave.close', '{"wave":"s104 Wave","reason":"released"}');

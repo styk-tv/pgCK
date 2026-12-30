@@ -119,15 +119,15 @@ BEGIN
   PERFORM set_config('ckp.project', 'demo', false);
   PERFORM set_config('ckp.requester', 'svc:s91-smoke', true);
   res := ckp.dispatch('kernel.propose_change', jsonb_build_object(
-    'op', 'adopt_module', 'about', 'urn:ckp:module:s91mod'));
+    'op', 'import_module', 'about', 'urn:ckp:module:s91mod'));
   IF (res->>'ok') IS DISTINCT FROM 'false' OR res->>'error' IS DISTINCT FROM 'op_has_no_projector' THEN
-    RAISE EXCEPTION 's91 FAIL (g): adopt_module as a governed op must still refuse op_has_no_projector: %', res; END IF;
-  IF res->>'hint' NOT ILIKE '%core#Adoption%' OR res->>'hint' NOT ILIKE '%instance.validate%' THEN
+    RAISE EXCEPTION 's91 FAIL (g): an op that is none must refuse op_has_no_projector: %', res; END IF;
+  IF res->>'hint' NOT ILIKE '%adopt_module%' OR res->>'hint' NOT ILIKE '%core#Adoption%' OR res->>'hint' NOT ILIKE '%instance.validate%' THEN
     RAISE EXCEPTION 's91 FAIL (g): the refusal names what is invalid but not the route the intent needs (rule 19): %', res->>'hint'; END IF;
   SELECT teaches INTO v_teach FROM ckp.refusal_registry WHERE code = 'op_has_no_projector';
   IF v_teach IS NULL OR v_teach NOT ILIKE '%instance.create%' OR v_teach NOT ILIKE '%surface.declared%' THEN
     RAISE EXCEPTION 's91 FAIL (h): the registry teach does not route adoption (got: %)', v_teach; END IF;
-  RAISE NOTICE 's91 (g-h) PASS — op_has_no_projector routes the adopter to instance.create, in the hint and in the registry';
+  RAISE NOTICE 's91 (g-h) PASS — op_has_no_projector routes the adopter to adopt_module and to instance.create, in the hint and in the registry';
 END $$;
 
 SELECT 's91 PASS — know before you act (PRE), know at the act (AT), and the wrong door points at the right one (D-2)' AS result;

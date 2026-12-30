@@ -15,6 +15,8 @@ end authors the bytes, not how anyone verifies them.
 A copy of an ontology in this repo — or loaded in a store — is **not in
 force** by being present. A module is in force only because a sealed
 `ckp:Adoption` names its digest and the composed surface derives from it.
+Since pgck `0.6.2` it joins a kernel by the same agreement as any other change
+(`kernel.propose_change` with the op `adopt_module`).
 *Proximity is not adoption* (SPEC.CKP v3.11 §2). Since pgck `0.4.35`
 composition is adoption-derived; since `0.4.57` an Adoption's `intoProject`
 matches in any of its sealed spellings.

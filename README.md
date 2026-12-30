@@ -146,7 +146,8 @@ gh attestation verify oci://ghcr.io/styk-tv/pgck:0.6.1-pg18-amd64 --repo styk-tv
   surface only through a sealed, digest-cited `ckp:Adoption`; the substrate pins each adopted
   graph (byte and structural planes) so later drift is detectable, and fresh installs carry
   the pin ledger out of the box. Proximity is never adoption: a module sitting in the same
-  database governs nothing until a kernel adopts it by agreement.
+  database governs nothing until a kernel adopts it by agreement. `kernel.propose_change` with the op
+  `adopt_module` or `drop_module` asks whoever that kernel says has to agree.
 - **Being named in a scope is not yet consent** — a `ckp:Scope` binds who it lists, but
   listing someone is not an act they agreed to. Consent is a known, recorded gap.
 - **Upper-ontology grounding** (BFO and friends) and **cross-kernel federation** are the

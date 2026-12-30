@@ -118,6 +118,7 @@ SUITE=(
   s110_what_comes_from_outside_stays_text.sql
   s111_what_a_client_can_build_on.sql
   s112_a_module_that_was_updated.sql
+  s113_a_module_by_agreement.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }

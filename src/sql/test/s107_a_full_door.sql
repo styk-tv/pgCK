@@ -71,12 +71,24 @@ SELECT format('CALL pg_temp.count_opened(%L, %L)', verb, format('ckp._dispatch_s
   ('surface.grounding', '{}'), ('surface.refusals', '{}'), ('surface.typecheck', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}'),
   ('surface.unshaped', '{}')) v(verb, payload) \gexec
 
+-- 0.6.2: what is looked up before a module is proposed, and what has changed since it was adopted. The
+-- plans are made as the door has them made.
+SET plan_cache_mode TO force_custom_plan;
+CALL pg_temp.count_opened('what a module is', $q$jsonb_build_object('takes', ckp._module_card('urn:ckp:module:s107'), 'now', ckp._module_now('urn:ckp:module:s107'),
+  'leaves', ckp._module_detail('drop_module', '{"adopts":"urn:ckp:module:s107"}', 's107-one'), 'changed', ckp._changed_modules('s107-one'))$q$);
+-- and what is not here at all. A number that is NULL says nothing about which graph is meant
+CALL pg_temp.count_opened('what is not here', $q$jsonb_build_object('card', ckp._module_card('urn:s107:none', 's107-one'), 'marks', ckp._graph_marks(ARRAY['urn:s107:none']), 'no', ckp._adoption_refusal(
+  '{"type":"https://conceptkernel.org/ontology/v3.11/core#Adoption","https://conceptkernel.org/ontology/v3.11/core#intoProject":"urn:ckp:project:s107-none"}', 'urn:ckp:participant:local-kay-s107-one_a'))$q$);
+RESET plan_cache_mode;
+
 -- Calls that judge a record go through pgrdf.validate.
 SELECT pgrdf.graph_id('urn:s107:g1') AS g1, pgrdf.graph_id('urn:s107:g2') AS g2 \gset
 CALL pg_temp.count_opened('pgrdf.validate',    format('pgrdf.validate(%s, %s, strict => false)', :g1, :g2));
 CALL pg_temp.count_opened('decision.record',   $q$ckp._dispatch_safe('decision.record', '{"topic":"t@n","decision":"d","reason":"r"}')$q$, true);
 CALL pg_temp.count_opened('instance.validate', $q$ckp._dispatch_safe('instance.validate', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}')$q$, true);
 CALL pg_temp.count_opened('a type change',   $q$ckp._dispatch_safe('kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s107-one/type/T@n"}}')$q$, true);
+CALL pg_temp.count_opened('a module',        $q$ckp._dispatch_safe('kernel.propose_change', jsonb_build_object('op', CASE WHEN @n % 2 = 0 THEN 'adopt_module' ELSE 'drop_module' END,
+  'detail', '{"adopts":"urn:ckp:module:s107"}'::jsonb))$q$, true);
 CALL pg_temp.count_opened('a new workspace',   $q$ckp.arrive('local-kay-s107-w@n_a', 'bot', 'local-kay', 's107-w@n', 'x/s107-w@n')$q$, true);
 
 DO $$
