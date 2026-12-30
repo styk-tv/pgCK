@@ -13,15 +13,19 @@ All notable changes to `pgCK` are logged here.
 - `shows`, in the reply of `kernel.propose_change` and in `proposal.recall`, says what a change does. `rules` has what will be
   asked for and what no longer will, field by field, in the words of `add_class`. `records` says how many records of this
   kernel are concerned and how many of them would not meet the rules, with examples: these can't be changed any more until
-  they are put right. `before` and `after` are for a policy and a state map, and `usedBy` names the kernels that have adopted
-  the rules that change. A module that adds to a type of the law shows that first.
+  they are put right. Retired records don't count. `before` and `after` are for a policy and a state map, and `usedBy` names
+  the kernels that have adopted the rules that change. A module that adds to a type of the law shows that first.
 - A change that waits is tried out by the steps that will carry it out, and undone. One that can't take effect is refused
   before anybody is asked, and so is a `pattern` that is no pattern.
 - What was shown is what takes effect. When the rules a proposal would change are others by now, it ends with
   `rules_changed`. `outdated` in `proposal.recall` says so before anybody votes. Two changes that have nothing to do with each
   other both take effect.
 - `authority.mine` has `proposals`: how many wait, and up to three that wait for the person or for this workspace.
-- `event.kernel.<kernel>.proposal` tells when a change starts to wait, with every vote on it, and when it ends.
+- `event.kernel.<kernel>.proposal` tells when a change starts to wait, with every vote on it, and when it ends. `vote {by,
+  value, reason}` says who answered and what, as in the event of a claim.
+- A record that no longer fits the rules can be retired. A field that became mandatory, a check that was added or a module
+  that was removed locked the records from before, and they could not even be put away. Nothing judges such a record again,
+  so it keeps the stamps it had, and the reply says so in `note`.
 
 **Security**
 

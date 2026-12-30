@@ -141,19 +141,37 @@ SELECT pg_temp.ok('trying it out left nothing: '||k, pg_temp.make(k, 'Cup', '{"n
 SELECT pg_temp.act('y s114-two', 'local-max-s114-far_a', 's114-far', 'kernel.vote', pg_temp.vote('w s114-two')) \g /dev/null
 SELECT pg_temp.ida('y '||k, k, 'kernel.vote', pg_temp.vote('w '||k)) FROM unnest(ARRAY['s114-both', 's114-sole']) k \g /dev/null
 SELECT pg_temp.ok('it did what it said: '||k, y->>'state' = 'applied' AND y->'shows'->'rules' = w->'shows'->'rules' AND y->'shows'->'records'->>'unmet' = '3' AND pg_temp.make(k, 'Cup', '{"name":"x"}')->>'code' = 'shape_violation'
-    AND pg_temp.bot('x', k, 'instance.update', jsonb_build_object('id', w->'shows'->'records'->'examples'->0->>'id', 'patch', '{"urn:s114/name":"Cup"}'::jsonb))->>'ok' = 'false'
-    AND pg_temp.bot('x', k, 'instance.retire', jsonb_build_object('id', w->'shows'->'records'->'examples'->0->>'id'))->>'ok' = 'false', concat_ws(' ', y, pg_temp.r('x')))
+    AND pg_temp.bot('x', k, 'instance.update', jsonb_build_object('id', w->'shows'->'records'->'examples'->0->>'id', 'patch', '{"urn:s114/name":"Cup"}'::jsonb))->>'ok' = 'false', concat_ws(' ', y, pg_temp.r('x')))
   FROM unnest(ARRAY['s114-two', 's114-both', 's114-sole']) k CROSS JOIN LATERAL pg_temp.r('w '||k) w CROSS JOIN LATERAL pg_temp.r('y '||k) y;
-SELECT pg_temp.make('s114-sole', 'Cup', '{"name":"Fits","handle":"left"}') \g /dev/null
-SELECT pg_temp.ok('those that did not fit before are counted apart, and are no example', r->'records'->>'count' = '4' AND r->'records'->>'unmet' = '4' AND r->'records'->>'unmetBefore' = '3' AND jsonb_array_length(r->'records'->'examples') = 1 AND r->'records'->'examples'->0->>'label' = 'Fits', r::text)
+
+-- what no longer fits can not be changed, but it can be put away
+CREATE FUNCTION pg_temp.away(p_k text, p_who text, p_kernel text, p_id text) RETURNS jsonb LANGUAGE sql AS $$ SELECT pg_temp.act(p_k, p_who, p_kernel, 'instance.retire', jsonb_build_object('id', p_id, 'reason', 'not in use')) $$;
+CREATE FUNCTION pg_temp.is_(p_id text) RETURNS jsonb LANGUAGE sql AS $$ SELECT i.body FROM ckp.instances i WHERE p_id IN (i.id, i.body->>'@id', 'urn:ckp:instance:'||i.id) $$;
+CREATE TEMP TABLE old AS SELECT k, pg_temp.r('w '||k)->'shows'->'records'->'examples'->0->>'id' AS id FROM unnest(ARRAY['s114-two', 's114-both', 's114-sole']) k;
+ALTER TABLE old ADD was jsonb; UPDATE old SET was = pg_temp.is_(id);
+SELECT pg_temp.ok('nobody else retires it', r->>'ok' = 'false' AND r->>'code' = 'not_your_record' AND pg_temp.is_(id) = was, r::text) FROM old CROSS JOIN LATERAL pg_temp.away('x', 'local-max-s114-far_a', 's114-far', id) r WHERE k = 's114-sole';
+SELECT pg_temp.ok('a change is no retirement, whatever it is called', r->>'ok' = 'false' AND pg_temp.is_(id) = was, r::text)
+  FROM old CROSS JOIN LATERAL pg_temp.bot('x', k, 'instance.update', jsonb_build_object('id', id, 'patch', jsonb_build_object(pg_temp.c('retiredAtEpoch'), 1, 'urn:s114/name', 'Mine'))) r WHERE k = 's114-sole';
+SELECT pg_temp.ok('its own workspace does: '||k, r->>'ok' = 'true' AND r->>'verified' = 'true' AND r->>'note' LIKE '%would refuse this record%' AND n ? pg_temp.c('retiredAtEpoch') AND n->>pg_temp.c('reason') = 'not in use'
+    AND n - ARRAY[pg_temp.c('retiredAtEpoch'), pg_temp.c('reason')] = was, concat_ws(' ', r, n))
+  FROM old CROSS JOIN LATERAL pg_temp.away('x', format('local-ida-%s_a', k), k, id) r CROSS JOIN LATERAL pg_temp.is_(id) n;
+SELECT pg_temp.ok('once', r->>'ok' = 'false' AND r->>'code' = 'already_retired', r::text) FROM old CROSS JOIN LATERAL pg_temp.away('x', 'local-ida-s114-sole_a', k, id) r WHERE k = 's114-sole';
+SELECT pg_temp.make('s114-sole', 'Cup', '{"name":"Fits","handle":"left"}'), pg_temp.make('s114-sole', 'Cup', '{"name":"Away","handle":"left"}') \g /dev/null
+SELECT pg_temp.ok('one that fits is judged as before, and the person may retire it too', r->>'ok' = 'true' AND NOT r ? 'note' AND n->>pg_temp.c('changedBy') = 'urn:ckp:participant:local-ida' AND n->>pg_temp.c('createdBy') = 'urn:ckp:participant:local-ida-s114-sole' AND n ? pg_temp.c('conformsToShape'), concat_ws(' ', r, n))
+  FROM (SELECT i.id FROM ckp.instances i WHERE i.body->>'urn:s114/name' = 'Away') a CROSS JOIN LATERAL pg_temp.away('x', 'local-ida', 's114-sole', a.id) r CROSS JOIN LATERAL pg_temp.is_(a.id) n;
+SELECT pg_temp.ok('a check that came later locks a record as well, and does not keep it', pg_temp.make('s114-bot', 'Bed')->>'ok' = 'false' AND r->>'ok' = 'true' AND n ? pg_temp.c('retiredAtEpoch'), concat_ws(' ', pg_temp.r('made'), r))
+  FROM (SELECT i.id FROM ckp.instances i WHERE i.body->>'type' = pg_temp.t('s114-bot', 'Bed') LIMIT 1) a CROSS JOIN LATERAL pg_temp.away('x', 'local-ida-s114-bot_a', 's114-bot', a.id) r CROSS JOIN LATERAL pg_temp.is_(a.id) n;
+SELECT pg_temp.ok('those that did not fit before are counted apart, and are no example. A retired one does not count', r->'records'->>'count' = '3' AND r->'records'->>'unmet' = '3' AND r->'records'->>'unmetBefore' = '2' AND jsonb_array_length(r->'records'->'examples') = 1 AND r->'records'->'examples'->0->>'label' = 'Fits', r::text)
   FROM (SELECT pg_temp.bot('w2', 's114-sole', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-sole', 'Cup'), 'path', pg_temp.f('colour'))))->'shows' r) x;
 
 -- ── C. proposal.recall, needsYou, the events ─────────────────────────────────
 SELECT pg_temp.bot('pol', 's114-sole', 'kernel.propose_change', pg_temp.op('set_kernel_policy', '{"field":"agreement","value":"bot"}', 'less to click')) \g /dev/null
 SELECT pg_temp.ok('one event when it starts to wait: '||key_, count(*) = 1 AND min(subject) = format('event.kernel.%s.proposal', min(kernel)) AND bool_and(body->>'id' = pg_temp.r(key_)->>'proposal_iri' AND body->>'state' = 'pending' AND body->'waitingFor' = w AND body->'by'->>'workspace' = kernel AND body->>'op' = op
-    AND body->'about' = pg_temp.r(key_)->'shows'->'about' AND headers->>'by' = format('urn:ckp:participant:local-ida-%s_a', kernel) AND headers ? 'Ck-Seq' AND headers ? 'Nats-Msg-Id' AND NOT body ? 'reason'), string_agg(concat_ws(' ', subject, body, headers), ' '))
+    AND body->'about' = pg_temp.r(key_)->'shows'->'about' AND headers->>'by' = format('urn:ckp:participant:local-ida-%s_a', kernel) AND headers ? 'Ck-Seq' AND headers ? 'Nats-Msg-Id' AND NOT body ? 'reason' AND NOT body ? 'vote'), string_agg(concat_ws(' ', subject, body, headers), ' '))
   FROM (VALUES ('w s114-two', 's114-two', 'add_property', '["other-bot"]'::jsonb), ('w s114-both', 's114-both', 'add_property', '["person"]'), ('pol', 's114-sole', 'set_kernel_policy', '["person"]')) v(key_, kernel, op, w) JOIN told t ON t.k = v.key_ GROUP BY key_;
 SELECT pg_temp.ok('one when it ends', count(*) = 1 AND min(body->>'state') = 'applied' AND bool_and(body->'waitingFor' = '[]'), string_agg(body::text, ' ')) FROM told WHERE k = 'y s114-both';
+SELECT pg_temp.ok('and who said yes: '||w, count(*) = 1 AND bool_and(body->'vote' = jsonb_build_object('by', w, 'value', 'approve') AND body->'by'->>'workspace' = kernel), string_agg(body::text, ' '))
+  FROM (VALUES ('y s114-two', 's114-two', 's114-far'), ('y s114-both', 's114-both', 'person:local-ida')) v(key_, kernel, w) JOIN told t ON t.k = v.key_ GROUP BY w;
 SELECT pg_temp.ok('none for what takes effect at once', NOT EXISTS (SELECT 1 FROM told WHERE k IN ('a1', 'a3', 'm1', 'p1')), (SELECT string_agg(k, ' ') FROM told));
 SELECT pg_temp.ok('what waits, the newest first', r->>'ok' = 'true' AND r->>'kernel' = 's114-sole' AND r->'counts' = '{"pending":2,"needsPerson":2}' AND r->>'more' = '0' AND r->'proposals'->0->>'id' = pg_temp.r('pol')->>'proposal_iri' AND r->'proposals'->1->>'id' = pg_temp.r('w2')->>'proposal_iri', r::text)
   FROM pg_temp.ida('l1', 's114-sole', 'proposal.recall') r;
@@ -172,7 +190,7 @@ COMMIT;
 SELECT pg_temp.ok('it only looks', :'reads'::boolean AND ckp._only_looks('proposal.recall'), :'reads');
 SELECT pg_temp.ok('the person says no, with a reason', r->>'state' = 'rejected' AND p->>'reason' = 'less to click' AND p->>'stateReason' = 'I want to be asked' AND p->>'state' = 'rejected' AND p->'agreement'->'rejectedBy'->0->>'reason' = 'I want to be asked', concat_ws(' ', r, p))
   FROM pg_temp.ida('no', 's114-sole', 'kernel.vote', pg_temp.vote('pol', 'reject', 'I want to be asked')) r CROSS JOIN LATERAL (SELECT pg_temp.bot('x', 's114-sole', 'proposal.recall', '{"state":"rejected"}')->'proposals'->0 p) x;
-SELECT pg_temp.ok('and that is told once', count(*) = 1 AND min(body->>'state') = 'rejected', string_agg(body::text, ' ')) FROM told WHERE k = 'no';
+SELECT pg_temp.ok('and that is told once', count(*) = 1 AND min(body->>'state') = 'rejected' AND bool_and(body->'vote' = '{"by":"person:local-ida","value":"reject","reason":"I want to be asked"}'), string_agg(body::text, ' ')) FROM told WHERE k = 'no';
 SELECT pg_temp.ok('no two messages of one kernel have the same number', count(*) = count(DISTINCT (subject, headers->>'Ck-Seq')), string_agg(headers->>'Ck-Seq', ' ')) FROM told;
 
 -- ── D. what was shown is what takes effect ───────────────────────────────────
@@ -198,7 +216,7 @@ SELECT pg_temp.ok('a module shows what its rules demand', r->>'state' = 'pending
     AND r->'shows'->'rules'->>'removedCount' = '0', r::text) FROM pg_temp.bot('e1', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('garden')))) r;
 SELECT pg_temp.ok('one that adds to the law shows that first, then what holds for any type', a->0->>'law' = 'true' AND a->0->>'type' = pg_temp.c('Vote') AND a->0->>'path' = pg_temp.c('client') AND a->1->>'anyType' = 'true' AND NOT a->1 ? 'type' AND a->2->>'type' = 'urn:s114/Axe'
     AND (r->'shows'->'records'->>'unmet')::int > 0, r::text) FROM (SELECT r, r->'shows'->'rules'->'added' a FROM pg_temp.bot('e2', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('strict')))) r) x;
-SELECT pg_temp.ok('a type that gets the rules of another one', a @> jsonb_build_array(jsonb_build_object('type', pg_temp.t('s114-sole', 'Cup'), 'typeLabel', 'Cup', 'inherits', 'urn:s114/Thing')) AND r->'shows'->'rules'->>'addedCount' = '2' AND (r->'shows'->'records'->>'count')::int >= 5
+SELECT pg_temp.ok('a type that gets the rules of another one', a @> jsonb_build_array(jsonb_build_object('type', pg_temp.t('s114-sole', 'Cup'), 'typeLabel', 'Cup', 'inherits', 'urn:s114/Thing')) AND r->'shows'->'rules'->>'addedCount' = '2' AND (r->'shows'->'records'->>'count')::int = 4
     AND r->'shows'->'records'->>'unmet' = r->'shows'->'records'->>'count', r::text) FROM (SELECT r, r->'shows'->'rules'->'added' a FROM pg_temp.bot('e3', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('above')))) r) x;
 SELECT pg_temp.ida('e1 yes', 's114-sole', 'kernel.vote', pg_temp.vote('e1')) \g /dev/null
 SELECT pg_temp.ida('pots yes', 's114-sole', 'kernel.vote', jsonb_build_object('about', r->>'proposal_iri', 'value', 'approve')) FROM pg_temp.bot('pots', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('pots')))) r \g /dev/null
@@ -223,6 +241,9 @@ SELECT pg_temp.ok('both together: the cards know their names and that the conten
   FROM pg_temp.bot('g2', 's114-sole', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', jsonb_build_array(pg_temp.m('garden'), pg_temp.m('pots'))), 'their content is gone')) r;
 SELECT pg_temp.ida('g2 yes', 's114-sole', 'kernel.vote', pg_temp.vote('g2')) \g /dev/null
 SELECT pg_temp.ok('one yes, and it records again', r->>'state' = 'applied' AND jsonb_array_length(r->'applied'->'dropped') = 2 AND ckp._adopted_graphs('s114-sole') = '{}' AND pg_temp.make('s114-sole', 'Cup', '{"handle":"left"}')->>'ok' = 'true', concat_ws(' ', r, pg_temp.r('made'))) FROM pg_temp.r('g2 yes') r;
+SELECT pg_temp.ok('a record of a type nobody declares any more can be retired, not changed', pg_temp.bot('y', 's114-sole', 'instance.update', jsonb_build_object('id', a.id, 'patch', '{"urn:s114/name":"Glass"}'::jsonb))->>'ok' = 'false' AND r->>'ok' = 'true' AND r->>'verified' = 'true'
+    AND n->>'urn:s114/name' = 'Clay' AND n - ARRAY[pg_temp.c('retiredAtEpoch'), pg_temp.c('reason')] = a.body, concat_ws(' ', pg_temp.r('y'), r, n))
+  FROM (SELECT i.id, i.body FROM ckp.instances i WHERE i.body->>'type' = 'urn:s114/Pot') a CROSS JOIN LATERAL pg_temp.away('x', 'local-ida-s114-sole_a', 's114-sole', a.id) r CROSS JOIN LATERAL pg_temp.is_(a.id) n;
 
 -- who changes rules that others adopted sees who uses them
 SELECT pg_temp.bot('x', 's114-giver', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-giver', 'Leaf'), 'label', 'Leaf', 'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.f('name')))))) \g /dev/null
