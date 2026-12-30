@@ -29,6 +29,9 @@ All notable changes to `pgCK` are logged here.
   `rules_changed`. `outdated` in `proposal.recall` says so before anybody votes. With the last yes it is compared once more:
   two changes that wait can do together what neither does alone, and then the second one ends as well. Two changes that have
   nothing to do with each other both take effect.
+- Known: when the content of a module changes that a kernel has adopted, the new content is in force at once, before anybody
+  agrees to it. `authority.mine` and `adoption.check` name such a module, and `shows` says what is different. The rules of the
+  law stay as they are in this case too.
 - `authority.mine` has `proposals`: how many wait, and up to three that wait for the person or for this workspace, their own
   first.
 - `event.kernel.<kernel>.proposal` tells when a change starts to wait, with every vote on it, and when it ends. `vote {by,
