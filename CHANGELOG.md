@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.6.2 — in progress
+## 0.6.2 — 2026-12-30
 
 **Adopting a module needs the same agreement as any other change**
 
