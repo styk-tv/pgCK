@@ -13,25 +13,34 @@ All notable changes to `pgCK` are logged here.
 - `shows`, in the reply of `kernel.propose_change` and in `proposal.recall`, says what a change does. `rules` has what will be
   asked for and what no longer will, field by field, in the words of `add_class`. `records` says how many records of this
   kernel are concerned and how many of them would not meet the rules, with examples: these can't be changed any more until
-  they are put right. Retired records don't count. `before` and `after` are for a policy and a state map, and `usedBy` names
-  the kernels that have adopted the rules that change. A module that adds to a type of the law shows that first.
+  they are put right. Records of a type below the one that changes are looked at too. Retired records don't count, and neither
+  do votes, proposals and the other records only the door writes. `before` and `after` are for a policy and a state map, and
+  `usedBy` names the kernels that have adopted the rules that change. A module that adds to a type of the law shows that first,
+  and `shared: true` marks a type whose records everybody may change afterwards.
 - A change that waits is tried out by the steps that will carry it out, and undone. One that can't take effect is refused
   before anybody is asked, and so is a `pattern` that is no pattern.
 - What was shown is what takes effect. When the rules a proposal would change are others by now, it ends with
   `rules_changed`. `outdated` in `proposal.recall` says so before anybody votes. Two changes that have nothing to do with each
   other both take effect.
-- `authority.mine` has `proposals`: how many wait, and up to three that wait for the person or for this workspace.
+- `authority.mine` has `proposals`: how many wait, and up to three that wait for the person or for this workspace, their own
+  first.
 - `event.kernel.<kernel>.proposal` tells when a change starts to wait, with every vote on it, and when it ends. `vote {by,
-  value, reason}` says who answered and what, as in the event of a claim.
+  value, reason}` says who answered and what, as in the event of a claim. One that is withdrawn is told as well, without `vote`.
 - A record that no longer fits the rules can be retired. A field that became mandatory, a check that was added or a module
   that was removed locked the records from before, and they could not even be put away. Nothing judges such a record again,
-  so it keeps the stamps it had, and the reply says so in `note`.
+  so it keeps the stamps it had, and the reply says so in `note`. Only `instance.retire` retires a record. Writing
+  `retiredAtEpoch` into one is refused with `governed_record`.
 
 **Security**
 
 - No module switches the law off. One that says `sh:deactivated`, `sh:severity` or `sh:ignoredProperties` about a shape of
-  the law is refused with `law_weakened`, and what a module says about one later stays out of the rules. It took effect
-  before, also when the module said so only after it was adopted, and nobody was told.
+  the law, opens the records of a type of the law to everybody, or adds to its states, is refused with `law_weakened`. So is
+  one that says what a word of the rules themselves means, for example that `sh:path` is a kind of something else, or that
+  a name of its own is the same as one of the law. The hint names what it is. It took effect before, and nobody was told.
+- What a module says only after it was adopted, and what follows from it, stays out of the rules in the same way. After the
+  update the rules of every kernel are joined once more, so this holds for the modules that are there already.
+- `owl:InverseFunctionalProperty` in a module is refused for now: the engine takes any two things with such a property for the
+  same, whatever its values are (pgRDF#203).
 
 **Changed**
 
@@ -44,6 +53,8 @@ All notable changes to `pgCK` are logged here.
 - `applied` has `removed_quads`, and `graph_changed` is true when something is only taken away.
 - `drop_module {adopts}` takes a list too, all of them or none. When the content of several modules was gone, none of them could
   be removed, and the kernel could record nothing. A module whose content is gone is shown with its name and `missing`.
+- When two types have the same field with another datatype, a record gets the datatype of its own type, then the one of a type
+  above it. It could get the other one, and was refused.
 - Somebody who is signed in while a new workspace connects can reach its kernel at once. It took a new connection before.
 
 

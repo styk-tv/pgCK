@@ -164,6 +164,12 @@ SELECT pg_temp.ok('a check that came later locks a record as well, and does not 
 SELECT pg_temp.ok('those that did not fit before are counted apart, and are no example. A retired one does not count', r->'records'->>'count' = '3' AND r->'records'->>'unmet' = '3' AND r->'records'->>'unmetBefore' = '2' AND jsonb_array_length(r->'records'->'examples') = 1 AND r->'records'->'examples'->0->>'label' = 'Fits', r::text)
   FROM (SELECT pg_temp.bot('w2', 's114-sole', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-sole', 'Cup'), 'path', pg_temp.f('colour'))))->'shows' r) x;
 
+SELECT pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-bot', 'Loan'), 'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.c('reason'), 'minCount', 0, 'minLength', 20))))) \g /dev/null
+SELECT pg_temp.make('s114-bot', 'Loan') \g /dev/null
+SELECT pg_temp.ok('a rule about the reason itself holds for it', r->>'ok' = 'false' AND r->>'code' = 'shape_violation', concat_ws(' ', pg_temp.r('x'), r)) FROM pg_temp.bot('y', 's114-bot', 'instance.retire', jsonb_build_object('id', pg_temp.r('made')->>'id', 'reason', 'short')) r;
+SELECT pg_temp.ok('and lets one through that keeps to it', r->>'ok' = 'true' AND NOT r ? 'note', r::text) FROM pg_temp.bot('y', 's114-bot', 'instance.retire', jsonb_build_object('id', pg_temp.r('made')->>'id', 'reason', 'it was given back long ago')) r;
+SELECT pg_temp.ok('nor is one made that is retired already', r->>'ok' = 'false' AND r->>'hint' LIKE '%instance.retire%', r::text) FROM pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', 'urn:s114/Plain', pg_temp.c('retiredAtEpoch'), 1)) r;
+
 -- ── C. proposal.recall, needsYou, the events ─────────────────────────────────
 SELECT pg_temp.bot('pol', 's114-sole', 'kernel.propose_change', pg_temp.op('set_kernel_policy', '{"field":"agreement","value":"bot"}', 'less to click')) \g /dev/null
 SELECT pg_temp.ok('one event when it starts to wait: '||key_, count(*) = 1 AND min(subject) = format('event.kernel.%s.proposal', min(kernel)) AND bool_and(body->>'id' = pg_temp.r(key_)->>'proposal_iri' AND body->>'state' = 'pending' AND body->'waitingFor' = w AND body->'by'->>'workspace' = kernel AND body->>'op' = op
@@ -183,13 +189,19 @@ SELECT pg_temp.ok('what ended', pg_temp.bot('x', 's114-sole', 'proposal.recall',
 SELECT pg_temp.ok('refused: '||c, r->>'ok' = 'false' AND r->>'code' = c, r::text) FROM (VALUES ('{"state":"open"}'::jsonb, 'invalid_state'), ('{"id":"ckp://Proposal#none"}', 'unknown_proposal')) v(p, c) CROSS JOIN LATERAL pg_temp.bot('x', 's114-sole', 'proposal.recall', p) r;
 SELECT pg_temp.ok('a new chat is told what waits for the person', r->>'pending' = '2' AND jsonb_array_length(r->'needsYou') = 2 AND r->'needsYou'->0 = jsonb_build_object('id', pg_temp.r('pol')->>'proposal_iri', 'op', 'set_kernel_policy', 'about', '{"kind":"policy","label":"agreement"}'::jsonb,
     'by', pg_temp.r('l1')->'proposals'->0->'by', 'reason', 'less to click', 'waitingFor', '["person"]'::jsonb), r::text) FROM (SELECT pg_temp.bot('x', 's114-sole', 'authority.mine')->'proposals' r) x;
+-- somebody else proposes for the same kernel, and takes it back
+SELECT pg_temp.act('f'||n, 'local-max-s114-far_a', 's114-far', 'kernel.propose_change', pg_temp.op('add_affordance', jsonb_build_object('verb', 's114.f'||n, 'query', 'SELECT ?s WHERE { ?s a <urn:s114/Any> }'), 'look at me') || '{"about":"urn:ckp:s114-sole/kernel"}') FROM generate_series(1, 3) n \g /dev/null
+SELECT pg_temp.ok('what others propose does not hide what the workspace proposed', r->>'pending' = '5' AND r->'needsYou'->0->>'id' = pg_temp.r('pol')->>'proposal_iri' AND r->'needsYou'->1->>'id' = pg_temp.r('w2')->>'proposal_iri' AND r->'needsYou'->2->>'id' = pg_temp.r('f3')->>'proposal_iri', concat_ws(' ', r, pg_temp.r('f1')))
+  FROM (SELECT pg_temp.bot('x', 's114-sole', 'authority.mine')->'proposals' r) x;
+SELECT pg_temp.act('g'||n, 'local-max-s114-far_a', 's114-far', 'instance.retire', jsonb_build_object('id', pg_temp.r('f'||n)->>'proposal', 'reason', 'not needed')) FROM generate_series(1, 3) n \g /dev/null
+SELECT pg_temp.ok('one that was taken back is told to whoever was asked', count(*) = 1 AND min(subject) = 'event.kernel.s114-sole.proposal' AND min(body->>'state') = 'rejected' AND bool_and(body->'waitingFor' = '[]' AND NOT body ? 'vote' AND body->>'id' = pg_temp.r('f1')->>'proposal_iri'), concat_ws(' ', pg_temp.r('g1'), string_agg(body::text, ' '))) FROM told WHERE k = 'g1';
 BEGIN; SET TRANSACTION READ ONLY;
 SELECT set_config('ckp.requester', 'local-ida', true), set_config('ckp.project', 's114-sole', true) \g /dev/null
 SELECT ckp.recall_proposals('{}')->>'ok' = 'true' AND ckp.recall_proposals('{}')->'counts'->>'pending' = '2' AS reads \gset
 COMMIT;
 SELECT pg_temp.ok('it only looks', :'reads'::boolean AND ckp._only_looks('proposal.recall'), :'reads');
 SELECT pg_temp.ok('the person says no, with a reason', r->>'state' = 'rejected' AND p->>'reason' = 'less to click' AND p->>'stateReason' = 'I want to be asked' AND p->>'state' = 'rejected' AND p->'agreement'->'rejectedBy'->0->>'reason' = 'I want to be asked', concat_ws(' ', r, p))
-  FROM pg_temp.ida('no', 's114-sole', 'kernel.vote', pg_temp.vote('pol', 'reject', 'I want to be asked')) r CROSS JOIN LATERAL (SELECT pg_temp.bot('x', 's114-sole', 'proposal.recall', '{"state":"rejected"}')->'proposals'->0 p) x;
+  FROM pg_temp.ida('no', 's114-sole', 'kernel.vote', pg_temp.vote('pol', 'reject', 'I want to be asked')) r CROSS JOIN LATERAL (SELECT pg_temp.bot('x', 's114-sole', 'proposal.recall', jsonb_build_object('id', pg_temp.r('pol')->>'proposal_iri'))->'proposals'->0 p) x;
 SELECT pg_temp.ok('and that is told once', count(*) = 1 AND min(body->>'state') = 'rejected' AND bool_and(body->'vote' = '{"by":"person:local-ida","value":"reject","reason":"I want to be asked"}'), string_agg(body::text, ' ')) FROM told WHERE k = 'no';
 SELECT pg_temp.ok('no two messages of one kernel have the same number', count(*) = count(DISTINCT (subject, headers->>'Ck-Seq')), string_agg(headers->>'Ck-Seq', ' ')) FROM told;
 
@@ -214,8 +226,8 @@ SELECT pg_temp.load('strict', 'c:VoteShape sh:property <urn:s114/v> . <urn:s114/
 SELECT pg_temp.load('above', '<'||pg_temp.t('s114-sole', 'Cup')||'> rdfs:subClassOf <urn:s114/Thing> . '||pg_temp.shape('Thing', 'owner')) \g /dev/null
 SELECT pg_temp.ok('a module shows what its rules demand', r->>'state' = 'pending' AND r->'shows'->'about' = jsonb_build_object('kind', 'module', 'iri', pg_temp.m('garden'), 'label', 'Garden', 'new', true) AND r->'shows'->'rules'->>'addedCount' = '2' AND r->'shows'->'rules'->'added'->0->>'typeLabel' = 'Plant'
     AND r->'shows'->'rules'->>'removedCount' = '0', r::text) FROM pg_temp.bot('e1', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('garden')))) r;
-SELECT pg_temp.ok('one that adds to the law shows that first, then what holds for any type', a->0->>'law' = 'true' AND a->0->>'type' = pg_temp.c('Vote') AND a->0->>'path' = pg_temp.c('client') AND a->1->>'anyType' = 'true' AND NOT a->1 ? 'type' AND a->2->>'type' = 'urn:s114/Axe'
-    AND (r->'shows'->'records'->>'unmet')::int > 0, r::text) FROM (SELECT r, r->'shows'->'rules'->'added' a FROM pg_temp.bot('e2', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('strict')))) r) x;
+SELECT pg_temp.ok('one that adds to the law shows that first, then what holds for any type. A vote is never changed, so none is concerned', a->0->>'law' = 'true' AND a->0->>'type' = pg_temp.c('Vote') AND a->0->>'path' = pg_temp.c('client') AND a->1->>'anyType' = 'true' AND NOT a->1 ? 'type' AND a->2->>'type' = 'urn:s114/Axe'
+    AND r->'shows'->'records'->>'unmet' = r->'shows'->'records'->>'unmetBefore' AND r->'shows'->'records'->'examples' = '[]' AND EXISTS (SELECT 1 FROM ckp.instances i WHERE i.body->>'type' = pg_temp.c('Vote') AND NOT i.body ? pg_temp.c('client')), r::text) FROM (SELECT r, r->'shows'->'rules'->'added' a FROM pg_temp.bot('e2', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('strict')))) r) x;
 SELECT pg_temp.ok('a type that gets the rules of another one', a @> jsonb_build_array(jsonb_build_object('type', pg_temp.t('s114-sole', 'Cup'), 'typeLabel', 'Cup', 'inherits', 'urn:s114/Thing')) AND r->'shows'->'rules'->>'addedCount' = '2' AND (r->'shows'->'records'->>'count')::int = 4
     AND r->'shows'->'records'->>'unmet' = r->'shows'->'records'->>'count', r::text) FROM (SELECT r, r->'shows'->'rules'->'added' a FROM pg_temp.bot('e3', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('above')))) r) x;
 SELECT pg_temp.ida('e1 yes', 's114-sole', 'kernel.vote', pg_temp.vote('e1')) \g /dev/null
@@ -241,6 +253,9 @@ SELECT pg_temp.ok('both together: the cards know their names and that the conten
   FROM pg_temp.bot('g2', 's114-sole', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', jsonb_build_array(pg_temp.m('garden'), pg_temp.m('pots'))), 'their content is gone')) r;
 SELECT pg_temp.ida('g2 yes', 's114-sole', 'kernel.vote', pg_temp.vote('g2')) \g /dev/null
 SELECT pg_temp.ok('one yes, and it records again', r->>'state' = 'applied' AND jsonb_array_length(r->'applied'->'dropped') = 2 AND ckp._adopted_graphs('s114-sole') = '{}' AND pg_temp.make('s114-sole', 'Cup', '{"handle":"left"}')->>'ok' = 'true', concat_ws(' ', r, pg_temp.r('made'))) FROM pg_temp.r('g2 yes') r;
+SELECT pg_temp.ok('nobody declares its type any more: retired is only what instance.retire retired', r->>'ok' = 'false' AND r->>'code' = 'governed_record' AND r->>'hint' LIKE '%instance.retire%' AND pg_temp.is_(a.id) = a.body, r::text)
+  FROM (SELECT i.id, i.body FROM ckp.instances i WHERE i.body->>'type' = 'urn:s114/Pot') a CROSS JOIN jsonb_array_elements('[99999, null, "soon"]') e
+       CROSS JOIN LATERAL pg_temp.bot('x', 's114-sole', 'instance.update', jsonb_build_object('id', a.id, 'patch', jsonb_build_object(pg_temp.c('retiredAtEpoch'), e, pg_temp.c('reason'), '{"a":1}'::jsonb))) r;
 SELECT pg_temp.ok('a record of a type nobody declares any more can be retired, not changed', pg_temp.bot('y', 's114-sole', 'instance.update', jsonb_build_object('id', a.id, 'patch', '{"urn:s114/name":"Glass"}'::jsonb))->>'ok' = 'false' AND r->>'ok' = 'true' AND r->>'verified' = 'true'
     AND n->>'urn:s114/name' = 'Clay' AND n - ARRAY[pg_temp.c('retiredAtEpoch'), pg_temp.c('reason')] = a.body, concat_ws(' ', pg_temp.r('y'), r, n))
   FROM (SELECT i.id, i.body FROM ckp.instances i WHERE i.body->>'type' = 'urn:s114/Pot') a CROSS JOIN LATERAL pg_temp.away('x', 'local-ida-s114-sole_a', 's114-sole', a.id) r CROSS JOIN LATERAL pg_temp.is_(a.id) n;
@@ -261,4 +276,64 @@ SELECT pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('adopt_m
 SELECT pg_temp.load('tools', 'c:SignalShape sh:deactivated true ; sh:severity sh:Warning . <urn:s114/SawShape> sh:deactivated true .') \g /dev/null
 SELECT pg_temp.ok('nor one that learns it later, while its own rules are its own', pg_temp.r('x')->>'state' = 'applied' AND pg_temp.bot('y', 's114-bot', 'instance.create', jsonb_build_object('type', pg_temp.c('Signal')))->>'code' = 'shape_violation'
     AND pg_temp.bot('z', 's114-bot', 'instance.create', '{"type":"urn:s114/Saw"}')->>'ok' = 'true', concat_ws(' ', pg_temp.r('x'), pg_temp.r('y'), pg_temp.r('z')));
+-- nor by what follows from other statements
+CREATE FUNCTION pg_temp.signal() RETURNS text LANGUAGE sql AS $$ SELECT pg_temp.bot('sig', 's114-bot', 'instance.create', jsonb_build_object('type', pg_temp.c('Signal')))->>'code' $$;
+CREATE FUNCTION pg_temp.adopt(p_k text, p_kernel text, p_name text) RETURNS jsonb LANGUAGE sql AS $$ SELECT pg_temp.bot(p_k, p_kernel, 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m(p_name)))) $$;
+CREATE TEMP TABLE bad (k text, ttl text, says text);
+INSERT INTO bad VALUES
+  ('same',  '<urn:s114/x> owl:sameAs c:SignalShape ; sh:deactivated true .', '<urn:s114/x>|owl:sameAs ckp:SignalShape'),
+  ('back',  'c:SignalShape owl:sameAs <urn:s114/x> . <urn:s114/x> sh:deactivated true .', 'ckp:SignalShape owl:sameAs'),
+  ('sub',   '<urn:s114/p> rdfs:subPropertyOf sh:deactivated . c:SignalShape <urn:s114/p> true .', 'rdfs:subPropertyOf sh:deactivated'),
+  ('equal', '<urn:s114/p> owl:equivalentProperty sh:deactivated . c:SignalShape <urn:s114/p> true .', 'owl:equivalentProperty sh:deactivated'),
+  ('all',   'sh:NodeShape rdfs:subClassOf [ a owl:Restriction ; owl:onProperty sh:deactivated ; owl:hasValue true ] .', 'sh:NodeShape rdfs:subClassOf'),
+  ('list',  '<urn:s114/p> owl:propertyChainAxiom ( <urn:s114/q> sh:property ) .', 'sh:property'),
+  ('aim',   '<urn:s114/p> rdfs:subPropertyOf sh:targetClass . <urn:s114/S> a sh:NodeShape ; <urn:s114/p> c:Decision ; sh:property [ sh:path <urn:s114/never> ; sh:minCount 1 ] .', 'sh:targetClass'),
+  ('key',   'sh:path a owl:InverseFunctionalProperty .', 'sh:path is an owl:InverseFunctionalProperty'),
+  ('top',   'owl:Thing rdfs:subClassOf c:Signal .', 'owl:Thing rdfs:subClassOf'),
+  ('open',  'c:Signal c:sharedRecords true .', 'everybody may change the records of ckp:Signal'),
+  ('moves', 'c:Proposal c:allowsTransition [ c:fromState "applied" ; c:toState "pending" ] .', 'which state of ckp:Proposal leads where'),
+  ('ifp',   '<urn:s114/key> a owl:InverseFunctionalProperty .', 'urn:s114/key is an owl:InverseFunctionalProperty'),
+  ('ifps',  '<urn:s114/kind> rdfs:subPropertyOf <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> . <urn:s114/key> <urn:s114/kind> owl:InverseFunctionalProperty .', 'pgRDF#203');
+SELECT pg_temp.load(k, ttl) FROM bad \g /dev/null
+SELECT pg_temp.ok('no module says what the words mean: '||k, r->>'ok' = 'false' AND r->>'code' = 'law_weakened' AND r->>'hint' LIKE '%'||replace(replace(says, '<', ''), '>|', ' ')||'%', r::text) FROM bad CROSS JOIN LATERAL pg_temp.adopt('x', 's114-bot', k) r;
+SELECT pg_temp.load('plain', '<http://www.w3.org/ns/shacl#> a owl:Ontology . <'||pg_temp.m('plain')||'> a owl:Ontology ; owl:imports <http://www.w3.org/ns/shacl#> . rdfs:label a owl:AnnotationProperty ; rdfs:label "label" . sh:path a owl:ObjectProperty . <urn:s114/called> rdfs:subPropertyOf rdfs:label ; rdfs:range sh:NodeShape . '||pg_temp.shape('Lamp', 'light')) \g /dev/null
+SELECT pg_temp.ok('a plain declaration is no harm', pg_temp.adopt('x', 's114-bot', 'plain')->>'state' = 'applied' AND pg_temp.bot('y', 's114-bot', 'instance.create', '{"type":"urn:s114/Lamp"}')->>'code' = 'shape_violation' AND pg_temp.signal() = 'shape_violation', concat_ws(' ', pg_temp.r('x'), pg_temp.r('y')));
+SELECT pg_temp.ok('learned later it is left out: '||k, l > 0 AND pg_temp.signal() = 'shape_violation' AND pg_temp.bot('y', 's114-bot', 'decision.record', jsonb_build_object('topic', 's114-'||k, 'decision', 'It still can be decided.', 'reason', 'x'))->>'ok' = 'true'
+    AND NOT ckp._shared_type(pg_temp.c('Signal'), 's114-bot') AND ckp._state_map(pg_temp.c('Proposal'), pgrdf.graph_id('urn:ckp:s114-bot/shapes/composed')) IS NULL AND pg_temp.bot('z', 's114-bot', 'instance.create', '{"type":"urn:s114/Lamp"}')->>'code' = 'shape_violation', concat_ws(' ', pg_temp.r('sig'), pg_temp.r('y'), pg_temp.r('z')))
+  FROM bad CROSS JOIN LATERAL pg_temp.load('plain', ttl) l;
+SELECT pg_temp.load('twins', '<urn:s114/one> a owl:FunctionalProperty . <urn:s114/o> <urn:s114/one> <urn:s114/x>, c:SignalShape . <urn:s114/x> sh:deactivated true ; sh:severity sh:Warning .') \g /dev/null
+SELECT pg_temp.ok('a conclusion from names of its own is taken back', pg_temp.adopt('x', 's114-bot', 'twins')->>'state' = 'applied' AND pg_temp.signal() = 'shape_violation'
+    AND EXISTS (SELECT 1 FROM pgrdf.sparql('SELECT ?o WHERE { GRAPH <urn:ckp:s114-bot/shapes/composed> { <https://conceptkernel.org/ontology/v3.11/core#SignalShape> <http://www.w3.org/2002/07/owl#sameAs> ?o } }') j WHERE j->>'o' = 'urn:s114/x'), concat_ws(' ', pg_temp.r('x'), pg_temp.r('sig')));
+SELECT pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', jsonb_build_array(pg_temp.m('plain'), pg_temp.m('twins'))))) \g /dev/null
+
+-- what is applied is what is shown
+SELECT pg_temp.load(k, x) FROM (VALUES
+  ('owlkind', '<urn:s114/A> a owl:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'), ('rdfskind', '<urn:s114/B> a rdfs:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'),
+  ('common', '<urn:s114/Common> a sh:NodeShape ; sh:property [ sh:path <urn:s114/near> ; sh:node <urn:s114/Common> ] . <urn:s114/Desk> a owl:Class ; rdfs:label "Desk" . <urn:s114/DeskShape> a sh:NodeShape ; sh:targetClass <urn:s114/Desk> ; sh:node <urn:s114/Common> .'),
+  ('more', '<urn:s114/Common> sh:property [ sh:path <urn:s114/legs> ; sh:minCount 1 ] .'), ('base', '<urn:s114/Seat> a owl:Class ; rdfs:label "Seat" .'), ('twin', '<urn:s114/Stool> owl:equivalentClass <urn:s114/Seat> . '||pg_temp.shape('Stool', 'legs')),
+  ('alias', '<urn:s114/Chair> owl:sameAs <urn:s114/Seat> . '||pg_temp.shape('Chair', 'back')), ('open2', '<urn:s114/Seat> c:sharedRecords true .')) v(k, x) \g /dev/null
+SELECT pg_temp.ok('a shape that is its own target: only the kind the engine applies', a->'shows'->'rules'->>'addedCount' = '0' AND pg_temp.bot('x', 's114-bot', 'instance.create', '{"type":"urn:s114/A"}')->>'ok' = 'true'
+    AND b->'shows'->'rules'->>'addedCount' = '1' AND pg_temp.bot('x', 's114-bot', 'instance.create', '{"type":"urn:s114/B"}')->>'code' = 'shape_violation', concat_ws(' ', a, b, pg_temp.r('x'))) FROM pg_temp.adopt('oa', 's114-bot', 'owlkind') a CROSS JOIN pg_temp.adopt('ob', 's114-bot', 'rdfskind') b;
+SELECT pg_temp.adopt('x', 's114-bot', k) FROM unnest(ARRAY['common', 'base']) k \g /dev/null
+SELECT pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', 'urn:s114/'||k)) FROM unnest(ARRAY['Desk', 'Seat']) k \g /dev/null
+SELECT pg_temp.ok('more for a shape that others refer to by its name', r->>'state' = 'applied' AND r->'shows'->'records'->>'unmet' = '1' AND r->'shows'->'rules'->'added'->0 = '{"type":"urn:s114/Desk","typeLabel":"Desk","other":true}' AND pg_temp.bot('x', 's114-bot', 'instance.create', '{"type":"urn:s114/Desk"}')->>'code' = 'shape_violation',
+    concat_ws(' ', r, pg_temp.r('x'))) FROM pg_temp.adopt('om', 's114-bot', 'more') r;
+SELECT pg_temp.ok('everybody may change the records of a type: that is shown', r->'shows'->'rules'->'added' = '[{"type":"urn:s114/Seat","typeLabel":"Seat","shared":true}]' AND r->'shows'->'records'->>'count' = '1' AND r->'shows'->'records'->>'unmet' = '0', r::text) FROM pg_temp.adopt('os', 's114-bot', 'open2') r;
+SELECT pg_temp.ok('and it is so', ckp._shared_type('urn:s114/Seat', 's114-bot'));
+SELECT pg_temp.ok('a type that is the same as one with rules: '||k, r->>'state' = 'applied' AND r->'shows'->'records'->>'unmetBefore' = b AND r->'shows'->'records'->>'unmet' = '1' AND r->'shows'->'rules'->'added' @> row_ AND pg_temp.bot('x', 's114-bot', 'instance.create', '{"type":"urn:s114/Seat"}')->>'code' = 'shape_violation', concat_ws(' ', r, pg_temp.r('x')))
+  FROM (VALUES ('twin', '0', '[{"type":"urn:s114/Seat","inherits":"urn:s114/Stool"}]'::jsonb), ('alias', '1', '[{"type":"urn:s114/Seat","path":"urn:s114/back","minCount":1}]')) v(k, b, row_) CROSS JOIN LATERAL pg_temp.adopt('ot', 's114-bot', k) r;
+
+-- two types that disagree about a field they both have
+SELECT pg_temp.bot('t1', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-bot', 'Day'), 'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.f('on'), 'datatype', 'http://www.w3.org/2001/XMLSchema#date'))))) \g /dev/null
+SELECT pg_temp.load('feast', '<urn:s114/Feast> a owl:Class ; rdfs:subClassOf <'||pg_temp.t('s114-bot', 'Day')||'> .'), pg_temp.adopt('x', 's114-bot', 'feast') \g /dev/null
+SELECT pg_temp.make('s114-bot', 'Day', '{"on":"2026-12-30"}') \g /dev/null
+SELECT pg_temp.ok('a new type with another datatype concerns nobody', r->>'state' = 'applied' AND r->'shows'->'records' = '{"count":0,"unmet":0,"unmetBefore":0,"examples":[]}', r::text) FROM pg_temp.bot('t2', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class',
+  jsonb_build_object('class', pg_temp.t('s114-bot', 'Moment'), 'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.f('on'), 'datatype', 'http://www.w3.org/2001/XMLSchema#dateTime'))))) r;
+SELECT pg_temp.ok('and that is so: '||k, pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', k, pg_temp.f('on'), v))->>'ok' = ok, pg_temp.r('x')::text)
+  FROM (VALUES (pg_temp.t('s114-bot', 'Day'), '2026-12-31', 'true'), (pg_temp.t('s114-bot', 'Moment'), '2026-12-31T10:00:00Z', 'true'), (pg_temp.t('s114-bot', 'Moment'), '2026-12-31', 'false'),
+               ('urn:s114/Feast', '2026-12-31', 'true')) v(k, v, ok);
+SELECT pg_temp.ok('nobody is locked', r->'shows'->'records'->>'count' = '3' AND r->'shows'->'records'->>'unmet' = '0', r::text) FROM pg_temp.bot('t3', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Day'), 'path', pg_temp.f('note'), 'minCount', 0))) r;
+SELECT pg_temp.ok('a rule of a type holds for the types below it: their records are looked at too', r->'shows'->'records'->>'count' = '3' AND r->'shows'->'records'->>'unmet' = '3'
+    AND r->'shows'->'records'->'examples'->0->>'id' LIKE 'ckp://Feast#%', r::text) FROM pg_temp.bot('t4', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Day'), 'path', pg_temp.f('why'), 'minCount', 1))) r;
+SELECT pg_temp.ok('and that is so', pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', 'urn:s114/Feast', pg_temp.f('on'), '2026-12-31'))->>'code' = 'shape_violation', pg_temp.r('x')::text);
 SELECT pg_temp.ok('what was proved is still proved', count(*) > 0 AND bool_and(ckp.verify(i.id)), string_agg(i.id, ' ') FILTER (WHERE NOT ckp.verify(i.id))) FROM ckp.instances i WHERE i.body->>'type' = pg_temp.c('Proposal');

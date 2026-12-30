@@ -21,7 +21,7 @@ INSERT INTO ckp.affordance_registry (kernel, verb, in_topic, plane) VALUES
 ON CONFLICT (kernel, verb) DO NOTHING;
 
 INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
-  ('law_weakened',             '42501', 'a module adds rules. It does not switch off or weaken one of the law, which every kernel shares and which changes with a release of pgCK. The reply''s `hint` names the statement'),
+  ('law_weakened',             '42501', 'a module adds rules. It does not switch off or weaken one of the law, which every kernel shares and which changes with a release of pgCK, and it does not say what the words mean that rules are written in. The reply''s `hint` names the statement'),
   ('modules_missing',          '55000', 'the content of other modules of this kernel is gone too, and one of them is enough to keep it from recording anything. Name all of them: drop_module {adopts: [...]}'),
   ('rules_changed',            '55000', 'what the proposal would change is not what it was when it was proposed, so what was agreed on is not what would happen. Look at it and propose it again'),
   ('invalid_state',              '22023', 'there is no such state. decision.recall takes waiting, settled, replaced, rejected, withdrawn or all, proposal.recall pending, applied, rejected or all')
@@ -198,7 +198,7 @@ CREATE OR REPLACE FUNCTION ckp._body_to_ttl(p_body jsonb, p_subj text, p_shapes_
  LANGUAGE sql
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
-AS $function$ SELECT ckp._body_to_ttl(p_body, p_subj, p_shapes_graph, ckp._datatypes(p_shapes_graph)) $function$
+AS $function$ SELECT ckp._body_to_ttl(p_body, p_subj, p_shapes_graph, ckp._datatypes_of(ckp._datatypes(p_shapes_graph), p_body->>'type', p_shapes_graph)) $function$
 ;
 
 CREATE OR REPLACE FUNCTION ckp._datatypes(p_shapes_graph integer)
@@ -207,17 +207,48 @@ CREATE OR REPLACE FUNCTION ckp._datatypes(p_shapes_graph integer)
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-DECLARE v_dt jsonb := '{}'; j jsonb;
+DECLARE
+  v_iri text;
+  v_of  jsonb;
+  v_two text[];    -- the fields with more than one
+  v_by  jsonb := '{}';
 BEGIN
-  IF p_shapes_graph IS NULL THEN RETURN v_dt; END IF;
-  FOR j IN SELECT * FROM pgrdf.sparql(format($q$
+  IF p_shapes_graph IS NULL THEN RETURN '{"of": {}}'; END IF;
+  SELECT iri INTO v_iri FROM pgrdf._pgrdf_graphs WHERE graph_id = p_shapes_graph;
+  SELECT COALESCE(jsonb_object_agg(x.path, x.dt), '{}'), COALESCE(array_agg(x.path) FILTER (WHERE x.n > 1), '{}') INTO v_of, v_two
+    FROM (SELECT j->>'path' AS path, max(j->>'dt') AS dt, count(DISTINCT j->>'dt') AS n FROM pgrdf.sparql(format($q$
       PREFIX sh: <http://www.w3.org/ns/shacl#>
       SELECT ?path ?dt WHERE { GRAPH <%s> { ?s sh:property ?p . ?p sh:path ?path ; sh:datatype ?dt } }
-    $q$, (SELECT iri FROM pgrdf._pgrdf_graphs WHERE graph_id = p_shapes_graph)))
-  LOOP
-    v_dt := v_dt || jsonb_build_object(j->>'path', j->>'dt');
-  END LOOP;
-  RETURN v_dt;
+    $q$, v_iri)) j GROUP BY 1) x;
+  IF v_two <> '{}' THEN
+    SELECT COALESCE(jsonb_object_agg(y.path, y.types), '{}') INTO v_by FROM (SELECT x.path, jsonb_object_agg(x.kind, x.dt) AS types
+      FROM (SELECT j->>'path' AS path, k AS kind, max(j->>'dt') AS dt FROM pgrdf.sparql(format($q$
+        PREFIX sh: <http://www.w3.org/ns/shacl#>
+        SELECT ?s ?c ?path ?dt WHERE { GRAPH <%s> { ?s sh:property ?p . ?p sh:path ?path ; sh:datatype ?dt . OPTIONAL { ?s sh:targetClass ?c } } }
+      $q$, v_iri)) j CROSS JOIN LATERAL unnest(ARRAY[j->>'c', j->>'s']) k WHERE j->>'path' = ANY (v_two) AND k IS NOT NULL GROUP BY 1, 2) x GROUP BY 1) y;
+  END IF;
+  RETURN jsonb_build_object('of', v_of, 'by', v_by);
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._datatypes_of(p_datatypes jsonb, p_type text, p_shapes_graph integer)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_by    jsonb := COALESCE(p_datatypes->'by', '{}');
+  v_above text[];
+BEGIN
+  IF v_by = '{}' OR ckp._is_iri(p_type) IS NOT TRUE THEN RETURN COALESCE(p_datatypes->'of', '{}'); END IF;
+  SELECT COALESCE(array_agg(j->>'parent' ORDER BY j->>'parent'), '{}') INTO v_above FROM pgrdf.sparql(format($q$
+      PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+      SELECT DISTINCT ?parent WHERE { GRAPH <%s> { <%s> rdfs:subClassOf+ ?parent } FILTER(isIRI(?parent)) }
+    $q$, (SELECT iri FROM pgrdf._pgrdf_graphs WHERE graph_id = p_shapes_graph), p_type)) j;
+  RETURN (p_datatypes->'of') || (SELECT COALESCE(jsonb_object_agg(f.key, x.dt), '{}') FROM jsonb_each(v_by) f
+    CROSS JOIN LATERAL (SELECT COALESCE(f.value->>p_type, (SELECT f.value->>a FROM unnest(v_above) WITH ORDINALITY u(a, n) WHERE f.value ? a ORDER BY n LIMIT 1)) AS dt) x WHERE x.dt IS NOT NULL);
 END;
 $function$
 ;
@@ -352,7 +383,7 @@ END;
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp._weakening(p_graph bigint, p_law bigint)
+CREATE OR REPLACE FUNCTION ckp._weakening(p_graph bigint, p_law bigint, p_own bigint DEFAULT NULL)
  RETURNS TABLE(subject bigint, predicate bigint, object bigint)
  LANGUAGE sql
  STABLE SECURITY DEFINER
@@ -361,9 +392,71 @@ CREATE OR REPLACE FUNCTION ckp._weakening(p_graph bigint, p_law bigint)
 AS $function$
   SELECT q.subject_id, q.predicate_id, q.object_id FROM pgrdf._pgrdf_quads q
    WHERE q.graph_id = COALESCE(p_graph, -1) AND q.predicate_id = ANY (ARRAY(SELECT d.id FROM pgrdf._pgrdf_dictionary d
-         WHERE d.lexical_value IN ('http://www.w3.org/ns/shacl#deactivated', 'http://www.w3.org/ns/shacl#severity', 'http://www.w3.org/ns/shacl#ignoredProperties')))
+         WHERE d.lexical_value IN ('http://www.w3.org/ns/shacl#deactivated', 'http://www.w3.org/ns/shacl#severity', 'http://www.w3.org/ns/shacl#ignoredProperties',
+                                   'https://conceptkernel.org/ontology/v3.11/core#sharedRecords', 'https://conceptkernel.org/ontology/v3.11/core#allowsTransition')))
      AND EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1) AND l.subject_id = q.subject_id)
+     AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id IN (COALESCE(p_law, -1), COALESCE(p_own, -1)) AND l.subject_id = q.subject_id AND l.predicate_id = q.predicate_id AND l.object_id = q.object_id)
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._redefining(p_graph bigint, p_law bigint)
+ RETURNS TABLE(subject bigint, predicate bigint, object bigint)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+ SET join_collapse_limit TO 8
+ SET from_collapse_limit TO 8
+AS $function$
+  SELECT q.subject_id, q.predicate_id, q.object_id
+    FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+   WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
+     AND CASE
+       WHEN s.term_type = 1 AND s.lexical_value ~ '^http://www[.]w3[.]org/(ns/shacl|1999/02/22-rdf-syntax-ns|2000/01/rdf-schema|2002/07/owl)#.'
+         THEN p.lexical_value NOT IN ('http://www.w3.org/2000/01/rdf-schema#label', 'http://www.w3.org/2000/01/rdf-schema#comment', 'http://www.w3.org/2000/01/rdf-schema#seeAlso', 'http://www.w3.org/2000/01/rdf-schema#isDefinedBy')
+              AND NOT (p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND o.lexical_value IN ('http://www.w3.org/2002/07/owl#Class', 'http://www.w3.org/2002/07/owl#ObjectProperty', 'http://www.w3.org/2002/07/owl#DatatypeProperty',
+                       'http://www.w3.org/2002/07/owl#AnnotationProperty', 'http://www.w3.org/2002/07/owl#NamedIndividual', 'http://www.w3.org/2000/01/rdf-schema#Class', 'http://www.w3.org/2000/01/rdf-schema#Datatype', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#Property'))
+       WHEN o.term_type = 1 AND o.lexical_value = 'http://www.w3.org/2002/07/owl#InverseFunctionalProperty' THEN true
+       WHEN o.term_type = 1 AND o.lexical_value LIKE 'http://www.w3.org/ns/shacl#_%'
+         THEN p.lexical_value NOT LIKE 'http://www.w3.org/ns/shacl#%' AND p.lexical_value NOT IN ('http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'http://www.w3.org/2000/01/rdf-schema#domain', 'http://www.w3.org/2000/01/rdf-schema#range',
+                       'http://www.w3.org/2000/01/rdf-schema#subClassOf', 'http://www.w3.org/2000/01/rdf-schema#seeAlso', 'http://www.w3.org/2000/01/rdf-schema#isDefinedBy')
+       WHEN p.lexical_value = 'http://www.w3.org/2002/07/owl#sameAs'
+         THEN EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1) AND l.subject_id IN (q.subject_id, q.object_id))
+       ELSE false END
      AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1) AND l.subject_id = q.subject_id AND l.predicate_id = q.predicate_id AND l.object_id = q.object_id)
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._law_stays_on(p_graph bigint, p_law bigint, p_own bigint, p_concluded boolean)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  r      record;
+  v_what text;
+BEGIN
+  FOR r IN SELECT w.subject, w.predicate, w.object, s.lexical_value AS s, p.lexical_value AS p, o.lexical_value AS o, s.term_type AS st, o.term_type AS ot
+             FROM (SELECT * FROM ckp._weakening(p_graph, p_law, p_own) UNION SELECT * FROM ckp._redefining(p_graph, p_law) WHERE NOT p_concluded) w
+                  JOIN pgrdf._pgrdf_dictionary s ON s.id = w.subject JOIN pgrdf._pgrdf_dictionary p ON p.id = w.predicate JOIN pgrdf._pgrdf_dictionary o ON o.id = w.object LOOP
+    -- a value or a node without a name has no words here, so all that is said there goes, and the law and the kernel say their part again
+    v_what := format('%s <%s> %s', CASE WHEN r.st = 1 AND ckp._is_iri(r.s) THEN '<'||r.s||'>' ELSE '?s' END, r.p, CASE WHEN r.ot = 1 AND ckp._is_iri(r.o) THEN '<'||r.o||'>' ELSE '?o' END);
+    PERFORM ckp._unsaid(p_graph, v_what, v_what);
+    PERFORM pgrdf.put_quad(l.subject_id, l.predicate_id, l.object_id, p_graph) FROM pgrdf._pgrdf_quads l WHERE l.graph_id IN (p_law, COALESCE(p_own, -1)) AND l.predicate_id = r.predicate AND NOT l.is_inferred AND (l.subject_id = r.subject OR l.object_id = r.object);
+  END LOOP;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._short(p_iri text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE((SELECT n.short||substr(p_iri, length(n.iri) + 1) FROM (VALUES ('sh:', 'http://www.w3.org/ns/shacl#'), ('rdf:', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'), ('rdfs:', 'http://www.w3.org/2000/01/rdf-schema#'),
+           ('owl:', 'http://www.w3.org/2002/07/owl#'), ('ckp:', 'https://conceptkernel.org/ontology/v3.11/core#')) n(short, iri) WHERE starts_with(p_iri, n.iri)), p_iri)
 $function$
 ;
 
@@ -373,11 +466,18 @@ CREATE OR REPLACE FUNCTION ckp._weakens_law(p_iri text)
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-  SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'law_weakened', 'module', p_iri, 'shape', s.lexical_value,
-           'hint', format('%s says %s about %s. That is a rule of the law, which every kernel shares, and a module can not switch it off or weaken it. Take this statement out of the module, and give a type of your own the rules you need',
-                          p_iri, regexp_replace(p.lexical_value, '^.*#', 'sh:'), s.lexical_value))
-    FROM ckp._weakening(pgrdf.graph_id(p_iri), pgrdf.graph_id('urn:ckp:core')) w JOIN pgrdf._pgrdf_dictionary s ON s.id = w.subject JOIN pgrdf._pgrdf_dictionary p ON p.id = w.predicate
-   ORDER BY s.lexical_value, p.lexical_value LIMIT 1
+  SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'law_weakened', 'module', p_iri, 'shape', x.s,
+           'hint', CASE
+             WHEN x.p LIKE '%#sharedRecords' THEN format('%s says that everybody may change the records of %s. That is a type of the law, and only the law or the kernel itself says that of it. Take this statement out of the module', p_iri, ckp._short(x.s))
+             WHEN x.p LIKE '%#allowsTransition' THEN format('%s says which state of %s leads where. That is a type of the law, and only the law or the kernel itself says that of it. Take this statement out of the module', p_iri, ckp._short(x.s))
+             WHEN x.kind = 1 THEN format('%s says %s about %s. That is a rule of the law, which every kernel shares, and a module can not switch it off or weaken it. Take this statement out of the module, and give a type of your own the rules you need', p_iri, ckp._short(x.p), ckp._short(x.s))
+             WHEN x.o LIKE '%#InverseFunctionalProperty' THEN format('%s says that %s is an owl:InverseFunctionalProperty. The engine then takes everything that has this property for one and the same thing, whatever the value is (pgRDF#203). Take this statement out of the module until that is mended', p_iri, ckp._short(x.s))
+             ELSE format('%s says: %s %s %s. All rules are written in these words or belong to the law, and with a statement about them a module could change every rule. Take it out of the module, and use a name of your own', p_iri, ckp._short(x.s), ckp._short(x.p), ckp._short(x.o)) END)
+    FROM (SELECT w.kind, CASE WHEN s.term_type = 1 THEN s.lexical_value ELSE '[]' END AS s, p.lexical_value AS p, CASE WHEN o.term_type = 2 THEN '[]' ELSE left(o.lexical_value, 200) END AS o
+            FROM (SELECT 1 AS kind, w.* FROM ckp._weakening(pgrdf.graph_id(p_iri), pgrdf.graph_id('urn:ckp:core')) w
+                  UNION ALL SELECT 2, w.* FROM ckp._redefining(pgrdf.graph_id(p_iri), pgrdf.graph_id('urn:ckp:core')) w) w
+                 JOIN pgrdf._pgrdf_dictionary s ON s.id = w.subject JOIN pgrdf._pgrdf_dictionary p ON p.id = w.predicate JOIN pgrdf._pgrdf_dictionary o ON o.id = w.object) x
+   ORDER BY x.kind, x.s = '[]', x.s, x.p, x.o LIMIT 1
 $function$
 ;
 
@@ -400,7 +500,6 @@ DECLARE
   v_mods text[];   -- the modules that belong to it
   v_ids  text[];   -- and the adoption that counts for each
   v_from text;     -- what the parts say
-  v_off  record;
 BEGIN
   -- 0.4.79 -- CORE-ONLY IS A REAL STATE. Composition is the act of unioning a
   -- kernel's own graph and its sealed Adoptions INTO core. With no kernel there
@@ -517,14 +616,11 @@ BEGIN
   END LOOP;
   -- 0.6.3 — THE LAW STAYS ON. A module could switch off a rule of it, or make it a warning, and one
   -- that was adopted could learn to do so later. Whoever says that about a shape of the law, it stays out.
-  FOR v_off IN SELECT DISTINCT s.id AS s, p.id AS p, s.lexical_value AS shape, p.lexical_value AS word FROM ckp._weakening(v_comp, v_core) w
-                 JOIN pgrdf._pgrdf_dictionary s ON s.id = w.subject JOIN pgrdf._pgrdf_dictionary p ON p.id = w.predicate LOOP
-    PERFORM ckp._unsaid(v_comp, format('<%s> <%s> ?o', v_off.shape, v_off.word), format('<%s> <%s> ?o', v_off.shape, v_off.word));
-    PERFORM pgrdf.put_quad(l.subject_id, l.predicate_id, l.object_id, v_comp) FROM pgrdf._pgrdf_quads l WHERE l.graph_id = v_core AND l.subject_id = v_off.s AND l.predicate_id = v_off.p;
-  END LOOP;
+  PERFORM ckp._law_stays_on(v_comp, v_core, v_kernel, false);
   -- Entailment is per-graph and pgrdf.validate does not entail, so the closure
   -- is computed HERE, once, rather than depended on at validate time.
   PERFORM pgrdf.materialize(v_comp);
+  PERFORM ckp._law_stays_on(v_comp, v_core, v_kernel, true);
   -- What the parts said BEFORE they were copied. If one of them grew meanwhile, this is no longer
   -- true, and the next call joins them again.
   INSERT INTO ckp.composed AS c (project, made_of) VALUES (v_key, v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]))
@@ -1163,14 +1259,15 @@ AS $function$
            CASE WHEN p.lexical_value LIKE 'http://www.w3.org/ns/shacl#%' THEN substr(p.lexical_value, 28)
                 ELSE regexp_replace(p.lexical_value, '^.*[#]', ':') END AS p
       FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
-     WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
-       AND (p.lexical_value LIKE 'http://www.w3.org/ns/shacl#%' OR p.lexical_value IN ('http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-            'http://www.w3.org/1999/02/22-rdf-syntax-ns#first', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#rest', 'http://www.w3.org/2000/01/rdf-schema#label'))
+     WHERE q.graph_id = COALESCE(p_graph, -1)
+       AND (p.lexical_value LIKE 'http://www.w3.org/ns/shacl#%'
+            OR (p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND o.lexical_value IN ('http://www.w3.org/ns/shacl#NodeShape', 'http://www.w3.org/2000/01/rdf-schema#Class'))
+            OR (NOT q.is_inferred AND p.lexical_value IN ('http://www.w3.org/1999/02/22-rdf-syntax-ns#first', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#rest', 'http://www.w3.org/2000/01/rdf-schema#label')))
   ), off AS MATERIALIZED (SELECT s FROM q WHERE p = 'deactivated' AND ov = 'true'
   ), aim AS MATERIALIZED (             -- which shape judges which type
     SELECT q.s, q.ov AS kind FROM q WHERE q.p = 'targetClass' AND q.ot = 1 AND q.s NOT IN (SELECT s FROM off)
     UNION SELECT b.s, d.lexical_value FROM (SELECT q.s FROM q WHERE q.p = ':type' GROUP BY q.s HAVING bool_or(q.ov = 'http://www.w3.org/ns/shacl#NodeShape')
-             AND bool_or(q.ov IN ('http://www.w3.org/2000/01/rdf-schema#Class', 'http://www.w3.org/2002/07/owl#Class'))) b JOIN pgrdf._pgrdf_dictionary d ON d.id = b.s
+             AND bool_or(q.ov = 'http://www.w3.org/2000/01/rdf-schema#Class')) b JOIN pgrdf._pgrdf_dictionary d ON d.id = b.s
      WHERE d.term_type = 1 AND b.s NOT IN (SELECT s FROM off)
     UNION SELECT q.s, NULL FROM q WHERE q.p IN ('targetSubjectsOf', 'targetObjectsOf', 'targetNode', 'target') AND q.s NOT IN (SELECT s FROM off)
   ), part AS MATERIALIZED (            -- the fields of it, and with ps = NULL the type as a whole
@@ -1191,9 +1288,14 @@ AS $function$
                   OR (q.p = 'path' AND q.ot <> 1) END AS more
       FROM part x JOIN q ON q.s = COALESCE(x.ps, x.ns) AND q.p NOT LIKE ':%' AND q.p <> 'deactivated'
   ), deep AS (                         -- what stands under a statement that no row can say
-    SELECT s.ns, s.ps, s.o AS node, s.p||' '||CASE WHEN s.ot = 2 THEN '' ELSE s.ov END AS said, 1 AS n, s.ot FROM say s WHERE s.more
-    UNION ALL SELECT d.ns, d.ps, q.o, q.p||' '||CASE WHEN q.ot = 2 THEN '' ELSE q.ov END, d.n + 1, q.ot FROM deep d JOIN q ON q.s = d.node AND d.ot = 2 WHERE d.n < 40
-  ), marks AS MATERIALIZED (SELECT d.ns, COALESCE(d.ps, 0) AS pk, string_agg(d.said, E'\n' ORDER BY d.n, d.said) AS said FROM deep d GROUP BY d.ns, d.ps
+    SELECT s.ns, s.ps, s.o AS node, s.p||' '||CASE WHEN s.ot = 2 THEN '' ELSE s.ov END AS said, 1 AS n, s.ot, s.p IN ('node', 'property', 'not', 'qualifiedValueShape') AS ref FROM say s WHERE s.more
+    UNION ALL SELECT d.ns, d.ps, q.o, q.p||' '||CASE WHEN q.ot = 2 THEN '' ELSE q.ov END, d.n + 1, q.ot, q.p IN ('node', 'property', 'not', 'qualifiedValueShape', ':first') FROM deep d JOIN q ON q.s = d.node AND d.ot = 2 WHERE d.n < 40
+  ), reach AS (                        -- a shape that is meant by its name, and every other one it means. Each once, they can go in a circle
+    SELECT d.node AS root, d.node FROM deep d WHERE d.ot = 1 AND d.ref
+    UNION SELECT r.root, q.o FROM reach r JOIN q ON q.s = r.node AND (q.ot = 2 OR (q.ot = 1 AND q.p IN ('node', 'property', 'not', 'qualifiedValueShape', ':first')))
+  ), named AS MATERIALIZED (SELECT x.root, string_agg(x.said, E'\n' ORDER BY x.said) AS said FROM (SELECT DISTINCT r.root, q.p||' '||CASE WHEN q.ot = 2 THEN '' ELSE q.ov END AS said
+      FROM reach r JOIN q ON q.s = r.node AND (q.p NOT LIKE ':%' OR q.p = ':first')) x GROUP BY x.root
+  ), marks AS MATERIALIZED (SELECT d.ns, COALESCE(d.ps, 0) AS pk, string_agg(d.said||COALESCE(E'\n'||n.said, ''), E'\n' ORDER BY d.n, d.said, n.said) AS said FROM deep d LEFT JOIN named n ON n.root = d.node AND d.ref AND d.ot = 1 GROUP BY d.ns, d.ps
   ), whom AS MATERIALIZED (            -- a rule for any type says otherwise which records it is for
     SELECT q.s, string_agg(q.p||' '||q.ov, ' ' ORDER BY q.p, q.ov) AS said FROM q WHERE q.p IN ('targetSubjectsOf', 'targetObjectsOf', 'targetNode') GROUP BY q.s
   ), each AS MATERIALIZED (            -- with the field and the severity of the part it is about
@@ -1232,6 +1334,12 @@ AS $function$
            WHERE q.graph_id = COALESCE(p_graph, -1) AND p.lexical_value = 'http://www.w3.org/2000/01/rdf-schema#subClassOf' AND q.subject_id <> q.object_id) e
          JOIN pgrdf._pgrdf_dictionary c ON c.id = e.subject_id AND c.term_type = 1 JOIN pgrdf._pgrdf_dictionary a ON a.id = e.object_id
    WHERE a.lexical_value IN (SELECT aim.kind FROM aim WHERE aim.kind IS NOT NULL)
+  UNION ALL
+  SELECT t.lexical_value, NULL, 'shared', jsonb_strip_nulls(jsonb_build_object('type', t.lexical_value, 'typeLabel', (SELECT n.of FROM names n)->>t.lexical_value,
+           'law', CASE WHEN t.lexical_value LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN true END, 'shared', true)), ''
+    FROM (SELECT DISTINCT q.subject_id FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+           WHERE q.graph_id = COALESCE(p_graph, -1) AND p.lexical_value = 'https://conceptkernel.org/ontology/v3.11/core#sharedRecords' AND o.lexical_value = 'true') e
+         JOIN pgrdf._pgrdf_dictionary t ON t.id = e.subject_id AND t.term_type = 1
 $function$
 ;
 
@@ -1289,16 +1397,25 @@ DECLARE
   v_kinds text[] := ckp._types_in(p_graph);
   v_other text;
   v_graph bigint;
+  v_refs  bigint[] := ARRAY(SELECT d.id FROM pgrdf._pgrdf_dictionary d WHERE d.lexical_value IN ('http://www.w3.org/ns/shacl#node', 'http://www.w3.org/ns/shacl#property', 'http://www.w3.org/ns/shacl#not',
+                            'http://www.w3.org/ns/shacl#qualifiedValueShape', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#first'));
 BEGIN
-  SELECT v_kinds || COALESCE(array_agg(DISTINCT CASE WHEN p.lexical_value LIKE '%#subClassOf' THEN s.lexical_value ELSE '*' END), '{}') INTO v_kinds
-    FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id
-   WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred AND p.lexical_value IN ('http://www.w3.org/2000/01/rdf-schema#subClassOf',
-         'http://www.w3.org/ns/shacl#targetSubjectsOf', 'http://www.w3.org/ns/shacl#targetObjectsOf', 'http://www.w3.org/ns/shacl#targetNode', 'http://www.w3.org/ns/shacl#target');
+  SELECT v_kinds || COALESCE(array_agg(DISTINCT k), '{}') INTO v_kinds
+    FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+         CROSS JOIN LATERAL unnest(CASE WHEN p.lexical_value ~ '#(subClassOf|intersectionOf|sharedRecords|allowsTransition)$' THEN ARRAY[s.lexical_value] WHEN p.lexical_value LIKE '%#equivalentClass' THEN ARRAY[s.lexical_value, o.lexical_value] ELSE ARRAY['*'] END) k
+   WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
+     AND (p.lexical_value ~ '^http://www[.]w3[.]org/ns/shacl#target(SubjectsOf|ObjectsOf|Node)?$' OR p.lexical_value ~ '^https://conceptkernel[.]org/ontology/v3[.]11/core#(sharedRecords|allowsTransition)$'
+          -- everything of rdfs: and owl: that more can follow from
+          OR (p.lexical_value ~ '^http://www[.]w3[.]org/(2000/01/rdf-schema|2002/07/owl)#.'
+              AND p.lexical_value !~ '#(label|comment|seeAlso|isDefinedBy|domain|range|versionInfo|versionIRI|imports|priorVersion|backwardCompatibleWith|incompatibleWith|deprecated|disjointWith|differentFrom|members|distinctMembers)$')
+          OR (p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND o.lexical_value LIKE 'http://www.w3.org/2002/07/owl#_%'
+              AND o.lexical_value !~ '#(Class|ObjectProperty|DatatypeProperty|AnnotationProperty|OntologyProperty|NamedIndividual|Ontology|Restriction|AllDisjointClasses|AllDisjointProperties|AllDifferent)$'));
   FOREACH v_other IN ARRAY p_others LOOP
     EXIT WHEN '*' = ANY (v_kinds);
     v_graph := COALESCE(pgrdf.graph_id(v_other), -1);
     IF EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
-                  AND q.subject_id IN (SELECT x.subject_id FROM pgrdf._pgrdf_quads x WHERE x.graph_id = v_graph)) THEN v_kinds := v_kinds || '*'::text; END IF;
+                  AND q.subject_id IN (SELECT x.subject_id FROM pgrdf._pgrdf_quads x WHERE x.graph_id = v_graph
+                                       UNION ALL SELECT x.object_id FROM pgrdf._pgrdf_quads x WHERE x.graph_id = v_graph AND x.predicate_id = ANY (v_refs))) THEN v_kinds := v_kinds || '*'::text; END IF;
   END LOOP;
   RETURN v_kinds;
 END;
@@ -1361,6 +1478,7 @@ CREATE OR REPLACE FUNCTION ckp._unmet(p_ids text[], p_project text, p_shapes int
 AS $function$
 DECLARE
   v_dt    jsonb;
+  v_dts   jsonb := '{}';    -- the same for each type
   v_ttl   text[] := '{}';
   v_no    text[] := '{}';
   v_above jsonb := '{}';    -- what each type inherits from, NULL for a type nobody declares
@@ -1370,10 +1488,11 @@ BEGIN
   v_dt := ckp._datatypes(p_shapes);
   FOR r IN SELECT i.id, i.body, i.body->>'type' AS kind, 'urn:ckp:try:'||x.n AS name FROM unnest(p_ids) WITH ORDINALITY x(id, n) JOIN ckp.instances i ON i.id = x.id ORDER BY x.n LOOP
     IF NOT v_above ? r.kind THEN
-      v_above := v_above || jsonb_build_object(r.kind, CASE WHEN ckp._type_admitted(r.kind, p_project, p_shapes) THEN ckp._parent_closure_ttl(r.kind, '@', p_shapes) END); END IF;
+      v_above := v_above || jsonb_build_object(r.kind, CASE WHEN ckp._type_admitted(r.kind, p_project, p_shapes) THEN ckp._parent_closure_ttl(r.kind, '@', p_shapes) END);
+      v_dts := v_dts || jsonb_build_object(r.kind, ckp._datatypes_of(v_dt, r.kind, p_shapes)); END IF;
     IF v_above->>r.kind IS NULL THEN v_no := v_no || r.id; CONTINUE; END IF;
     BEGIN
-      v_ttl := v_ttl || (ckp._body_to_ttl(ckp._as_judged(r.body, p_project), r.name, p_shapes, v_dt) || replace(v_above->>r.kind, '<@>', '<'||r.name||'>'));
+      v_ttl := v_ttl || (ckp._body_to_ttl(ckp._as_judged(r.body, p_project), r.name, p_shapes, v_dts->r.kind) || replace(v_above->>r.kind, '<@>', '<'||r.name||'>'));
     EXCEPTION WHEN OTHERS THEN v_no := v_no || r.id;   -- a name in it is no IRI, so it could not be recorded today either
     END;
   END LOOP;
@@ -1421,6 +1540,20 @@ AS $function$
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp._concerned(p_project text, p_kinds text[])
+ RETURNS TABLE(id text, kind text, ts_created timestamptz)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  SELECT i.id, i.body->>'type', i.ts_created FROM ckp.instances i
+   WHERE ('*' = ANY (p_kinds) OR i.body->>'type' = ANY (p_kinds)) AND NOT i.body ? 'https://conceptkernel.org/ontology/v3.11/core#retiredAtEpoch'
+     AND i.body->>'type' <> ALL (ARRAY(SELECT 'https://conceptkernel.org/ontology/v3.11/core#'||w FROM unnest(ARRAY['Vote', 'Proposal', 'Epoch', 'Materialization', 'FailedMaterialization', 'Adoption', 'Supersession']) w))
+     AND ckp._record_kernel(i.body) = p_project
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._look_before(p_prop jsonb, p_project text)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1463,11 +1596,11 @@ BEGIN
     v_kinds := ARRAY[COALESCE(v_detail->>'class', v_detail->>'targetClass', p_prop->>(C||'about'))];
   END IF;
   v_kinds := ckp._and_below(v_kinds, v_comp);
+  -- the newest 200, and of every type some
   SELECT COALESCE(array_agg(x.id ORDER BY x.ts_created DESC, x.id DESC), '{}') INTO v_ids
-    FROM (SELECT i.id, i.ts_created FROM ckp.instances i WHERE ('*' = ANY (v_kinds) OR i.body->>'type' = ANY (v_kinds)) AND NOT i.body ? (C||'retiredAtEpoch') AND ckp._record_kernel(i.body) = p_project ORDER BY i.ts_created DESC, i.id DESC LIMIT 200) x;
+    FROM (SELECT y.id, y.ts_created FROM (SELECT c.id, c.ts_created, row_number() OVER (PARTITION BY c.kind ORDER BY c.ts_created DESC, c.id DESC) AS n FROM ckp._concerned(p_project, v_kinds) c) y ORDER BY y.n, y.ts_created DESC, y.id DESC LIMIT 200) x;
   RETURN v_look || jsonb_build_object('book', ckp._book(v_comp), 'had', to_jsonb(ckp._types_in(v_comp)), 'ids', to_jsonb(v_ids), 'unmet', to_jsonb(ckp._unmet(v_ids, p_project, v_comp::int)),
-    'counts', CASE WHEN cardinality(v_ids) = 0 THEN '{}' ELSE (SELECT jsonb_object_agg(n.kind, n.n) FROM (SELECT i.body->>'type' AS kind, count(*) AS n FROM ckp.instances i
-      WHERE ('*' = ANY (v_kinds) OR i.body->>'type' = ANY (v_kinds)) AND NOT i.body ? (C||'retiredAtEpoch') AND ckp._record_kernel(i.body) = p_project GROUP BY 1) n) END);
+    'counts', CASE WHEN cardinality(v_ids) = 0 THEN '{}' ELSE (SELECT jsonb_object_agg(n.kind, n.n) FROM (SELECT c.kind, count(*) AS n FROM ckp._concerned(p_project, v_kinds) c GROUP BY 1) n) END);
 END;
 $function$
 ;
@@ -1535,8 +1668,7 @@ BEGIN
   ELSE
     v_change := ckp._book_change(p_was->'book', ckp._book(v_comp), ARRAY(SELECT jsonb_array_elements_text(p_was->'had')), v_has);
   END IF;
-  v_kinds := ckp._and_below(ARRAY(SELECT jsonb_array_elements_text(v_change->'kinds') UNION SELECT jsonb_array_elements_text(p_was->'had') EXCEPT SELECT unnest(v_has)), v_comp);
-  v_kinds := v_kinds || ARRAY(SELECT jsonb_array_elements_text(v_change->'kinds'));
+  v_kinds := ckp._and_below(ARRAY(SELECT jsonb_array_elements_text(v_change->'kinds') UNION (SELECT jsonb_array_elements_text(p_was->'had') EXCEPT SELECT unnest(v_has))), v_comp);
   SELECT COALESCE(sum(n.value::bigint), 0) INTO v_count FROM jsonb_each_text(p_was->'counts') n WHERE '*' = ANY (v_kinds) OR n.key = ANY (v_kinds);
   SELECT COALESCE(array_agg(x.id ORDER BY x.n), '{}') INTO v_ids FROM jsonb_array_elements_text(p_was->'ids') WITH ORDINALITY x(id, n) JOIN ckp.instances i ON i.id = x.id WHERE '*' = ANY (v_kinds) OR i.body->>'type' = ANY (v_kinds);
   v_no := ckp._unmet(v_ids, p_project, v_comp);
@@ -1778,9 +1910,11 @@ CREATE OR REPLACE FUNCTION ckp._proposals_waiting(p_project text)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
   WITH w AS MATERIALIZED (SELECT o.iri, o.nth, ckp._proposal_line(o.iri) AS line FROM ckp._proposals_of(p_project, 'pending') o),
-       y AS (SELECT * FROM w WHERE line->'agreement'->'waitingFor' ?| ARRAY['person', 'named-person', 'owner', 'own-bot'] ORDER BY nth DESC LIMIT 3)
+       v AS MATERIALIZED (SELECT w.*, NOT EXISTS (SELECT 1 FROM ckp.instances i CROSS JOIN LATERAL ckp._voice(i.body->>'https://conceptkernel.org/ontology/v3.11/core#createdBy', p_project) s
+                             WHERE i.body->>'@id' = w.iri AND s.role IN ('own-bot', 'person')) AS theirs FROM w WHERE line->'agreement'->'waitingFor' ?| ARRAY['person', 'named-person', 'owner', 'own-bot']),
+       y AS (SELECT * FROM v ORDER BY theirs, nth DESC LIMIT 3)
   SELECT jsonb_build_object('pending', (SELECT count(*) FROM w), 'needsYou', COALESCE((SELECT jsonb_agg(jsonb_strip_nulls(y.line - 'agreement' - 'kernel' - 'state' || jsonb_build_object(
-           'reason', (SELECT s.reason FROM ckp._said(y.iri) s ORDER BY s.nth LIMIT 1), 'waitingFor', y.line->'agreement'->'waitingFor')) ORDER BY y.nth DESC) FROM y), '[]'))
+           'reason', (SELECT s.reason FROM ckp._said(y.iri) s ORDER BY s.nth LIMIT 1), 'waitingFor', y.line->'agreement'->'waitingFor')) ORDER BY y.theirs, y.nth DESC) FROM y), '[]'))
 $function$
 ;
 
@@ -2613,6 +2747,26 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp._shared_type(p_type text, p_project text)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE v_g text;
+BEGIN
+  IF p_type IS NULL OR p_type !~ '^[A-Za-z][A-Za-z0-9+.-]*:[A-Za-z0-9+.:#/_-]+$' THEN RETURN false; END IF;
+  -- 0.6.3: a type of the law is opened by the law or by the kernel itself, not by a module
+  FOR v_g IN SELECT 'urn:ckp:core' UNION SELECT 'urn:ckp:'||p_project||'/kernel/ck' UNION SELECT u FROM unnest(ckp._adopted_graphs(p_project)) u WHERE p_type NOT LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' LOOP
+    IF (SELECT COALESCE(j->>'_ask', j->>'boolean') FROM pgrdf.sparql(format(
+          'PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#> ASK WHERE { GRAPH <%s> { <%s> ckp:sharedRecords true } }',
+          v_g, p_type)) j LIMIT 1) = 'true' THEN RETURN true; END IF;
+  END LOOP;
+  RETURN false;
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.propose_change(p_kernel_urn text, p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -2955,11 +3109,12 @@ BEGIN
       -- it stays in the memory it belongs to, wherever it was withdrawn from
       PERFORM set_config('ckp.project', v_kernel, true);
     END IF;
-    PERFORM set_config('ckp.unjudged', '', true);
+    PERFORM set_config('ckp.unjudged', '', true), set_config('ckp.retiring', 'on', true);
     PERFORM ckp.seal(v_id, v_body);
-    PERFORM set_config('ckp.governed_act', '', true);
+    PERFORM set_config('ckp.governed_act', '', true), set_config('ckp.retiring', '', true);
     PERFORM set_config('ckp.project', v_proj, true);
     IF v_type = C||'Decision' THEN PERFORM ckp._tell_workspaces(v_body->>'@id'); END IF;
+    IF v_type = C||'Proposal' AND v_was = 'pending' THEN PERFORM ckp._tell_proposal(v_body->>'@id'); END IF;   -- 0.6.3: whoever was asked is not asked any more
   END;
   RETURN jsonb_build_object('ok', true, 'id', v_id,
     'retiredAtEpoch', v_epoch,
@@ -3200,7 +3355,10 @@ BEGIN
     -- it does not fit: they could not be changed, and not even be put away. A retirement says nothing
     -- new about the record, so nothing has to be judged. It keeps what was stamped when it was.
     SELECT i.body INTO v_before FROM ckp.instances i WHERE i.id = p_instance_id AND i.body->>'type' = v_type;
-    v_ends := ckp._only_retires(v_before, p_body);
+    IF v_type NOT LIKE N||'%' AND current_setting('ckp.retiring', true) IS DISTINCT FROM 'on' AND p_body->(N||'retiredAtEpoch') IS DISTINCT FROM v_before->(N||'retiredAtEpoch') THEN
+      PERFORM ckp._refuse_seal(jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record', 'id', p_instance_id,
+        'hint', 'a record is retired with instance.retire {id, reason}. When that was is said by the door')); END IF;
+    v_ends := current_setting('ckp.retiring', true) = 'on' AND ckp._only_retires(v_before, p_body);
     v_fits := ckp._type_admitted(v_type, v_project, v_comp);
     IF NOT v_fits AND NOT v_ends THEN
       RAISE EXCEPTION 'ckp.seal: type % is not admitted — no shape targets it and it is declared by no class in the composed surface (undeclared types cannot seal; SHACL would validate them vacuously)', COALESCE(v_type, '<null>');
@@ -3259,7 +3417,8 @@ BEGIN
              COALESCE(jsonb_agg(r) FILTER (WHERE r->>'resultSeverity' IN ('sh:Warning','sh:Info')), '[]'::jsonb)
         INTO v_viol, v_warn
         FROM jsonb_array_elements(COALESCE(v_report->'violations', '[]'::jsonb)) r;
-      IF jsonb_array_length(v_viol) > 0 AND v_ends THEN v_fits := false;
+      -- a rule about the reason itself still holds, so the record as it was has to be what does not fit
+      IF jsonb_array_length(v_viol) > 0 AND v_ends AND ckp._unmet(ARRAY[p_instance_id], v_project, v_comp) <> '{}' THEN v_fits := false;
       ELSIF jsonb_array_length(v_viol) > 0 THEN
         RAISE EXCEPTION 'ckp.seal: payload fails the composed shape gate: %',
           COALESCE(ckp._report_summary(jsonb_build_object('conforms','false','violations',v_viol)), v_viol::text)
@@ -3526,6 +3685,7 @@ DECLARE a record;
 BEGIN
   IF to_regclass('ckp.adoption_pins') IS NULL THEN RETURN; END IF;   -- ckp.boot() has not run yet
   ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS rules JSONB;
+  UPDATE ckp.composed SET made_of = '';   -- what the kernels are judged by is joined again, by the rules of this version
   FOR a IN SELECT p.adoption, p.structural_digest AS was, pgrdf.graph_id(p.graph_iri) AS graph FROM ckp.adoption_pins p WHERE p.rules IS NULL AND p.adoption IS NOT NULL LOOP
     CONTINUE WHEN a.graph IS NULL OR a.was IS DISTINCT FROM ckp._structural_digest(a.graph);
     UPDATE ckp.adoption_pins p SET rules = ckp._book(a.graph) WHERE p.adoption = a.adoption;
