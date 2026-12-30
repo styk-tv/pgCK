@@ -20,8 +20,9 @@ All notable changes to `pgCK` are logged here.
   removal, and in `replaces` for a module that another one takes the place of, it names the types this kernel would no
   longer have and how many records it has of each. For an update, `changes` names the types that come and go. `law` marks a
   type of the law, and `anyType` a module with rules that do not go by the type of a record.
-- What removes a module is not judged by it. A module whose graph is gone, or one with a rule for votes or proposals that
-  nobody meets, could otherwise keep itself in force.
+- What only removes a module is judged by the law and the kernel's own rules, not by any module. A module whose graph is
+  gone, or one with a rule for votes or proposals that nobody meets, could otherwise keep itself in force, or two of them
+  each other.
 - When a workspace changes rules that others have adopted, each of them gets a message, and `changedModules` in
   `authority.mine` and `surface.check` names what is no longer as it was adopted.
 

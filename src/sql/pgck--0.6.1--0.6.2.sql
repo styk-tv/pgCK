@@ -298,7 +298,7 @@ BEGIN
   PERFORM ckp._store_first();
   -- Made once, and again when a part or the result says something else than it did then.
   SELECT COALESCE(array_agg(m.module ORDER BY m.place), '{}'), COALESCE(array_agg(m.adoption ORDER BY m.place), '{}') INTO v_mods, v_ids
-    FROM ckp._modules(p_project) m WHERE m.module IS DISTINCT FROM p_exclude;
+    FROM ckp._modules(p_project) m WHERE p_exclude IS NULL OR (p_exclude <> '*' AND m.module <> p_exclude);   -- '*': the law and the kernel's own rules only
   v_kernel := pgrdf.graph_id(format('urn:ckp:%s/kernel/ck', p_project));
   -- 0.6.1 — a kernel with no rules of its own and no module is judged by the law, and a question
   -- about it makes no graph. It made two, and the name was in the list of kernels from then on.
@@ -974,6 +974,7 @@ DECLARE
   v_old  text;
   v_iri  text;
 BEGIN
+  IF current_setting('ckp.removing', true) = 'on' THEN RETURN '*'; END IF;   -- what ckp._enact writes while it does that
   IF p_body->>'type' = C||'Supersession' THEN
     v_old := p_body->>(C||'supersedes');
   ELSIF p_body->>'type' IN (C||'Proposal', C||'Vote') THEN
@@ -987,7 +988,7 @@ BEGIN
   END IF;
   IF v_old IS NOT NULL THEN
     SELECT i.body->>(C||'adopts') INTO v_iri FROM ckp.instances i WHERE v_old IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) AND i.body->>'type' = C||'Adoption' LIMIT 1; END IF;
-  RETURN v_iri;
+  RETURN CASE WHEN v_iri IS NOT NULL AND (p_body->>'type' = C||'Supersession' OR v_prop->>(C||'proposalOp') = 'drop_module') THEN '*' ELSE v_iri END;
 END;
 $function$
 ;
@@ -1180,6 +1181,8 @@ BEGIN
   v_op := v_prop->>(C||'proposalOp');
   v_ga := ckp._type_refusal(v_prop, v_proj);
   IF v_ga IS NOT NULL THEN RETURN v_ga; END IF;
+  -- 0.6.2: the epoch and the rest too, see ckp._leaving. When this fails, ckp._settle takes it back.
+  IF v_op = 'drop_module' THEN PERFORM set_config('ckp.removing', 'on', true); END IF;
 
   -- 4a. GRAPH APPLY (shape ops) — translate the op into the kernel graph (the §5.2 EFFECT).
   BEGIN
@@ -1325,6 +1328,7 @@ BEGIN
   PERFORM set_config('ckp.governed_act', 'on', true);
   PERFORM ckp.seal(v_pid, v_new_body);
   PERFORM set_config('ckp.governed_act', '', true);
+  IF v_op = 'drop_module' THEN PERFORM set_config('ckp.removing', '', true); END IF;
   IF (v_applied->>'applied_quads')::bigint > 0 THEN PERFORM ckp._tell_adopters(format('urn:ckp:%s/kernel/ck', v_proj)); END IF;
 
   RETURN jsonb_build_object('ok', true, 'proposal', v_about, 'state', 'applied', 'epoch', v_epoch,

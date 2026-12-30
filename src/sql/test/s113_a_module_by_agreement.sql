@@ -272,6 +272,30 @@ SELECT pg_temp.load('later', pg_temp.shape('later', 'Dusk', 'size')), pg_temp.ag
 SELECT pg_temp.load('later', pg_temp.rule('self', 'Proposal', 'urn:s113/never')) \g /dev/null
 SELECT pg_temp.ok('one that came to have such a rule later can be removed', r->>'state' = 'applied', r::text) FROM pg_temp.agreed('s113-sole', 'drop_module', 'later') r;
 
+-- two of them do not keep each other in force either: what only removes a module is judged by the law and the kernel's own rules
+CREATE FUNCTION pg_temp.broken(p_name text, p_rule text) RETURNS text LANGUAGE sql AS $$
+  SELECT CASE p_rule WHEN 'any' THEN format('<urn:s113/%1$s> a sh:NodeShape ; sh:targetSubjectsOf <%2$s> ; sh:property <urn:s113/%1$s/p> . <urn:s113/%1$s/p> sh:path <urn:s113/never> ; sh:minCount 1 . ', p_name, pg_temp.c('createdBy'))
+                     ELSE pg_temp.rule(p_name, p_rule, 'urn:s113/never') END $$;
+CREATE FUNCTION pg_temp.both_broken(p_kernel text, p_rule text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r jsonb; v_was text := pg_temp.has(p_kernel); n text; t text[] := '{}';
+BEGIN
+  FOREACH n IN ARRAY ARRAY['x', 'y'] LOOP
+    PERFORM pg_temp.load(n||p_kernel||p_rule, pg_temp.shape(n||p_kernel||p_rule, 'Thing'||n, 'size'));
+    r := pg_temp.agreed(p_kernel, 'adopt_module', n||p_kernel||p_rule);
+    IF r->>'state' IS DISTINCT FROM 'applied' THEN RETURN r::text; END IF;
+  END LOOP;
+  PERFORM pg_temp.load(m||p_kernel||p_rule, pg_temp.broken(m||p_kernel||p_rule, p_rule)) FROM unnest(ARRAY['x', 'y']) m;
+  r := pg_temp.bot('x', p_kernel, 'kernel.propose_change', jsonb_build_object('op', 'add_class', 'detail', jsonb_build_object('class', 'urn:ckp:'||p_kernel||'/type/No')));
+  IF r->>'ok' <> 'false' THEN RETURN 'not broken '||r; END IF;
+  FOREACH n IN ARRAY ARRAY['x', 'y'] LOOP
+    r := pg_temp.agreed(p_kernel, 'drop_module', n||p_kernel||p_rule);
+    IF r->>'state' IS DISTINCT FROM 'applied' THEN RETURN n||' '||r; END IF;
+  END LOOP;
+  RETURN CASE WHEN pg_temp.has(p_kernel) = v_was THEN 'out' ELSE pg_temp.has(p_kernel) END;
+END $$;
+SELECT pg_temp.ok(format('two modules that refuse every %s: %s', t, k), pg_temp.both_broken(k, t) = 'out', 'see the next line') FROM (VALUES ('s113-sole', 'Proposal'), ('s113-two', 'Vote'), ('s113-both', 'any')) x(k, t);
+SELECT pg_temp.ok('and all judge again afterwards', COALESCE(current_setting('ckp.removing', true), '') = '' AND pg_temp.bot('x', 's113-sole', 'instance.create', '{"type":"urn:s113/Pan"}')->>'code' = 'shape_violation', pg_temp.r('x')::text);
+
 -- a module whose graph is gone keeps its kernel from recording anything. Removing it is the way out, under every rule
 SELECT pg_temp.load('gone', pg_temp.shape('gone', 'Leaf', 'size')) \g /dev/null
 SELECT pg_temp.ida('x', k, 'kernel.propose_change', pg_temp.op('adopt_module', 'gone')) FROM unnest(ARRAY['s113-bot', 's113-sole']) k \g /dev/null
