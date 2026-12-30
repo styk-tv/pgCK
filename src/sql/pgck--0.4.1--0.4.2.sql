@@ -76,6 +76,7 @@ ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS structural_digest TEXT;
 ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS nodeshapes INTEGER;
 ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS properties INTEGER;
 ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS asserted INTEGER;
+ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS types TEXT[];   -- 0.6.2
 -- 0.4.101 — D-1 and E-1 JOIN THE INSTALL FLOOR.
 --
 -- Found by installing 0.4.100 into a VIRGIN database on pgck.localhost rather

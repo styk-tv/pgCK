@@ -16,16 +16,26 @@ All notable changes to `pgCK` are logged here.
 - A module that was updated is adopted with `adopt_module` once more: the new adoption takes the place of every earlier one, in
   one step. `replaces` names the old adoption when the module has a new name.
 - What was agreed on is what takes effect. A module that changed since it was proposed is not adopted: `module_changed`.
-- The proposal says in `detail.module` what it is about: the module's name, its types and the number of its shapes, and for a
-  removal how many records the kernel has of each type.
-- A module whose graph is gone can be removed or replaced. It stopped its kernel from recording anything, the proposal to
-  remove it included.
+- The proposal says in `detail.module` what it is about: the module's name, its types and the number of its shapes. For a
+  removal, and in `replaces` for a module that another one takes the place of, it names the types this kernel would no
+  longer have and how many records it has of each. For an update, `changes` names the types that come and go. `law` marks a
+  type of the law, and `anyType` a module with rules that do not go by the type of a record.
+- What removes a module is not judged by it. A module whose graph is gone, or one with a rule for votes or proposals that
+  nobody meets, could otherwise keep itself in force.
 - When a workspace changes rules that others have adopted, each of them gets a message, and `changedModules` in
   `authority.mine` and `surface.check` names what is no longer as it was adopted.
 
 **Changed**
 
 - `wave.status` of a closed wave shows everybody who had a seat, with their task. It showed only the caller's own.
+- `applied.applied_quads` counts what is new in the rules of the kernel, and `graph_changed` is false when nothing is. An
+  `add_class` for a type that was there already was reported as a change.
+
+**Fixed**
+
+- The `label` and the `comment` given with `add_class` reach the type. They were kept in the proposal only.
+- The `reason` given with `kernel.propose_change` is that of the vote it casts for whoever proposes. It was dropped.
+- A proposal that is turned down stays in the kernel it is about. It moved to the kernel that the last vote came from.
 
 
 ## 0.6.1 — 2026-12-30

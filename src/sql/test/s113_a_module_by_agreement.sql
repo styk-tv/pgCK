@@ -103,6 +103,8 @@ SELECT pg_temp.load('one', pg_temp.shape('one', 'Plant', 'colour')) \g /dev/null
 SELECT pg_temp.bot('a3', 's113-bot', 'kernel.propose_change', pg_temp.op('adopt_module', 'one')) \g /dev/null
 SELECT pg_temp.ok('changed since, it takes the place of the first', r->>'state' = 'applied' AND r->'applied'->'replaced' = jsonb_build_array(pg_temp.r('a1')->'applied'->'adoption')
     AND r->'detail'->'module'->>'adopted' = 'true' AND (SELECT count(*) FROM ckp._adoptions('s113-bot') WHERE adopts = pg_temp.m('one')) = 1, r::text) FROM pg_temp.r('a3') r;
+SELECT pg_temp.ok('the same types, other rules for them', r->'detail'->'module'->'changes' = '{"added":[],"addedCount":0,"removed":[],"removedCount":0}' AND NOT pg_temp.r('a1')->'detail'->'module' ? 'changes', r::text)
+  FROM pg_temp.r('a3') r;
 SELECT pg_temp.ok('and it is the changed one that judges', pg_temp.bot('x', 's113-bot', 'instance.create', '{"type":"urn:s113/Plant","urn:s113/name":"Rose"}')->>'code' = 'shape_violation', pg_temp.r('x')::text);
 
 -- the plain records work as before, and one act ends all adoptions of a module
@@ -120,9 +122,29 @@ SELECT pg_temp.ok('a plain supersession', pg_temp.bot('a6', 's113-bot', 'instanc
 SELECT pg_temp.load('three', pg_temp.shape('three', 'Pot', 'size')||pg_temp.shape('three', 'Pan', 'size')||pg_temp.shape('three', 'Own', 'size')
     ||'<urn:s113/k> a sh:NodeShape ; sh:targetClass <https://conceptkernel.org/ontology/v3.11/core#Kernel> . ') \g /dev/null
 SELECT pg_temp.bot('x', 's113-bot', 'kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s113-bot/type/Mine"}}'), pg_temp.bot('a7', 's113-bot', 'kernel.propose_change', pg_temp.op('adopt_module', 'three')) \g /dev/null
-SELECT pg_temp.ok('all that it brings', r->'detail'->'module'->>'typeCount' = '4' AND r->'detail'->'module'->>'rules' = '4', r::text) FROM pg_temp.r('a7') r;
+SELECT pg_temp.ok('all that it brings, and what is a type of the law', r->'detail'->'module'->>'typeCount' = '4' AND r->'detail'->'module'->>'rules' = '4' AND NOT r->'detail'->'module' ? 'anyType'
+    AND jsonb_path_query_array(r, '$.detail.module.types[*] ? (@.law == true).type') = jsonb_build_array(pg_temp.c('Kernel')), r::text) FROM pg_temp.r('a7') r;
 SELECT pg_temp.ok('only what goes', r->>'state' = 'applied' AND r->'detail'->'module'->>'typeCount' = '2' AND jsonb_path_query_array(r, '$.detail.module.types[*].type') = '["urn:s113/Own","urn:s113/Pan"]', r::text)
   FROM pg_temp.bot('x', 's113-bot', 'kernel.propose_change', pg_temp.op('drop_module', 'three')) r;
+
+-- what an update changes, and what goes when another module takes the place
+SELECT pg_temp.load('swap', pg_temp.shape('swap', 'Nut', 'size')||pg_temp.shape('swap', 'Husk', 'size')||pg_temp.shape('swap', 'Pot', 'size')) \g /dev/null
+SELECT pg_temp.bot('x', 's113-bot', 'kernel.propose_change', pg_temp.op('adopt_module', 'swap')), pg_temp.bot('x', 's113-bot', 'instance.create', '{"type":"urn:s113/Nut","urn:s113/size":"1"}') \g /dev/null
+SELECT pgrdf.clear_graph(pgrdf.graph_id(pg_temp.m('swap'))) \g /dev/null
+SELECT pg_temp.load('swap', pg_temp.shape('swap', 'Husk', 'size')||pg_temp.shape('swap', 'Seedling', 'size')) \g /dev/null
+SELECT pg_temp.ok('an update names what comes and what goes', r->>'state' = 'applied' AND r->'detail'->'module'->'changes' = '{"added":[{"type":"urn:s113/Seedling","label":"Seedling of swap"}],"addedCount":1,
+    "removed":[{"type":"urn:s113/Nut","records":1}],"removedCount":1}' AND r->'detail'->'module'->>'rules' = '2', r::text)
+  FROM pg_temp.bot('x', 's113-bot', 'kernel.propose_change', pg_temp.op('adopt_module', 'swap')) r;
+SELECT pg_temp.bot('x', 's113-bot', 'instance.create', '{"type":"urn:s113/Seedling","urn:s113/size":"1"}'), pg_temp.load('swap-b', pg_temp.shape('swap-b', 'Husk', 'size')) \g /dev/null
+SELECT pg_temp.ok('and so does another module in its place, named by its short id', r->>'state' = 'applied' AND pg_temp.has('s113-bot') = 'swap-b two' AND r->'detail'->>'replaces' LIKE '%://%'
+    AND r->'detail'->'module'->'replaces' = jsonb_build_object('iri', pg_temp.m('swap'), 'typeCount', 1, 'types', '[{"type":"urn:s113/Seedling","label":"Seedling of swap","records":1}]'::jsonb), r::text)
+  FROM pg_temp.bot('x', 's113-bot', 'kernel.propose_change', pg_temp.op('adopt_module', 'swap-b', jsonb_build_object('replaces', (SELECT id FROM ckp._adoptions('s113-bot') WHERE adopts = pg_temp.m('swap'))))) r;
+SELECT pg_temp.bot('x', 's113-bot', 'kernel.propose_change', pg_temp.op('drop_module', 'swap-b')) \g /dev/null
+
+-- a shape does not have to say that it is one, nor to name a type
+SELECT pg_temp.load('sly', '<urn:s113/sly> sh:targetSubjectsOf <urn:s113/taste> ; sh:property <urn:s113/sly/p> . <urn:s113/sly/p> sh:path <urn:s113/taste> ; sh:minLength 3 . ') \g /dev/null
+SELECT pg_temp.ok('a rule for records of any type is said to be one', r->'detail'->'module'->>'rules' = '1' AND r->'detail'->'module'->>'anyType' = 'true' AND r->'detail'->'module'->>'typeCount' = '0', r::text)
+  FROM pg_temp.bot('x', 's113-both', 'kernel.propose_change', pg_temp.op('adopt_module', 'sly')) r;
 
 -- a kernel that takes a changed module only under a new name: the old one goes in the same step
 SELECT pg_temp.bot('x', 's113-bot', 'kernel.propose_change', jsonb_build_object('op', 'add_proof_obligation', 'detail',
@@ -133,7 +155,7 @@ SELECT pg_temp.ok('under its old name it is refused, and stays as it is', r->>'o
   FROM pg_temp.bot('x', 's113-bot', 'kernel.propose_change', pg_temp.op('adopt_module', 'two')) r;
 CREATE TEMP TABLE old AS SELECT id FROM ckp._adoptions('s113-bot') WHERE adopts = pg_temp.m('two');
 SELECT pg_temp.ok('under a new one it takes the place of the old', r->>'state' = 'applied' AND pg_temp.has('s113-bot') = 'two-b' AND r->'applied'->'replaced' = jsonb_build_array(id)
-    AND r->'detail'->'module'->'replaces' = jsonb_build_object('iri', pg_temp.m('two')) AND NOT r->'detail'->'module' ? 'adopted' AND r->'detail'->>'replaces' = (SELECT body->>'@id' FROM ckp.instances i WHERE i.id = old.id), r::text)
+    AND r->'detail'->'module'->'replaces' = jsonb_build_object('iri', pg_temp.m('two'), 'types', '[]'::jsonb, 'typeCount', 0) AND NOT r->'detail'->'module' ? 'adopted' AND r->'detail'->>'replaces' = (SELECT body->>'@id' FROM ckp.instances i WHERE i.id = old.id), r::text)
   FROM old, pg_temp.bot('x', 's113-bot', 'kernel.propose_change', pg_temp.op('adopt_module', 'two-b', jsonb_build_object('replaces', 'urn:ckp:instance:'||(SELECT id FROM old)))) r;
 SELECT pg_temp.ok('one that is not in force any more can not be named', r->>'code' = 'unknown_instance' AND r->>'id' = 'urn:ckp:instance:'||id, r::text)
   FROM old, pg_temp.bot('x', 's113-bot', 'kernel.propose_change', pg_temp.op('adopt_module', 'three', jsonb_build_object('replaces', 'urn:ckp:instance:'||(SELECT id FROM old)))) r;
@@ -186,8 +208,15 @@ SELECT pg_temp.bot('b2', 's113-sole', 'kernel.propose_change', pg_temp.op('drop_
 SELECT pg_temp.ok('removing it waits for the person', r->>'state' = 'pending' AND pg_temp.has('s113-sole') = 'one three', r::text) FROM pg_temp.r('b2') r;
 SELECT pg_temp.ok('who ends it', r->>'state' = 'applied' AND r->'applied'->'dropped' = jsonb_build_array(id) AND pg_temp.has('s113-sole') = 'three', r::text)
   FROM sole, pg_temp.ida('x', 's113-sole', 'kernel.vote', pg_temp.vote('b2')) r;
-SELECT pg_temp.ok('a no is a no', r->>'state' = 'rejected' AND NOT r ? 'refusal' AND pg_temp.has('s113-sole') = 'three', r::text)
-  FROM pg_temp.bot('b3', 's113-sole', 'kernel.propose_change', pg_temp.op('drop_module', 'three')) p, LATERAL pg_temp.ida('x', 's113-sole', 'kernel.vote', pg_temp.vote('b3') || '{"value":"reject"}') r;
+SELECT pg_temp.bot('b3', 's113-sole', 'kernel.propose_change', pg_temp.op('drop_module', 'three')) \g /dev/null
+SELECT pg_temp.ok('a no is a no, said in another kernel of theirs', r->>'state' = 'rejected' AND NOT r ? 'refusal' AND pg_temp.has('s113-sole') = 'three', r::text)
+  FROM pg_temp.ida('x', 's113-bot', 'kernel.vote', pg_temp.vote('b3') || '{"value":"reject"}') r;
+-- where a proposal is: who made it, whose record it is, and the state its kernel's graph gives it
+CREATE FUNCTION pg_temp.home(p_k text) RETURNS text LANGUAGE sql AS $$
+  SELECT concat_ws(' ', body->>pg_temp.c('producedBy'), ckp._record_kernel(body), (SELECT string_agg(j->>'s', ' ' ORDER BY j->>'s')
+           FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <urn:ckp:%s/instances> { <%s> <%s> ?s } }', substring(body->>pg_temp.c('about') from '^urn:ckp:([a-z0-9-]+)/'), body->>'@id', pg_temp.c('proposalState'))) j))
+    FROM ckp.instances WHERE id = pg_temp.r(p_k)->>'proposal' $$;
+SELECT pg_temp.ok('the proposal stays in the kernel it is about', pg_temp.home('b3') LIKE 'urn:ckp:s113-sole/kernel/ck s113-sole %rejected%', pg_temp.home('b3'));
 
 -- ── C. what is agreed on is what takes effect ─────────────────────────────────
 SELECT pg_temp.bot('c '||k, k, 'kernel.propose_change', pg_temp.op('adopt_module', 'two')) FROM unnest(ARRAY['s113-both', 's113-sole', 's113-two']) k \g /dev/null
@@ -200,6 +229,7 @@ SELECT pg_temp.ok('the proposal says why', i.body->>pg_temp.c('proposalState') =
 SELECT pg_temp.ok('it is over', r->>'code' = 'proposal_not_pending', r::text) FROM pg_temp.ida('x', 's113-sole', 'kernel.vote', pg_temp.vote('c s113-sole')) r;
 SELECT pg_temp.ok('seen with a yes that decides nothing', r->>'ok' = 'true' AND r->>'state' = 'rejected' AND r->'refusal'->>'code' = 'module_changed' AND r->'refusal'->>'sqlstate' = '55000', r::text)
   FROM pg_temp.act('x', 'local-max-s113-far_a', 's113-far', 'kernel.vote', pg_temp.vote('c s113-both')) r;
+SELECT pg_temp.ok('the proposal does not go to whoever found out', pg_temp.home('c s113-both') LIKE 'urn:ckp:s113-both/kernel/ck s113-both %rejected%', pg_temp.home('c s113-both'));
 SELECT pg_temp.ok('who asks for it to be done is refused', r->>'ok' = 'false' AND r->>'code' = 'module_changed' AND r->>'sqlstate' = '55000' AND r->>'state' = 'rejected', r::text)
   FROM pg_temp.bot('x', 's113-two', 'kernel.apply', jsonb_build_object('about', pg_temp.r('c s113-two')->>'proposal_iri')) r;
 SELECT pg_temp.ok('and it stays so', body->>pg_temp.c('proposalState') = 'rejected', body::text) FROM ckp.instances WHERE id = pg_temp.r('c s113-two')->>'proposal';
@@ -210,6 +240,37 @@ SELECT pg_temp.ok('proposed anew it is taken', r->>'state' = 'applied' AND pg_te
 -- removed by somebody else in the meantime
 SELECT pg_temp.bot('c3', 's113-sole', 'kernel.propose_change', pg_temp.op('drop_module', 'two')), pg_temp.ida('x', 's113-sole', 'kernel.propose_change', pg_temp.op('drop_module', 'two')) \g /dev/null
 SELECT pg_temp.ok('nothing left to remove', r->>'ok' = 'true' AND r->>'state' = 'rejected' AND r->'refusal'->>'code' = 'not_adopted' AND NOT r ? 'applied', r::text) FROM pg_temp.ida('x', 's113-sole', 'kernel.vote', pg_temp.vote('c3')) r;
+
+-- a module may have rules for votes and proposals. They count for everything but its own removal, or nobody could remove it any more
+CREATE FUNCTION pg_temp.rule(p_name text, p_type text, p_path text) RETURNS text LANGUAGE sql AS $$
+  SELECT format('<urn:s113/%1$s> a sh:NodeShape ; sh:targetClass <%2$s> ; sh:property <urn:s113/%1$s/p> . <urn:s113/%1$s/p> sh:path <%3$s> ; sh:minCount 1 . ', p_name, pg_temp.c(p_type), p_path) $$;
+SELECT pg_temp.load('why', pg_temp.rule('why', 'Vote', pg_temp.c('reason'))), pg_temp.load('never', pg_temp.rule('never', 'Vote', 'urn:s113/never')), pg_temp.load('self', pg_temp.rule('self', 'Proposal', 'urn:s113/never')) \g /dev/null
+CREATE TEMP TABLE locked AS SELECT k, pg_temp.has(k) AS was FROM unnest(ARRAY['s113-both', 's113-sole', 's113-two']) k;
+-- the agent proposes it, and whoever has to agree agrees
+CREATE FUNCTION pg_temp.agreed(p_kernel text, p_op text, p_name text) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE r jsonb := pg_temp.bot('asked', p_kernel, 'kernel.propose_change', pg_temp.op(p_op, p_name));
+BEGIN
+  IF r->>'state' IS DISTINCT FROM 'pending' THEN RETURN r; END IF;
+  IF p_kernel = 's113-two' THEN RETURN pg_temp.act('x', 'local-max-s113-far_a', 's113-far', 'kernel.vote', pg_temp.vote('asked') || '{"reason":"fine"}'); END IF;
+  RETURN pg_temp.ida('x', p_kernel, 'kernel.vote', pg_temp.vote('asked') || '{"reason":"fine"}');
+END $$;
+SELECT pg_temp.ok('a rule for votes: '||k, r->>'state' = 'applied', r::text) FROM locked, LATERAL pg_temp.agreed(k, 'adopt_module', 'why') r;
+SELECT pg_temp.ok('it counts: '||k, r->>'ok' = 'false' AND r::text LIKE '%shape_violation%', r::text)
+  FROM locked, LATERAL pg_temp.bot('x', k, 'kernel.propose_change', jsonb_build_object('op', 'add_class', 'detail', jsonb_build_object('class', 'urn:ckp:'||k||'/type/Any'))) r;
+SELECT pg_temp.bot('w '||k, k, 'kernel.propose_change', jsonb_build_object('op', 'add_class', 'reason', 'needed', 'detail', jsonb_build_object('class', 'urn:ckp:'||k||'/type/Any'))) FROM locked \g /dev/null
+SELECT pg_temp.ok('a proposal can meet it, because its reason is that of its vote: '||k, r->>'state' = 'pending'
+    AND EXISTS (SELECT 1 FROM ckp.instances i WHERE i.body->>pg_temp.c('about') = r->>'proposal_iri' AND i.body->>pg_temp.c('reason') = 'needed'), r::text) FROM locked, LATERAL pg_temp.r('w '||k) r;
+SELECT pg_temp.ok('its removal is not judged by it: '||k, r->>'state' = 'applied', r::text) FROM locked, LATERAL pg_temp.agreed(k, 'drop_module', 'why') r;
+SELECT pg_temp.ok('a rule that no vote can meet: '||k, r->>'state' = 'applied', r::text) FROM locked, LATERAL pg_temp.agreed(k, 'adopt_module', 'never') r;
+SELECT pg_temp.ok('can be removed as well: '||k, r->>'state' = 'applied', r::text) FROM locked, LATERAL pg_temp.agreed(k, 'drop_module', 'never') r;
+SELECT pg_temp.ok('and all is as it was: '||k, pg_temp.has(k) = was, pg_temp.has(k)) FROM locked;
+CREATE TEMP TABLE asked AS SELECT pg_temp.count_('Proposal') AS n;
+SELECT pg_temp.bot('self', 's113-sole', 'kernel.propose_change', pg_temp.op('adopt_module', 'self')) \g /dev/null
+SELECT pg_temp.ok('a module that its own proposal does not meet is refused before anybody is asked', r->>'ok' = 'false' AND r->>'code' = 'module_apply_refused' AND r->>'detail' LIKE '%shape gate%'
+    AND pg_temp.count_('Proposal') = n, r::text) FROM asked, pg_temp.r('self') r;
+SELECT pg_temp.load('later', pg_temp.shape('later', 'Dusk', 'size')), pg_temp.agreed('s113-sole', 'adopt_module', 'later') \g /dev/null
+SELECT pg_temp.load('later', pg_temp.rule('self', 'Proposal', 'urn:s113/never')) \g /dev/null
+SELECT pg_temp.ok('one that came to have such a rule later can be removed', r->>'state' = 'applied', r::text) FROM pg_temp.agreed('s113-sole', 'drop_module', 'later') r;
 
 -- a module whose graph is gone keeps its kernel from recording anything. Removing it is the way out, under every rule
 SELECT pg_temp.load('gone', pg_temp.shape('gone', 'Leaf', 'size')) \g /dev/null
@@ -223,7 +284,7 @@ SELECT pg_temp.ok('it is named among those that changed', r->'changedModules' @>
 SELECT pg_temp.ok('the plain record waits for the agreement here too', pg_temp.needs(r, 's113-sole', 'drop_module', jsonb_build_object('adopts', pg_temp.m('gone'))), r::text)
   FROM pg_temp.bot('x', 's113-sole', 'instance.create', jsonb_build_object('type', pg_temp.c('Supersession'), 'supersedes', 'urn:ckp:instance:'||(SELECT a.id FROM ckp._adoptions('s113-sole') a WHERE a.adopts = pg_temp.m('gone')))) r;
 SELECT pg_temp.bot('g1', 's113-sole', 'kernel.propose_change', pg_temp.op('drop_module', 'gone')) \g /dev/null
-SELECT pg_temp.ok('the agent asks', r->>'state' = 'pending' AND r->'detail'->'module'->>'typeCount' = '0', r::text) FROM pg_temp.r('g1') r;
+SELECT pg_temp.ok('the agent asks, and what goes is known all the same', r->>'state' = 'pending' AND r->'detail'->'module'->>'typeCount' = '1' AND r->'detail'->'module'->'types' = '[{"type":"urn:s113/Leaf","records":0}]', r::text) FROM pg_temp.r('g1') r;
 SELECT pg_temp.ok('the person agrees, and it goes', r->>'state' = 'applied' AND jsonb_array_length(r->'applied'->'dropped') = 1 AND pg_temp.has('s113-sole') = 'three', r::text)
   FROM pg_temp.ida('x', 's113-sole', 'kernel.vote', pg_temp.vote('g1')) r;
 SELECT pg_temp.load('fresh', pg_temp.shape('fresh', 'Leaf', 'size')) \g /dev/null
@@ -234,11 +295,11 @@ SELECT pg_temp.ok('or another takes its place', r->>'state' = 'applied' AND r->'
 CREATE FUNCTION pg_temp.changed(p_kernel text) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE a jsonb := pg_temp.bot('x', p_kernel, 'authority.mine', '{}')->'changedModules'; b jsonb := pg_temp.bot('x', p_kernel, 'surface.check', '{}')->'changedModules';
 BEGIN IF a IS DISTINCT FROM b THEN RAISE EXCEPTION 'authority.mine says %, surface.check %', a, b; END IF; RETURN a; END $$;
-SELECT pg_temp.bot('x', 's113-giver', 'kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s113-giver/type/Seed","properties":[{"path":"urn:ckp:s113-giver/name","minCount":1}]}}') \g /dev/null
+SELECT pg_temp.bot('x', 's113-giver', 'kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s113-giver/type/Seed","label":"Seed \"dry\"","comment":"To sow","properties":[{"path":"urn:ckp:s113-giver/name","minCount":1}]}}') \g /dev/null
 SELECT pg_temp.ok('nobody has adopted it, nobody is told', NOT EXISTS (SELECT 1 FROM told WHERE k = 'x'));
 SELECT pg_temp.ida('d '||k, k, 'kernel.propose_change', '{"op":"adopt_module","detail":{"adopts":"urn:ckp:s113-giver/kernel/ck"}}') FROM unnest(ARRAY['s113-sole', 's113-bot']) k \g /dev/null
 SELECT pg_temp.ok('the rules of a workspace, by its name', r->>'state' = 'applied' AND r->'detail'->'module'->>'from' = 's113-giver' AND r->'detail'->'module'->>'label' IS NOT NULL
-    AND r->'detail'->'module'->'types' @> '[{"type":"urn:ckp:s113-giver/type/Seed"}]', r::text) FROM pg_temp.r('d s113-sole') r;
+    AND r->'detail'->'module'->'types' @> '[{"type":"urn:ckp:s113-giver/type/Seed","label":"Seed \"dry\""}]', r::text) FROM pg_temp.r('d s113-sole') r;
 SELECT pg_temp.ok('nothing has changed: '||k, pg_temp.changed(k) = '[]', pg_temp.changed(k)::text) FROM unnest(ARRAY['s113-sole', 's113-bot', 's113-both']) k;
 SELECT pg_temp.bot('d1', 's113-giver', 'kernel.propose_change', '{"op":"add_property","detail":{"targetClass":"urn:ckp:s113-giver/type/Seed","path":"urn:ckp:s113-giver/weight","minCount":1}}') \g /dev/null
 SELECT pg_temp.ok('the giver changes it', r->>'state' = 'applied', r::text) FROM pg_temp.r('d1') r;
@@ -249,8 +310,11 @@ SELECT pg_temp.ok('of what, and by whom', body = jsonb_build_object('module', js
 SELECT pg_temp.ok('and finds it when it comes later: '||k, jsonb_array_length(c) = 1 AND c->0->>'iri' = 'urn:ckp:s113-giver/kernel/ck' AND c->0->>'from' = 's113-giver' AND c->0->'adoption' = pg_temp.r('d '||k)->'applied'->'adoption', c::text)
   FROM unnest(ARRAY['s113-sole', 's113-bot']) k, LATERAL pg_temp.changed(k) c;
 SELECT pg_temp.ok('who has not adopted it does not', pg_temp.changed('s113-both') = '[]' AND pg_temp.changed('s113-giver') = '[]');
-SELECT pg_temp.ok('a change that changes nothing tells nobody', r->>'ok' IS NOT NULL AND NOT EXISTS (SELECT 1 FROM told WHERE k = 'd2'), r::text)
-  FROM pg_temp.bot('d2', 's113-giver', 'kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s113-giver/type/Seed"}}') r;
+SELECT pg_temp.bot('d2', 's113-giver', 'kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s113-giver/type/Seed"}}') \g /dev/null
+SELECT pg_temp.ok('a change that changes nothing says so', r->>'state' = 'applied' AND r->'applied' = '{"graph_changed":false,"applied_quads":0}', r::text) FROM pg_temp.r('d2') r;
+SELECT pg_temp.ok('and tells nobody', NOT EXISTS (SELECT 1 FROM told WHERE k = 'd2'));   -- a statement of its own: it does not see what it wrote itself
+SELECT pg_temp.ok('a name that is none is refused: '||(d->>'label'), r->>'ok' = 'false' AND r->>'code' = 'op_translate_failed' AND r->>'detail' LIKE '%label%', r::text)
+  FROM unnest(ARRAY['{"label":7}', '{"label":""}']::jsonb[]) d, LATERAL pg_temp.bot('x', 's113-giver', 'kernel.propose_change', jsonb_build_object('op', 'add_class', 'detail', '{"class":"urn:ckp:s113-giver/type/Bad"}' || d)) r;
 SELECT pg_temp.bot('x', 's113-bot', 'kernel.propose_change', '{"op":"add_proof_obligation","detail":{"obligation":"structural-pin","active":false}}') \g /dev/null
 SELECT pg_temp.ok('agreed on as it is now, it is no longer named', r->>'state' = 'applied' AND pg_temp.changed('s113-bot') = '[]' AND jsonb_array_length(pg_temp.changed('s113-sole')) = 1, r::text)
   FROM pg_temp.bot('x', 's113-bot', 'kernel.propose_change', '{"op":"adopt_module","detail":{"adopts":"urn:ckp:s113-giver/kernel/ck"}}') r;

@@ -907,6 +907,8 @@ BEGIN
   ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS nodeshapes INTEGER;
   ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS properties INTEGER;
   ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS asserted INTEGER;
+  -- 0.6.2: and which types it had, so that an update can name what comes and what goes
+  ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS types TEXT[];
   -- 0.4.65 — the obligation registry (§5b): governed proof-producers run at
   -- seal-exit. Registered only through add_proof_obligation (propose→vote→
   -- apply); consulted by ckp.seal via ckp._run_proof_obligations.
@@ -1629,7 +1631,7 @@ BEGIN
     -- retained because bench-local drift detection is a real job — it is simply
     -- not the job its column name implied.
     INSERT INTO ckp.adoption_pins(adoption, graph_iri, graph_digest, structural_digest,
-                                  canonical_digest, methods, nodeshapes, properties, asserted)
+                                  canonical_digest, methods, types, nodeshapes, properties, asserted)
     VALUES (v_id, v_iri, ckp._surface_digest(v_mod), ckp._structural_digest(v_mod),
       CASE WHEN to_regprocedure('pgrdf.graph_digest(bigint)') IS NOT NULL
            THEN pgrdf.graph_digest(v_mod) ELSE NULL END,
@@ -1638,6 +1640,7 @@ BEGIN
         'structural_digest','pgrdf-fd1-sha256',
         'canonical_digest', CASE WHEN to_regprocedure('pgrdf.graph_digest(bigint)') IS NOT NULL
                                  THEN 'rdfc-1.0-sha256' ELSE NULL END),
+      ckp._types_in(v_mod),
       (SELECT count(DISTINCT q4.subject_id) FROM pgrdf._pgrdf_quads q4
          JOIN pgrdf._pgrdf_dictionary p4 ON p4.id = q4.predicate_id
          JOIN pgrdf._pgrdf_dictionary o4 ON o4.id = q4.object_id
@@ -2988,6 +2991,7 @@ DECLARE
   v_seg      text := (regexp_match(COALESCE(p_prop->>(C||'producedBy'),''), '^urn:ckp:([^/]+)/kernel'))[1];
   v_shape    text;
   v_shared   text := '';
+  v_word     text;
 BEGIN
   IF v_op = 'add_property' THEN
     v_class := v_detail->>'targetClass';
@@ -3031,6 +3035,13 @@ BEGIN
       v_shared := chr(10)||'<'||v_class||'> <'||C||'sharedRecords> true .';
     ELSIF v_detail->>'shared' IS NOT NULL THEN
       RAISE EXCEPTION 'add_class: shared can only be true. Without it the records of a type are changed by the workspace that made them'; END IF;
+    -- 0.6.2: the name and the description were kept in the proposal and never reached the type
+    FOREACH v_word IN ARRAY ARRAY['label', 'comment'] LOOP
+      CONTINUE WHEN COALESCE(jsonb_typeof(v_detail->v_word), 'null') = 'null';
+      IF jsonb_typeof(v_detail->v_word) <> 'string' OR btrim(v_detail->>v_word) = '' THEN
+        RAISE EXCEPTION 'add_class: % is a text, or left out', v_word; END IF;
+      v_shared := v_shared||chr(10)||format('<%s> <http://www.w3.org/2000/01/rdf-schema#%s> %s .', v_class, v_word, ckp._ttl_string(v_detail->>v_word));
+    END LOOP;
     -- detail.properties[] WAS ACCEPTED AND SILENTLY DROPPED. The op emitted one
     -- quad (<class> a owl:Class) and reported graph_changed:true, so a caller
     -- who declared constraints got a class carrying none and no complaint --
@@ -3786,7 +3797,7 @@ $function$
 ;
 
 -- 0.6.2 — A MODULE IN FEW WORDS, for whoever has to agree to it: its name, whose rules these are, the
--- types it is about and the number of its shapes. Only what the module says itself is read, and only
+-- types it is about, the number of its shapes, and `anyType` when some of them do not go by the type. Only what the module says itself is read, and only
 -- in its own graph. With p_leaves it is about to leave the rules of that kernel: then only the types
 -- that nothing else there declares, with the number of records the kernel has of each.
 CREATE OR REPLACE FUNCTION ckp._module_card(p_iri text, p_leaves text DEFAULT NULL, p_types boolean DEFAULT true)
@@ -3805,10 +3816,8 @@ DECLARE
   v_about  bigint;     -- who speaks for it: its header, its own name, or the kernel whose rules it holds
   v_head   jsonb;
   v_types  text[];
-  v_stays  text[] := '{}';
-  v_iri    text;
-  v_list   jsonb;
   v_rules  bigint;
+  v_any    boolean;    -- a rule for records whatever their type is
 BEGIN
   SELECT q.subject_id INTO v_about
     FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
@@ -3825,26 +3834,62 @@ BEGIN
   v_head := COALESCE(v_head, '{}') || jsonb_strip_nulls(jsonb_build_object('iri', p_iri, 'from', substring(p_iri from '^urn:ckp:([a-z0-9-]+)/kernel/ck$')));
   IF NOT p_types THEN RETURN v_head; END IF;
 
-  v_types := ckp._types_in(v_graph);
-  SELECT count(DISTINCT q.subject_id) INTO v_rules
+  v_types := CASE WHEN p_leaves IS NULL THEN ckp._types_in(v_graph) ELSE ckp._types_leaving(p_leaves, p_iri) END;
+  SELECT count(DISTINCT q.subject_id), COALESCE(bool_or(p.lexical_value IN (SH||'targetSubjectsOf', SH||'targetObjectsOf', SH||'targetNode', SH||'target')), false) INTO v_rules, v_any
     FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
-   WHERE q.graph_id = v_graph AND NOT q.is_inferred AND p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND o.lexical_value = SH||'NodeShape';
-  IF p_leaves IS NOT NULL THEN
-    FOR v_iri IN SELECT 'urn:ckp:core' UNION SELECT format('urn:ckp:%s/kernel/ck', p_leaves) UNION SELECT unnest(ckp._adopted_graphs(p_leaves)) LOOP
-      IF v_iri <> p_iri THEN v_stays := v_stays || ckp._types_in(pgrdf.graph_id(v_iri)); END IF;
-    END LOOP;
-    v_types := ARRAY(SELECT unnest(v_types) EXCEPT SELECT unnest(v_stays));
-  END IF;
-  SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('type', y.iri, 'label', y.label, 'records', y.records)) ORDER BY y.records DESC NULLS LAST, y.iri), '[]') INTO v_list
+   WHERE q.graph_id = v_graph AND NOT q.is_inferred
+     AND (p.lexical_value LIKE SH||'target%' OR (p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND o.lexical_value = SH||'NodeShape'));
+  RETURN v_head || jsonb_build_object('types', ckp._type_cards(v_types, v_graph, p_leaves), 'typeCount', cardinality(v_types), 'rules', v_rules)
+    || CASE WHEN v_any THEN '{"anyType": true}' ELSE '{}' END::jsonb;
+END;
+$function$
+;
+
+-- At most 20 of these types for a person to read, with the name that graph gives them, and `law` for a
+-- type of the law. With a kernel also how many records it has of each, the most first.
+CREATE OR REPLACE FUNCTION ckp._type_cards(p_types text[], p_graph bigint, p_kernel text DEFAULT NULL)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('type', y.iri, 'label', y.label, 'records', y.records,
+           'law', CASE WHEN y.iri LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN true END)) ORDER BY y.records DESC NULLS LAST, y.iri), '[]')
     FROM (SELECT t.iri, n.records,
                  (SELECT left(l.lexical_value, 200) FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary l ON l.id = q.object_id
-                   WHERE q.graph_id = v_graph AND NOT q.is_inferred AND p.lexical_value = RDFS||'label'
+                   WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred AND p.lexical_value = 'http://www.w3.org/2000/01/rdf-schema#label'
                      AND q.subject_id = (SELECT d.id FROM pgrdf._pgrdf_dictionary d WHERE d.lexical_value = t.iri AND d.term_type = 1 LIMIT 1)
                    ORDER BY COALESCE(l.language_tag, 'en') NOT LIKE 'en%', l.lexical_value LIMIT 1) AS label
-            FROM unnest(v_types) t(iri)
-                 LEFT JOIN LATERAL (SELECT count(*) AS records FROM ckp.instances i WHERE i.body->>'type' = t.iri AND ckp._record_kernel(i.body) = p_leaves) n ON p_leaves IS NOT NULL
-           ORDER BY n.records DESC NULLS LAST, t.iri LIMIT 20) y;
-  RETURN v_head || jsonb_build_object('types', v_list, 'typeCount', cardinality(v_types), 'rules', v_rules);
+            FROM unnest(p_types) t(iri)
+                 LEFT JOIN LATERAL (SELECT count(*) AS records FROM ckp.instances i WHERE i.body->>'type' = t.iri AND ckp._record_kernel(i.body) = p_kernel) n ON p_kernel IS NOT NULL
+           ORDER BY n.records DESC NULLS LAST, t.iri LIMIT 20) y
+$function$
+;
+
+-- The types this kernel would no longer have when that module goes: what the law, its own rules or
+-- another module declares stays. With p_comes another module takes the place, or the same one as it
+-- is now. What the module had is read in its graph, or as noted at its adoption when the graph is
+-- gone or is the one that comes. NULL when nothing was noted, before 0.6.2.
+CREATE OR REPLACE FUNCTION ckp._types_leaving(p_kernel text, p_goes text, p_comes text DEFAULT NULL)
+ RETURNS text[]
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_types text[] := CASE WHEN p_comes = p_goes THEN '{}' ELSE ckp._types_in(pgrdf.graph_id(p_goes)) END;
+  v_iri   text;
+BEGIN
+  IF v_types = '{}' THEN
+    v_types := (SELECT p.types FROM ckp._modules(p_kernel) m JOIN ckp.adoption_pins p ON p.adoption = m.adoption WHERE m.module = p_goes);
+    IF v_types IS NULL THEN RETURN CASE WHEN p_comes = p_goes THEN NULL ELSE '{}'::text[] END; END IF;
+  END IF;
+  FOR v_iri IN SELECT x FROM (SELECT 'urn:ckp:core' UNION SELECT format('urn:ckp:%s/kernel/ck', p_kernel) UNION SELECT unnest(ckp._adopted_graphs(p_kernel))) u(x) WHERE x <> p_goes
+               UNION SELECT p_comes WHERE p_comes IS NOT NULL LOOP
+    v_types := ARRAY(SELECT unnest(v_types) EXCEPT SELECT unnest(ckp._types_in(pgrdf.graph_id(v_iri))) ORDER BY 1);
+  END LOOP;
+  RETURN v_types;
 END;
 $function$
 ;
@@ -3904,6 +3949,8 @@ DECLARE
   v_card  jsonb;
   v_in    record;    -- the adoption that is in force
   v_old   jsonb;     -- the one that is to be replaced
+  v_goes  text[];    -- the types this kernel would no longer have
+  v_comes text[];
 BEGIN
   IF jsonb_typeof(p_detail) <> 'object' THEN
     RETURN v_no || jsonb_build_object('error', 'invalid_param', 'param', 'detail', 'hint', 'detail is an object: {"adopts": "<IRI of the module>"}'); END IF;
@@ -3917,7 +3964,7 @@ BEGIN
     RETURN v_no || jsonb_build_object('error', 'missing_param', 'sqlstate', '22004', 'param', 'adopts', 'hint', 'adopts is the IRI of the module, e.g. urn:ckp:module:wave'); END IF;
   IF jsonb_typeof(p_detail->'adopts') <> 'string' OR ckp._is_iri(v_iri) IS NOT TRUE THEN
     RETURN v_no || jsonb_build_object('error', 'not_an_iri', 'param', 'adopts', 'value', p_detail->'adopts', 'hint', 'adopts is the IRI of the module, e.g. urn:ckp:module:wave'); END IF;
-  SELECT m.adoption, m.source_digest, p.structural_digest INTO v_in FROM ckp._modules(p_project) m LEFT JOIN ckp.adoption_pins p ON p.adoption = m.adoption WHERE m.module = v_iri;
+  SELECT m.adoption, m.source_digest, p.structural_digest, p.types INTO v_in FROM ckp._modules(p_project) m LEFT JOIN ckp.adoption_pins p ON p.adoption = m.adoption WHERE m.module = v_iri;
 
   IF p_op = 'drop_module' THEN
     IF v_in.adoption IS NULL THEN
@@ -3943,15 +3990,25 @@ BEGIN
   IF COALESCE(v_in.structural_digest, v_now->>'structuralDigest') = v_now->>'structuralDigest' AND v_in.source_digest = v_now->>'sourceDigest' THEN
     RETURN v_no || jsonb_build_object('error', 'already_adopted', 'sqlstate', '55000', 'kernel', p_project, 'module', v_iri, 'adoption', v_in.adoption,
       'hint', format('%s has adopted %s as it is, there is nothing to agree on', p_project, v_iri)); END IF;
-  v_card := ckp._module_card(v_iri) || CASE WHEN v_in.adoption IS NOT NULL THEN '{"adopted": true}' ELSE '{}' END::jsonb;
+  v_card := ckp._module_card(v_iri);
+  IF v_in.adoption IS NOT NULL THEN
+    v_card := v_card || '{"adopted": true}';
+    v_goes := ckp._types_leaving(p_project, v_iri, v_iri);
+    IF v_goes IS NOT NULL THEN
+      v_comes := ARRAY(SELECT unnest(ckp._types_in(pgrdf.graph_id(v_iri))) EXCEPT SELECT unnest(v_in.types));
+      v_card := v_card || jsonb_build_object('changes', jsonb_build_object('added', ckp._type_cards(v_comes, pgrdf.graph_id(v_iri)), 'addedCount', cardinality(v_comes),
+        'removed', ckp._type_cards(v_goes, NULL, p_project), 'removedCount', cardinality(v_goes))); END IF;
+  END IF;
   IF p_detail ? 'replaces' THEN
     SELECT jsonb_build_object('iri', COALESCE(i.body->>'@id', 'urn:ckp:instance:'||i.id), 'adopts', a.adopts) INTO v_old FROM ckp._adoptions(p_project) a JOIN ckp.instances i ON i.id = a.id
-     WHERE p_detail->>'replaces' IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) LIMIT 1;
+     WHERE p_detail->>'replaces' IN (i.body->>'@id', 'urn:ckp:instance:'||i.id, i.id) LIMIT 1;
     IF v_old IS NULL THEN
       RETURN v_no || jsonb_build_object('error', 'unknown_instance', 'sqlstate', '42704', 'id', p_detail->'replaces',
         'hint', format('replaces names an adoption that is in force in %s, by its @id. adoption.check lists them. An earlier adoption of the same module is replaced without it', p_project)); END IF;
     IF v_old->>'adopts' <> v_iri THEN
-      v_card := v_card || jsonb_build_object('replaces', ckp._module_card(v_old->>'adopts', NULL, false) - 'comment'); END IF;
+      v_goes := ckp._types_leaving(p_project, v_old->>'adopts', v_iri);
+      v_card := v_card || jsonb_build_object('replaces', (ckp._module_card(v_old->>'adopts', NULL, false) - 'comment')
+        || jsonb_build_object('types', ckp._type_cards(v_goes, pgrdf.graph_id(v_old->>'adopts'), p_project), 'typeCount', cardinality(v_goes))); END IF;
   END IF;
   RETURN jsonb_build_object('ok', true, 'detail', jsonb_strip_nulls(jsonb_build_object('adopts', v_iri, 'sourceDigest', v_now->'sourceDigest', 'structuralDigest', v_now->'structuralDigest',
     'replaces', v_old->'iri')) || jsonb_build_object('module', v_card));
@@ -3959,10 +4016,11 @@ END;
 $function$
 ;
 
--- The module that a record is about to take out of the rules, NULL when it takes none. It is judged
--- without that module: one whose graph is gone keeps its kernel from recording anything, and what
--- removes it has to get past that. For a proposal and its votes only then, they do not remove it yet.
-CREATE OR REPLACE FUNCTION ckp._leaving(p_body jsonb)
+-- The module that a record takes out of the rules of this kernel: a supersession, and the proposal to
+-- do it with the votes on it. NULL when it takes none. Such a record is judged without that module, or
+-- a module could keep itself in force: with a rule for votes that nobody meets, or by being gone, which
+-- stops its kernel from recording anything.
+CREATE OR REPLACE FUNCTION ckp._leaving(p_body jsonb, p_project text)
  RETURNS text
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -3979,6 +4037,7 @@ BEGIN
   ELSIF p_body->>'type' IN (C||'Proposal', C||'Vote') THEN
     IF p_body->>'type' = C||'Vote' THEN
       SELECT i.body INTO v_prop FROM ckp.instances i WHERE i.body->>'@id' = p_body->>(C||'about') AND i.body->>'type' = C||'Proposal' LIMIT 1; END IF;
+    IF substring(v_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/') IS DISTINCT FROM p_project THEN RETURN NULL; END IF;   -- a vote from another kernel is judged there
     CASE v_prop->>(C||'proposalOp')
       WHEN 'drop_module'  THEN v_iri := v_prop->'proposalDetail'->>'adopts';
       WHEN 'adopt_module' THEN v_old := v_prop->'proposalDetail'->>'replaces';
@@ -3986,7 +4045,6 @@ BEGIN
   END IF;
   IF v_old IS NOT NULL THEN
     SELECT i.body->>(C||'adopts') INTO v_iri FROM ckp.instances i WHERE v_old IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) AND i.body->>'type' = C||'Adoption' LIMIT 1; END IF;
-  IF v_iri IS NOT NULL AND p_body->>'type' <> C||'Supersession' AND ckp._module_now(v_iri) IS NOT NULL THEN RETURN NULL; END IF;
   RETURN v_iri;
 END;
 $function$
@@ -4139,6 +4197,7 @@ BEGIN
       PERFORM ckp.register_proof_obligation(p_prop, p_project, 0);
     ELSIF v_op IN ('adopt_module', 'drop_module') THEN
       v_res := ckp._change_modules(p_prop, p_project);
+      IF v_res->>'ok' = 'true' THEN PERFORM ckp._move_record(p_prop->>'@id', C||'Proposal', jsonb_build_object(C||'proposalState', 'applied')); END IF;   -- judged by the module as well
     ELSIF COALESCE((v_detail->>'delegate')::boolean, false) THEN
       PERFORM ckp.register_delegate_affordance(p_prop, p_project, 0);
     ELSE
@@ -4197,7 +4256,7 @@ BEGIN
     IF (v_ga->>'ok') IS DISTINCT FROM 'true' THEN
       RETURN jsonb_build_object('ok', false, 'error', 'graph_apply_failed', 'sqlstate', '55000', 'detail', v_ga);
     END IF;
-    v_applied := jsonb_build_object('graph_changed', true, 'applied_quads', v_ga->'applied_quads');
+    v_applied := jsonb_build_object('graph_changed', (v_ga->>'applied_quads')::bigint > 0, 'applied_quads', v_ga->'applied_quads');
   END IF;
 
   -- 4a-bis. KERNEL POLICY — see ckp._set_kernel_policy. No shape projection: _op_to_ttl
@@ -4379,6 +4438,7 @@ CREATE OR REPLACE FUNCTION ckp.apply_shape_ttl(p_ttl text, p_project text)
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
 DECLARE
   C             text := 'https://conceptkernel.org/ontology/v3.11/core#';
@@ -4391,7 +4451,7 @@ BEGIN
   v_scratch := pgrdf.add_graph(v_scratch_iri);
   PERFORM pgrdf.clear_graph(v_scratch);
   BEGIN
-    v_quads := pgrdf.parse_turtle(p_ttl, v_scratch, 'urn:ckp:apply#');
+    PERFORM pgrdf.parse_turtle(p_ttl, v_scratch, 'urn:ckp:apply#');
   EXCEPTION WHEN OTHERS THEN
     PERFORM pgrdf.clear_graph(v_scratch);
     RETURN jsonb_build_object('ok', false, 'error', 'parse_error', 'sqlstate', '42601', 'detail', SQLERRM);
@@ -4420,6 +4480,11 @@ BEGIN
   END IF;
 
   v_kernel := pgrdf.add_graph(format('urn:ckp:%s/kernel/ck', p_project));
+  -- 0.6.2: what is new, not what was said. A type that was there already was reported as a change.
+  SELECT count(*) INTO v_quads FROM pgrdf._pgrdf_quads q
+   WHERE q.graph_id = v_scratch AND NOT q.is_inferred
+     AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads k WHERE k.graph_id = v_kernel AND NOT k.is_inferred
+                        AND k.subject_id = q.subject_id AND k.predicate_id = q.predicate_id AND k.object_id = q.object_id);
   PERFORM ckp._graph_apply(v_scratch, v_kernel);
   PERFORM pgrdf.materialize(v_kernel);
   PERFORM pgrdf.clear_graph(v_scratch);
@@ -8134,7 +8199,7 @@ CREATE OR REPLACE FUNCTION ckp._turned_down(p_id text, p_prop jsonb, p_no jsonb)
 AS $function$
 DECLARE C text := 'https://conceptkernel.org/ontology/v3.11/core#';
 BEGIN
-  PERFORM ckp._seal_own(p_id, p_prop || jsonb_build_object(C||'proposalState', 'rejected', C||'reason', p_no->>'hint'));
+  PERFORM ckp._make_record(substring(p_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/'), p_id, p_prop || jsonb_build_object(C||'proposalState', 'rejected', C||'reason', p_no->>'hint'));
   RETURN jsonb_build_object('state', 'rejected', 'agreement', ckp._agreement(p_prop->>'@id'), 'refusal', jsonb_build_object('sqlstate', p_no->'sqlstate', 'hint', p_no->'hint', 'code', p_no->'error'));
 END;
 $function$
@@ -8177,9 +8242,7 @@ BEGIN
   END IF;
 
   IF v_a->>'state' = 'rejected' THEN
-    PERFORM set_config('ckp.governed_act', 'on', true);
-    PERFORM ckp.seal(v_pid, v_prop || jsonb_build_object(C||'proposalState', 'rejected'));
-    PERFORM set_config('ckp.governed_act', '', true);
+    PERFORM ckp._make_record(v_project, v_pid, v_prop || jsonb_build_object(C||'proposalState', 'rejected'));   -- 0.6.2: it stays in its kernel, whoever said no
     RETURN v_res || jsonb_build_object('state', 'rejected');
   END IF;
   -- 0.6.2: looked at with every vote, so that nobody is asked any longer about what is not there
@@ -10488,7 +10551,7 @@ BEGIN
   -- everyone needed has approved and that can never land would only be litter.
   BEGIN
     PERFORM ckp._seal_own(v_pid, v_body);
-    PERFORM ckp._cast_vote('ckp://Proposal#'||v_pid, 'approve', NULL, NULLIF(btrim(p_payload->>'client'), ''));
+    PERFORM ckp._cast_vote('ckp://Proposal#'||v_pid, 'approve', NULLIF(btrim(p_payload->>'reason'), ''), NULLIF(btrim(p_payload->>'client'), ''));
     v_res := ckp._settle('ckp://Proposal#'||v_pid);
     IF v_res->>'state' = 'pending' AND v_res->>'ok' = 'true' THEN
       -- somebody else has to agree first: make sure there is something to agree to
@@ -11974,7 +12037,7 @@ BEGIN
     -- caller cannot exclude arbitrary graphs by asserting supersedes at random:
     -- a supersedes that names no sealed Adoption excludes nothing.
     -- 0.6.2: the same for the proposal to remove it and the votes on it, see ckp._leaving.
-    v_excl := ckp._leaving(p_body);
+    v_excl := ckp._leaving(p_body, v_project);
     v_comp := ckp._composed_shapes(v_project, v_excl);
     -- P0-D mechanism 2 (pgCK#27): fail closed on the UNDECLARED TYPE, BEFORE
     -- validation runs. This is the half that produced the live defect — an
