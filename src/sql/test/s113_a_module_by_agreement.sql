@@ -329,7 +329,7 @@ SELECT pg_temp.ok('it is named among those that changed', r->'changedModules' @>
 SELECT pg_temp.ok('the plain record waits for the agreement here too', pg_temp.needs(r, 's113-sole', 'drop_module', jsonb_build_object('adopts', pg_temp.m('gone'))), r::text)
   FROM pg_temp.bot('x', 's113-sole', 'instance.create', jsonb_build_object('type', pg_temp.c('Supersession'), 'supersedes', 'urn:ckp:instance:'||(SELECT a.id FROM ckp._adoptions('s113-sole') a WHERE a.adopts = pg_temp.m('gone')))) r;
 SELECT pg_temp.bot('g1', 's113-sole', 'kernel.propose_change', pg_temp.op('drop_module', 'gone')) \g /dev/null
-SELECT pg_temp.ok('the agent asks, and what goes is known all the same', r->>'state' = 'pending' AND r->'detail'->'module'->>'typeCount' = '1' AND r->'detail'->'module'->'types' = '[{"type":"urn:s113/Leaf","records":0}]', r::text) FROM pg_temp.r('g1') r;
+SELECT pg_temp.ok('the agent asks, and what goes is known all the same', r->>'state' = 'pending' AND r->'detail'->'module'->>'typeCount' = '1' AND r->'detail'->'module'->'types' = '[{"type":"urn:s113/Leaf","label":"Leaf of gone","records":0}]', r::text) FROM pg_temp.r('g1') r;
 SELECT pg_temp.ok('the person agrees, and it goes', r->>'state' = 'applied' AND jsonb_array_length(r->'applied'->'dropped') = 1 AND pg_temp.has('s113-sole') = 'three', r::text)
   FROM pg_temp.ida('x', 's113-sole', 'kernel.vote', pg_temp.vote('g1')) r;
 SELECT pg_temp.load('fresh', pg_temp.shape('fresh', 'Leaf', 'size')) \g /dev/null
@@ -356,7 +356,7 @@ SELECT pg_temp.ok('and finds it when it comes later: '||k, jsonb_array_length(c)
   FROM unnest(ARRAY['s113-sole', 's113-bot']) k, LATERAL pg_temp.changed(k) c;
 SELECT pg_temp.ok('who has not adopted it does not', pg_temp.changed('s113-both') = '[]' AND pg_temp.changed('s113-giver') = '[]');
 SELECT pg_temp.bot('d2', 's113-giver', 'kernel.propose_change', '{"op":"add_class","detail":{"class":"urn:ckp:s113-giver/type/Seed"}}') \g /dev/null
-SELECT pg_temp.ok('a change that changes nothing says so', r->>'state' = 'applied' AND r->'applied' = '{"graph_changed":false,"applied_quads":0}', r::text) FROM pg_temp.r('d2') r;
+SELECT pg_temp.ok('a change that changes nothing says so', r->>'state' = 'applied' AND r->'applied' = '{"graph_changed":false,"applied_quads":0,"removed_quads":0}', r::text) FROM pg_temp.r('d2') r;
 SELECT pg_temp.ok('and tells nobody', NOT EXISTS (SELECT 1 FROM told WHERE k = 'd2'));   -- a statement of its own: it does not see what it wrote itself
 SELECT pg_temp.ok('a name that is none is refused: '||(d->>'label'), r->>'ok' = 'false' AND r->>'code' = 'op_translate_failed' AND r->>'detail' LIKE '%label%', r::text)
   FROM unnest(ARRAY['{"label":7}', '{"label":""}']::jsonb[]) d, LATERAL pg_temp.bot('x', 's113-giver', 'kernel.propose_change', jsonb_build_object('op', 'add_class', 'detail', '{"class":"urn:ckp:s113-giver/type/Bad"}' || d)) r;

@@ -75,6 +75,7 @@ const READS: &[&str] = &[
     "instances.list",
     "kernels.list",
     "project.resolve",
+    "proposal.recall",
     "provenance",
     "snapshot.board",
     "surface.check",
@@ -112,10 +113,57 @@ fn arrivals() -> &'static Mutex<VecDeque<Arrival>> {
     Q.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+/// The kernels of workspaces that have signed in and are not made yet. What a login may reach is
+/// fixed when it connects, so whoever signs in while one is being made is given it as well.
+/// Without this they could not reach it until they connected again.
+#[derive(Clone, Default)]
+pub struct Announced(Vec<String>);
+
+impl Announced {
+    fn add(&mut self, arrival: &Arrival) {
+        self.0.extend(arrival.holder.kernel.clone());
+    }
+
+    /// One arrival has been looked after. Another one of the same workspace may still wait.
+    fn done(&mut self, arrival: &Arrival) {
+        let kernel = arrival.holder.kernel.as_ref();
+        if let Some(at) = self.0.iter().position(|k| Some(k) == kernel) {
+            self.0.swap_remove(at);
+        }
+    }
+
+    /// The kernels that are there, and these.
+    pub fn and(self, mut kernels: Vec<String>) -> Vec<String> {
+        for k in self.0 {
+            if !kernels.contains(&k) {
+                kernels.push(k);
+            }
+        }
+        kernels
+    }
+}
+
+fn announcements() -> &'static Mutex<Announced> {
+    static A: OnceLock<Mutex<Announced>> = OnceLock::new();
+    A.get_or_init(Mutex::default)
+}
+
+/// Read this before the kernels that are there. The other way round, one that is made in between
+/// is in neither.
+pub fn announced() -> Announced {
+    announcements()
+        .lock()
+        .map(|a| a.clone())
+        .unwrap_or_default()
+}
+
 /// Queue an admitted connection (called from the relay thread).
 pub fn enqueue_arrival(arrival: Arrival) {
     if let Ok(mut q) = arrivals().lock() {
         if q.len() < MAX_QUEUE {
+            if let Ok(mut a) = announcements().lock() {
+                a.add(&arrival);
+            }
             q.push_back(arrival);
         }
     }
@@ -213,8 +261,15 @@ pub fn drain_and_dispatch(kernels_changed: impl Fn(), committed: impl Fn()) {
         let mut worked = false;
         while let Some(arrival) = next_arrival() {
             worked = true;
-            if arrive(&arrival) {
+            let made = arrive(&arrival);
+            if made {
                 kernels_changed();
+            }
+            // after that, or a login in between would find it in neither place
+            if let Ok(mut a) = announcements().lock() {
+                a.done(&arrival);
+            }
+            if made {
                 break;
             }
         }
@@ -383,6 +438,35 @@ mod tests {
                     .collect(),
             );
         }
+    }
+
+    fn arrival(kernel: Option<&str>) -> Arrival {
+        Arrival {
+            sub: "local-a".into(),
+            holder: crate::jwt_verify::Holder {
+                human: kernel.is_none(),
+                kernel: kernel.map(str::to_string),
+                person: None,
+                repository: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_login_counts_the_kernels_that_are_being_made() {
+        let there = || vec!["old".to_string()];
+        let mut a = Announced::default();
+        for k in [Some("new"), None, Some("old"), Some("new")] {
+            a.add(&arrival(k));
+        }
+        assert_eq!(a.clone().and(there()), ["old", "new"]);
+        // two chats of one workspace: the first is looked after, the second still waits
+        a.done(&arrival(Some("new")));
+        assert_eq!(a.clone().and(there()), ["old", "new"]);
+        a.done(&arrival(None));
+        a.done(&arrival(Some("new")));
+        a.done(&arrival(Some("new")));
+        assert_eq!(a.and(there()), ["old"]);
     }
 
     const READ: &str = "decision.recall";

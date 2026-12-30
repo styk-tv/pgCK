@@ -85,6 +85,7 @@ BEGIN
     ('instances.list',    '{}'),
     ('kernels.list',      '{}'),
     ('project.resolve',   '{"kernel":"s105-one"}'),
+    ('proposal.recall',   '{"state":"all"}'),
     ('provenance',        jsonb_build_object('id', v_id)),
     ('snapshot.board',    '{}'),
     ('surface.check',     '{}'),

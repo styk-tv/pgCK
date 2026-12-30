@@ -1,0 +1,243 @@
+-- s114_what_a_change_does.sql — WHOEVER HAS TO AGREE SEES WHAT A CHANGE DOES (0.6.3).
+--
+-- A person was asked to say yes to an op and a few names. Why it was proposed, what it demands and how many of their
+-- records it would lock was nowhere. And a type that was changed kept its old rules beside the new ones.
+-- Part A: a change of a type takes effect as it was said. Part B: `shows` says what is so afterwards.
+-- Part C: proposal.recall, what waits for whom, the events. Part D: what was shown is what takes effect.
+-- Part E: modules: updates, removals, one whose content is gone, and the law stays on.
+\set ON_ERROR_STOP 1
+\set QUIET 1
+
+CREATE FUNCTION pg_temp.ok(p_step text, p_ok boolean, p_got text DEFAULT NULL) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_ok IS NOT TRUE THEN RAISE EXCEPTION 's114 FAIL (%): %', p_step, p_got; END IF;
+  RAISE NOTICE 's114 PASS (%)', p_step;
+END $$;
+CREATE FUNCTION pg_temp.c(p text) RETURNS text LANGUAGE sql AS $$ SELECT 'https://conceptkernel.org/ontology/v3.11/core#'||p $$;
+CREATE TEMP TABLE res (k text PRIMARY KEY, r jsonb);
+CREATE TEMP TABLE told (n bigserial, k text, subject text, body jsonb, headers jsonb);
+CREATE FUNCTION pg_temp.act(p_k text, p_who text, p_kernel text, p_verb text, p_payload jsonb) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE v_seq bigint := COALESCE((SELECT last_value FROM ckp.outbox_seq_seq), 0); v jsonb;
+BEGIN
+  PERFORM set_config('ckp.requester', p_who, true), set_config('ckp.connection', p_who, true), set_config('ckp.project', p_kernel, true);
+  v := ckp._dispatch_safe(p_verb, p_payload);
+  INSERT INTO res VALUES (p_k, v) ON CONFLICT (k) DO UPDATE SET r = EXCLUDED.r;
+  INSERT INTO told (k, subject, body, headers) SELECT p_k, subject, convert_from(payload, 'UTF8')::jsonb, headers FROM ckp.outbox WHERE seq > v_seq AND subject LIKE '%.proposal' ORDER BY seq;
+  RETURN v;
+END $$;
+CREATE FUNCTION pg_temp.r(p_k text) RETURNS jsonb LANGUAGE sql AS $$ SELECT r FROM res WHERE k = p_k $$;
+CREATE FUNCTION pg_temp.bot(p_k text, p_kernel text, p_verb text, p_payload jsonb DEFAULT '{}') RETURNS jsonb LANGUAGE sql AS $$
+  SELECT pg_temp.act(p_k, 'local-ida-'||p_kernel||'_a', p_kernel, p_verb, p_payload) $$;
+CREATE FUNCTION pg_temp.ida(p_k text, p_kernel text, p_verb text, p_payload jsonb DEFAULT '{}') RETURNS jsonb LANGUAGE sql AS $$
+  SELECT pg_temp.act(p_k, 'local-ida', p_kernel, p_verb, p_payload) $$;
+CREATE FUNCTION pg_temp.op(p_op text, p_detail jsonb, p_reason text DEFAULT NULL) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT jsonb_strip_nulls(jsonb_build_object('op', p_op, 'reason', p_reason)) || jsonb_build_object('detail', p_detail) $$;
+CREATE FUNCTION pg_temp.vote(p_k text, p_value text DEFAULT 'approve', p_reason text DEFAULT NULL) RETURNS jsonb LANGUAGE sql AS $$
+  SELECT jsonb_strip_nulls(jsonb_build_object('about', pg_temp.r(p_k)->>'proposal_iri', 'value', p_value, 'reason', p_reason)) $$;
+-- t: a type of a kernel. f: a field of it.
+CREATE FUNCTION pg_temp.t(p_kernel text, p_name text) RETURNS text LANGUAGE sql AS $$ SELECT format('urn:ckp:%s/type/%s', p_kernel, p_name) $$;
+CREATE FUNCTION pg_temp.f(p_name text) RETURNS text LANGUAGE sql AS $$ SELECT 'urn:s114/'||p_name $$;
+CREATE FUNCTION pg_temp.row_(p_rows jsonb, p_path text) RETURNS jsonb LANGUAGE sql AS $$ SELECT x FROM jsonb_array_elements(p_rows) x WHERE x->>'path' = pg_temp.f(p_path) LIMIT 1 $$;
+CREATE FUNCTION pg_temp.make(p_kernel text, p_name text, p_fields jsonb DEFAULT '{}') RETURNS jsonb LANGUAGE sql AS $$
+  SELECT pg_temp.bot('made', p_kernel, 'instance.create', jsonb_build_object('type', pg_temp.t(p_kernel, p_name)) || (SELECT COALESCE(jsonb_object_agg(pg_temp.f(key), value), '{}') FROM jsonb_each(p_fields))) $$;
+CREATE FUNCTION pg_temp.m(p_name text) RETURNS text LANGUAGE sql AS $$ SELECT 'urn:ckp:module:s114-'||p_name $$;
+CREATE FUNCTION pg_temp.load(p_name text, p_ttl text) RETURNS bigint LANGUAGE sql AS $$
+  SELECT pgrdf.parse_turtle('@prefix c: <https://conceptkernel.org/ontology/v3.11/core#> . @prefix sh: <http://www.w3.org/ns/shacl#> . @prefix owl: <http://www.w3.org/2002/07/owl#> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . '||p_ttl,
+                            pgrdf.add_graph(pg_temp.m(p_name))) $$;
+CREATE FUNCTION pg_temp.shape(p_class text, p_field text) RETURNS text LANGUAGE sql AS $$
+  SELECT format('<urn:s114/%1$s> a owl:Class ; rdfs:label "%1$s" . <urn:s114/%1$sShape> a sh:NodeShape ; sh:targetClass <urn:s114/%1$s> ; sh:property <urn:s114/%1$sShape/%2$s> . '
+                '<urn:s114/%1$sShape/%2$s> sh:path <urn:s114/%2$s> ; sh:minCount 1 . ', p_class, p_field) $$;
+-- everything a trial could have left behind
+CREATE FUNCTION pg_temp.state() RETURNS text LANGUAGE sql AS $$
+  SELECT concat_ws(' ', (SELECT count(*) FROM pgrdf._pgrdf_quads), (SELECT count(*) FROM pgrdf._pgrdf_graphs), (SELECT count(*) FROM ckp.instances), (SELECT count(*) FROM ckp.ledger),
+                        (SELECT count(*) FROM ckp.outbox), (SELECT sum(epoch) FROM ckp.kernel_epoch), (SELECT count(*) FROM ckp.adoption_pins), (SELECT md5(string_agg(made_of, '' ORDER BY project)) FROM ckp.composed)) $$;
+
+SELECT ckp.arrive('local-ida', 'human', NULL, NULL, NULL), ckp.arrive('local-max-s114-far_a', 'bot', 'local-max', 's114-far', 'x/s114-far') \g /dev/null
+SELECT ckp.arrive('local-ida-'||k||'_a', 'bot', 'local-ida', k, 'x/'||k) FROM unnest(ARRAY['s114-bot', 's114-two', 's114-both', 's114-sole', 's114-giver']) k \g /dev/null
+
+-- ── A. a change of a type takes effect as it was said ─────────────────────────
+SELECT pg_temp.bot('a1', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-bot', 'Bed'), 'label', 'Bed', 'comment', 'to sleep in',
+  'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.f('note'), 'minCount', 0), jsonb_build_object('path', pg_temp.f('size')))))) \g /dev/null
+SELECT pg_temp.ok('a new field is mandatory unless it says otherwise', pg_temp.make('s114-bot', 'Bed')->>'code' = 'shape_violation' AND pg_temp.make('s114-bot', 'Bed', '{"size":"L"}')->>'ok' = 'true', pg_temp.r('made')::text);
+SELECT pg_temp.ok('the same again changes nothing', (r->'applied') = '{"graph_changed": false, "applied_quads": 0, "removed_quads": 0}' AND r->'shows'->'rules' = '{"added": [], "removed": [], "addedCount": 0, "removedCount": 0}', r::text)
+  FROM pg_temp.bot('a2', 's114-bot', 'kernel.propose_change', (SELECT jsonb_build_object('op', 'add_class', 'detail', i.body->'proposalDetail') FROM ckp.instances i WHERE i.id = pg_temp.r('a1')->>'proposal')) r;
+SELECT pg_temp.ok('mandatory becomes optional', pg_temp.bot('a3', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed'), 'path', pg_temp.f('size'), 'minCount', 0)))->>'state' = 'applied'
+    AND pg_temp.make('s114-bot', 'Bed')->>'ok' = 'true' AND pg_temp.r('a3')->'applied'->>'removed_quads' = '1', pg_temp.r('made')::text);
+SELECT pg_temp.ok('a setting that is not sent stays: sent again without minCount it is still optional', pg_temp.bot('a4', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed'), 'path', pg_temp.f('size'),
+      'in', '["S","M","L"]'::jsonb, 'label', 'Size', 'message', 'S, M or L')))->>'state' = 'applied' AND pg_temp.make('s114-bot', 'Bed')->>'ok' = 'true'
+    AND pg_temp.make('s114-bot', 'Bed', '{"size":"M"}')->>'ok' = 'true' AND pg_temp.make('s114-bot', 'Bed', '{"size":"huge"}')->>'code' = 'shape_violation', pg_temp.r('made')::text);
+SELECT pg_temp.ok('a list is replaced, not added to', pg_temp.bot('a5', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed'), 'path', pg_temp.f('size'), 'in', '["XL"]'::jsonb)))->>'state' = 'applied'
+    AND pg_temp.make('s114-bot', 'Bed', '{"size":"M"}')->>'code' = 'shape_violation' AND pg_temp.make('s114-bot', 'Bed', '{"size":"XL"}')->>'ok' = 'true', pg_temp.r('made')::text);
+SELECT pg_temp.ok('null takes it away, and nothing of the list is left', pg_temp.bot('a6', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed'), 'path', pg_temp.f('size'), 'in', NULL)))->>'state' = 'applied'
+    AND pg_temp.make('s114-bot', 'Bed', '{"size":"huge"}')->>'ok' = 'true' AND NOT EXISTS (SELECT 1 FROM pgrdf.sparql('SELECT ?s WHERE { GRAPH <urn:ckp:s114-bot/kernel/ck> { ?s <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> ?o } }')), pg_temp.r('made')::text);
+SELECT pg_temp.ok('each setting holds: '||w, pg_temp.bot('a7', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed'), 'path', pg_temp.f(w), 'minCount', 0) || s))->>'state' = 'applied'
+    AND pg_temp.make('s114-bot', 'Bed', jsonb_build_object(w, bad))->>'code' = 'shape_violation' AND pg_temp.make('s114-bot', 'Bed', jsonb_build_object(w, good))->>'ok' = 'true', concat_ws(' ', pg_temp.r('a7'), pg_temp.r('made')))
+  FROM (VALUES ('tag', '{"maxCount":1}'::jsonb, '["a","b"]'::jsonb, '"a"'::jsonb), ('code', '{"pattern":"^[A-Z]+$"}', '"abc"', '"ABC"'), ('word', '{"minLength":3}', '"ab"', '"abc"'),
+               ('link', '{"nodeKind":"IRI"}', '"plain"', '"urn:s114:x"'), ('age', '{"datatype":"http://www.w3.org/2001/XMLSchema#integer","in":[1,2]}', '3', '2')) v(w, s, bad, good);
+SELECT pg_temp.ok('a warning refuses nothing', pg_temp.bot('a8', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed'), 'path', pg_temp.f('advice'), 'severity', 'warning')))->>'state' = 'applied'
+    AND pg_temp.make('s114-bot', 'Bed')->>'ok' = 'true' AND pg_temp.row_(pg_temp.r('a8')->'shows'->'rules'->'added', 'advice')->>'severity' = 'warning', pg_temp.r('made')::text);
+SELECT pg_temp.ok('refused: '||w, r->>'ok' = 'false' AND r->>'code' = code AND concat_ws(' ', r->>'param', r->>'detail', r->>'hint') LIKE '%'||says||'%', r::text)
+  FROM (VALUES ('a setting nobody knows', 'add_property', '{"path":"urn:s114/x","maxLenght":5}'::jsonb, 'invalid_param', 'maxLenght'), ('one in a list of fields', 'add_class', '{"class":"urn:ckp:s114-bot/type/Q","properties":[{"path":"urn:s114/x","min":1}]}', 'invalid_param', 'min'),
+               ('one of the type', 'add_class', '{"class":"urn:ckp:s114-bot/type/Q","open":true}', 'invalid_param', 'open'), ('more than allowed', 'add_property', '{"path":"urn:s114/x","minCount":2,"maxCount":1}', 'op_translate_failed', 'no record could meet it'),
+               ('a pattern that is none', 'add_property', '{"path":"urn:s114/x","minCount":0,"pattern":"([a-z"}', 'op_translate_failed', 'pattern'), ('an unknown severity', 'add_property', '{"path":"urn:s114/x","severity":"loud"}', 'op_translate_failed', 'severity'),
+               ('an empty list', 'add_property', '{"path":"urn:s114/x","in":[]}', 'op_translate_failed', 'in is a list'), ('an empty map', 'set_transition_map', '{"map":{}}', 'op_translate_failed', 'names no state')) v(w, op, d, code, says)
+       CROSS JOIN LATERAL (SELECT pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op(op, CASE op WHEN 'add_class' THEN d ELSE d || jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed')) END)) r) x;
+SELECT pg_temp.ok('a refused change changed nothing', pg_temp.make('s114-bot', 'Bed', '{"x":"y"}')->>'ok' = 'true', pg_temp.r('made')::text);
+
+SELECT pg_temp.bot('b1', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-bot', 'Box'), 'closed', true, 'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.f('size'), 'minCount', 0))))) \g /dev/null
+SELECT pg_temp.ok('a closed type takes only its fields', pg_temp.r('b1')->>'state' = 'applied' AND pg_temp.make('s114-bot', 'Box', '{"size":"L"}')->>'ok' = 'true' AND pg_temp.make('s114-bot', 'Box', '{"note":"x"}')->>'code' = 'shape_violation', concat_ws(' ', pg_temp.r('b1'), pg_temp.r('made')));
+SELECT pg_temp.ok('a new field is let in with it, and it stays closed', pg_temp.bot('b2', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Box'), 'path', pg_temp.f('note'), 'minCount', 0)))->>'state' = 'applied'
+    AND pg_temp.make('s114-bot', 'Box', '{"size":"L","note":"by the door"}')->>'ok' = 'true' AND pg_temp.make('s114-bot', 'Box', '{"other":"x"}')->>'code' = 'shape_violation', pg_temp.r('made')::text);
+SELECT pg_temp.ok('a new name leaves it closed', pg_temp.bot('b3', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-bot', 'Box'), 'label', 'Crate')))->'shows'->'about' = jsonb_build_object('kind', 'type', 'iri', pg_temp.t('s114-bot', 'Box'), 'label', 'Crate')
+    AND pg_temp.make('s114-bot', 'Box', '{"other":"x"}')->>'code' = 'shape_violation', pg_temp.r('b3')::text);
+SELECT pg_temp.ok('closed: false opens it', pg_temp.bot('b4', 's114-bot', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-bot', 'Box'), 'closed', false)))->'shows'->'rules'->'removed' = jsonb_build_array(jsonb_build_object('type', pg_temp.t('s114-bot', 'Box'), 'typeLabel', 'Crate', 'closed', true))
+    AND pg_temp.make('s114-bot', 'Box', '{"size":"L","other":"x"}')->>'ok' = 'true' AND pg_temp.r('b4')->'applied'->>'graph_changed' = 'true', concat_ws(' ', pg_temp.r('b4'), pg_temp.r('made')));
+-- as 0.6.2 left it: a field said twice, and a closed type locked by a field beside it
+SELECT pgrdf.parse_turtle('@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:ckp:s114-bot/type/Old> a <http://www.w3.org/2002/07/owl#Class> . '
+  '<urn:ckp:s114-bot/shape/old--1> a sh:NodeShape ; sh:targetClass <urn:ckp:s114-bot/type/Old> ; sh:property <urn:ckp:s114-bot/shape/old--1/p> ; sh:closed true ; sh:ignoredProperties (<http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:s114/mine>) . <urn:ckp:s114-bot/shape/old--1/p> sh:path <urn:s114/size> ; sh:minCount 0, 1 . '
+  '<urn:ckp:s114-bot/shape/old--size--1> a sh:NodeShape ; sh:targetClass <urn:ckp:s114-bot/type/Old> ; sh:property [ sh:path <urn:s114/size> ; sh:minCount 1 ], <urn:ckp:s114-bot/shape/old--size--1/p> . <urn:ckp:s114-bot/shape/old--size--1/p> sh:path <urn:s114/note> ; sh:minCount 0 .',
+  pgrdf.graph_id('urn:ckp:s114-bot/kernel/ck')) \g /dev/null
+SELECT pg_temp.ok('it is locked', pg_temp.make('s114-bot', 'Old', '{"size":"L","note":"x"}')->>'code' = 'shape_violation' AND pg_temp.make('s114-bot', 'Old')->>'code' = 'shape_violation', pg_temp.r('made')::text);
+SELECT pg_temp.ok('sending the field again clears it all', pg_temp.bot('b5', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Old'), 'path', pg_temp.f('size'), 'minCount', 0)))->>'state' = 'applied'
+    AND pg_temp.make('s114-bot', 'Old', '{"size":"L","note":"x","mine":"y"}')->>'ok' = 'true' AND pg_temp.make('s114-bot', 'Old')->>'ok' = 'true' AND pg_temp.make('s114-bot', 'Old', '{"other":"y"}')->>'code' = 'shape_violation', concat_ws(' ', pg_temp.r('b5'), pg_temp.r('made')));
+SELECT pgrdf.parse_turtle('@prefix sh: <http://www.w3.org/ns/shacl#> . <urn:ckp:s114-bot/shape/both> a sh:NodeShape ; sh:targetClass <urn:ckp:s114-bot/type/One>, <urn:ckp:s114-bot/type/Two> ; sh:property [ sh:path <urn:s114/size> ; sh:minCount 1 ] .', pgrdf.graph_id('urn:ckp:s114-bot/kernel/ck')) \g /dev/null
+SELECT pg_temp.ok('a rule for two types, written by hand, is not touched', r->>'code' = 'op_translate_failed' AND r->>'detail' LIKE '%serves other types too%', r::text) FROM (SELECT pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'One'), 'path', pg_temp.f('size'), 'minCount', 0))) r) x;
+
+SELECT pg_temp.bot('m1', 's114-bot', 'kernel.propose_change', pg_temp.op('set_transition_map', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed'), 'map', '{"planned":["dry","wet"],"dry":["wet"]}'::jsonb))) \g /dev/null
+SELECT pg_temp.bot('m2', 's114-bot', 'kernel.propose_change', pg_temp.op('set_transition_map', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed'), 'map', '{"planned":["wet"],"wet":[]}'::jsonb))) \g /dev/null
+SELECT pg_temp.ok('before the first map the one for all types counted', r->'shows'->'before' ? 'in_progress' AND r->'shows'->'after' = '{"planned":["dry","wet"],"dry":["wet"]}', r::text) FROM pg_temp.r('m1') r;
+SELECT pg_temp.ok('a state leads to exactly what was sent last, one that was not sent stays', r->'shows'->'before' = '{"planned":["dry","wet"],"dry":["wet"]}' AND r->'shows'->'after' = '{"planned":["wet"],"dry":["wet"],"wet":[]}', r::text) FROM pg_temp.r('m2') r;
+SELECT pg_temp.make('s114-bot', 'Bed') \g /dev/null
+SELECT pg_temp.ok('and so do the records', pg_temp.bot('x', 's114-bot', 'instance.transition', jsonb_build_object('id', id, 'to_state', 'dry'))->>'code' = 'invalid_transition' AND pg_temp.bot('x', 's114-bot', 'instance.transition', jsonb_build_object('id', id, 'to_state', 'wet'))->>'ok' = 'true'
+    AND pg_temp.bot('x', 's114-bot', 'instance.transition', jsonb_build_object('id', id, 'to_state', 'planned'))->>'code' = 'invalid_transition', pg_temp.r('x')::text) FROM (SELECT pg_temp.r('made')->>'id' AS id) i;
+SELECT pg_temp.ok('all states taken away: the type still has its own map', r->>'state' = 'applied' AND r->'shows'->'after' = '{"planned":[],"dry":[],"wet":[]}' AND r->'shows'->'records'->>'unmet' = '0', r::text)
+  FROM pg_temp.bot('m3', 's114-bot', 'kernel.propose_change', pg_temp.op('set_transition_map', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Bed'), 'map', '{"planned":[],"dry":[],"wet":[]}'::jsonb))) r;
+
+-- ── B. what is shown is what is so afterwards ────────────────────────────────
+SELECT pg_temp.ok('a new type', r->'shows'->'about' = jsonb_build_object('kind', 'type', 'iri', pg_temp.t('s114-bot', 'Bed'), 'label', 'Bed', 'new', true) AND r->'shows'->'records' = '{"count":0,"unmet":0,"unmetBefore":0,"examples":[]}'
+    AND r->'shows'->'rules'->>'addedCount' = '2' AND r->'shows'->'rules'->>'removedCount' = '0' AND (r->'shows'->>'at')::timestamptz <= now() + interval '1 second'
+    AND pg_temp.row_(r->'shows'->'rules'->'added', 'size') = jsonb_build_object('type', pg_temp.t('s114-bot', 'Bed'), 'typeLabel', 'Bed', 'path', pg_temp.f('size'), 'minCount', 1), r::text) FROM pg_temp.r('a1') r;
+SELECT pg_temp.ok('a rule that changes is in both', pg_temp.row_(r->'removed', 'size')->>'minCount' = '1' AND pg_temp.row_(r->'added', 'size')->>'minCount' = '0' AND r->>'addedCount' = '1' AND r->>'removedCount' = '1', r::text) FROM (SELECT pg_temp.r('a3')->'shows'->'rules' r) x;
+SELECT pg_temp.ok('with every setting that was sent, and those that stayed', pg_temp.row_(r->'added', 'size') = jsonb_build_object('type', pg_temp.t('s114-bot', 'Bed'), 'typeLabel', 'Bed', 'path', pg_temp.f('size'), 'label', 'Size', 'minCount', 0, 'in', '["S","M","L"]'::jsonb, 'message', 'S, M or L'), r::text)
+  FROM (SELECT pg_temp.r('a4')->'shows'->'rules' r) x;
+
+SELECT pg_temp.ok('a rule that was never set: before is the one that counted', r->'shows'->'about' = '{"kind":"policy","label":"agreement"}' AND r->'shows'->'before' = '"bot"' AND r->'shows'->'after' = '"human"', r::text)
+  FROM pg_temp.bot('p1', 's114-sole', 'kernel.propose_change', pg_temp.op('set_kernel_policy', '{"field":"agreement","value":"human"}')) r;
+SELECT pg_temp.ok('a verb and a check are named', a->'shows'->'about' = '{"kind":"verb","label":"s114.beds","new":true}' AND b->'shows'->'about' = '{"kind":"check","label":"s114-check","new":true}', concat_ws(' ', a, b))
+  FROM pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('add_affordance', '{"verb":"s114.beds","query":"SELECT ?s WHERE { ?s a <urn:ckp:s114-bot/type/Bed> }"}')) a
+       CROSS JOIN pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('add_proof_obligation', jsonb_build_object('obligation', 's114-check', 'targetType', pg_temp.t('s114-bot', 'Bed'), 'check', 'no-warnings'))) b;
+
+-- the four rules: what waits shows the same as what takes effect
+SELECT pg_temp.ida('cup '||k, k, 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t(k, 'Cup'), 'label', 'Cup', 'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.f('name'), 'minCount', 0))))) FROM unnest(ARRAY['s114-two', 's114-both', 's114-sole']) k \g /dev/null
+SELECT pg_temp.make(k, 'Cup', jsonb_build_object('name', n)) FROM unnest(ARRAY['s114-two', 's114-both', 's114-sole']) k CROSS JOIN unnest(ARRAY['Old cup', 'New cup']) n \g /dev/null
+SELECT pg_temp.ida('rule '||k, k, 'kernel.propose_change', pg_temp.op('set_kernel_policy', jsonb_build_object('field', 'agreement', 'value', v))) FROM (VALUES ('s114-two', 'bot+bot'), ('s114-both', 'bot+human')) x(k, v) \g /dev/null
+CREATE TEMP TABLE before AS SELECT pg_temp.state() AS s;
+SELECT pg_temp.bot('w '||k, k, 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t(k, 'Cup'), 'path', pg_temp.f('handle')), 'we sell by handle')) FROM unnest(ARRAY['s114-two', 's114-both', 's114-sole']) k \g /dev/null
+SELECT pg_temp.ok('waits, and says what it would do: '||k, r->>'state' = 'pending' AND r->'shows'->'rules'->>'addedCount' = '1' AND r->'shows'->'records'->>'count' = '2' AND r->'shows'->'records'->>'unmet' = '2' AND r->'shows'->'records'->>'unmetBefore' = '0'
+    AND NOT r->'shows'->'records' ? 'checked' AND r->'shows'->'records'->'examples'->0->>'label' = 'New cup' AND jsonb_array_length(r->'shows'->'records'->'examples') = 2 AND NOT r->'shows' ? 'base' AND NOT r->'shows'->'about' ? 'new', r::text)
+  FROM unnest(ARRAY['s114-two', 's114-both', 's114-sole']) k CROSS JOIN LATERAL pg_temp.r('w '||k) r;
+SELECT pg_temp.ok('trying it out left nothing: '||k, pg_temp.make(k, 'Cup', '{"name":"Third"}')->>'ok' = 'true' AND ckp._agreement_rule(k) IS NOT NULL AND (SELECT count(*) FROM ckp.instances i WHERE i.id = format('epoch-%s-%s', k, (SELECT epoch + 1 FROM ckp.kernel_epoch WHERE kernel = k))) = 0
+    AND ckp.verify(pg_temp.r('w '||k)->>'proposal'), pg_temp.r('made')::text) FROM unnest(ARRAY['s114-two', 's114-both', 's114-sole']) k;
+SELECT pg_temp.act('y s114-two', 'local-max-s114-far_a', 's114-far', 'kernel.vote', pg_temp.vote('w s114-two')) \g /dev/null
+SELECT pg_temp.ida('y '||k, k, 'kernel.vote', pg_temp.vote('w '||k)) FROM unnest(ARRAY['s114-both', 's114-sole']) k \g /dev/null
+SELECT pg_temp.ok('it did what it said: '||k, y->>'state' = 'applied' AND y->'shows'->'rules' = w->'shows'->'rules' AND y->'shows'->'records'->>'unmet' = '3' AND pg_temp.make(k, 'Cup', '{"name":"x"}')->>'code' = 'shape_violation'
+    AND pg_temp.bot('x', k, 'instance.update', jsonb_build_object('id', w->'shows'->'records'->'examples'->0->>'id', 'patch', '{"urn:s114/name":"Cup"}'::jsonb))->>'ok' = 'false'
+    AND pg_temp.bot('x', k, 'instance.retire', jsonb_build_object('id', w->'shows'->'records'->'examples'->0->>'id'))->>'ok' = 'false', concat_ws(' ', y, pg_temp.r('x')))
+  FROM unnest(ARRAY['s114-two', 's114-both', 's114-sole']) k CROSS JOIN LATERAL pg_temp.r('w '||k) w CROSS JOIN LATERAL pg_temp.r('y '||k) y;
+SELECT pg_temp.make('s114-sole', 'Cup', '{"name":"Fits","handle":"left"}') \g /dev/null
+SELECT pg_temp.ok('those that did not fit before are counted apart, and are no example', r->'records'->>'count' = '4' AND r->'records'->>'unmet' = '4' AND r->'records'->>'unmetBefore' = '3' AND jsonb_array_length(r->'records'->'examples') = 1 AND r->'records'->'examples'->0->>'label' = 'Fits', r::text)
+  FROM (SELECT pg_temp.bot('w2', 's114-sole', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-sole', 'Cup'), 'path', pg_temp.f('colour'))))->'shows' r) x;
+
+-- ── C. proposal.recall, needsYou, the events ─────────────────────────────────
+SELECT pg_temp.bot('pol', 's114-sole', 'kernel.propose_change', pg_temp.op('set_kernel_policy', '{"field":"agreement","value":"bot"}', 'less to click')) \g /dev/null
+SELECT pg_temp.ok('one event when it starts to wait: '||key_, count(*) = 1 AND min(subject) = format('event.kernel.%s.proposal', min(kernel)) AND bool_and(body->>'id' = pg_temp.r(key_)->>'proposal_iri' AND body->>'state' = 'pending' AND body->'waitingFor' = w AND body->'by'->>'workspace' = kernel AND body->>'op' = op
+    AND body->'about' = pg_temp.r(key_)->'shows'->'about' AND headers->>'by' = format('urn:ckp:participant:local-ida-%s_a', kernel) AND headers ? 'Ck-Seq' AND headers ? 'Nats-Msg-Id' AND NOT body ? 'reason'), string_agg(concat_ws(' ', subject, body, headers), ' '))
+  FROM (VALUES ('w s114-two', 's114-two', 'add_property', '["other-bot"]'::jsonb), ('w s114-both', 's114-both', 'add_property', '["person"]'), ('pol', 's114-sole', 'set_kernel_policy', '["person"]')) v(key_, kernel, op, w) JOIN told t ON t.k = v.key_ GROUP BY key_;
+SELECT pg_temp.ok('one when it ends', count(*) = 1 AND min(body->>'state') = 'applied' AND bool_and(body->'waitingFor' = '[]'), string_agg(body::text, ' ')) FROM told WHERE k = 'y s114-both';
+SELECT pg_temp.ok('none for what takes effect at once', NOT EXISTS (SELECT 1 FROM told WHERE k IN ('a1', 'a3', 'm1', 'p1')), (SELECT string_agg(k, ' ') FROM told));
+SELECT pg_temp.ok('what waits, the newest first', r->>'ok' = 'true' AND r->>'kernel' = 's114-sole' AND r->'counts' = '{"pending":2,"needsPerson":2}' AND r->>'more' = '0' AND r->'proposals'->0->>'id' = pg_temp.r('pol')->>'proposal_iri' AND r->'proposals'->1->>'id' = pg_temp.r('w2')->>'proposal_iri', r::text)
+  FROM pg_temp.ida('l1', 's114-sole', 'proposal.recall') r;
+SELECT pg_temp.ok('with everything a person needs', p->>'op' = 'set_kernel_policy' AND p->>'kernel' = 's114-sole' AND p->>'state' = 'pending' AND p->>'reason' = 'less to click' AND NOT p ? 'stateReason' AND NOT p ? 'outdated' AND p->'by'->>'workspace' = 's114-sole' AND p->'detail' = '{"field":"agreement","value":"bot"}'
+    AND p->'agreement'->'waitingFor' = '["person"]' AND p->'agreement'->'approvedBy'->0->>'reason' = 'less to click' AND p->'shows' = pg_temp.r('pol')->'shows' AND p->'shows'->>'before' = 'human' AND p->>'at' IS NOT NULL, p::text) FROM (SELECT pg_temp.r('l1')->'proposals'->0 p) x;
+SELECT pg_temp.ok('by its id the same, from any kernel', r->'proposals' = jsonb_build_array(pg_temp.r('l1')->'proposals'->0) AND r->>'kernel' = 's114-far' AND r->'counts'->>'pending' = '0', r::text)
+  FROM pg_temp.act('x', 'local-max-s114-far_a', 's114-far', 'proposal.recall', jsonb_build_object('id', pg_temp.r('pol')->>'proposal_iri')) r;
+SELECT pg_temp.ok('what ended', pg_temp.bot('x', 's114-sole', 'proposal.recall', '{"state":"applied","limit":2}')->'proposals'->0->'shows'->'records'->>'unmet' = '3' AND pg_temp.r('x')->>'more' = '1' AND pg_temp.r('x')->'proposals'->0->'agreement'->>'state' = 'settled', pg_temp.r('x')::text);
+SELECT pg_temp.ok('refused: '||c, r->>'ok' = 'false' AND r->>'code' = c, r::text) FROM (VALUES ('{"state":"open"}'::jsonb, 'invalid_state'), ('{"id":"ckp://Proposal#none"}', 'unknown_proposal')) v(p, c) CROSS JOIN LATERAL pg_temp.bot('x', 's114-sole', 'proposal.recall', p) r;
+SELECT pg_temp.ok('a new chat is told what waits for the person', r->>'pending' = '2' AND jsonb_array_length(r->'needsYou') = 2 AND r->'needsYou'->0 = jsonb_build_object('id', pg_temp.r('pol')->>'proposal_iri', 'op', 'set_kernel_policy', 'about', '{"kind":"policy","label":"agreement"}'::jsonb,
+    'by', pg_temp.r('l1')->'proposals'->0->'by', 'reason', 'less to click', 'waitingFor', '["person"]'::jsonb), r::text) FROM (SELECT pg_temp.bot('x', 's114-sole', 'authority.mine')->'proposals' r) x;
+BEGIN; SET TRANSACTION READ ONLY;
+SELECT set_config('ckp.requester', 'local-ida', true), set_config('ckp.project', 's114-sole', true) \g /dev/null
+SELECT ckp.recall_proposals('{}')->>'ok' = 'true' AND ckp.recall_proposals('{}')->'counts'->>'pending' = '2' AS reads \gset
+COMMIT;
+SELECT pg_temp.ok('it only looks', :'reads'::boolean AND ckp._only_looks('proposal.recall'), :'reads');
+SELECT pg_temp.ok('the person says no, with a reason', r->>'state' = 'rejected' AND p->>'reason' = 'less to click' AND p->>'stateReason' = 'I want to be asked' AND p->>'state' = 'rejected' AND p->'agreement'->'rejectedBy'->0->>'reason' = 'I want to be asked', concat_ws(' ', r, p))
+  FROM pg_temp.ida('no', 's114-sole', 'kernel.vote', pg_temp.vote('pol', 'reject', 'I want to be asked')) r CROSS JOIN LATERAL (SELECT pg_temp.bot('x', 's114-sole', 'proposal.recall', '{"state":"rejected"}')->'proposals'->0 p) x;
+SELECT pg_temp.ok('and that is told once', count(*) = 1 AND min(body->>'state') = 'rejected', string_agg(body::text, ' ')) FROM told WHERE k = 'no';
+SELECT pg_temp.ok('no two messages of one kernel have the same number', count(*) = count(DISTINCT (subject, headers->>'Ck-Seq')), string_agg(headers->>'Ck-Seq', ' ')) FROM told;
+
+-- ── D. what was shown is what takes effect ───────────────────────────────────
+SELECT pg_temp.bot('d'||n, 's114-sole', 'kernel.propose_change', pg_temp.op(op, d)) FROM (VALUES (1, 'add_property', '{"path":"urn:s114/colour","minCount":0,"pattern":"^[a-z]+$"}'::jsonb), (2, 'add_property', '{"path":"urn:s114/weight","minCount":0}'), (3, 'set_transition_map', '{"map":{"planned":["sold"]}}'), (4, 'set_transition_map', '{"map":{"planned":["broken"]}}')) v(n, op, x)
+  CROSS JOIN LATERAL (SELECT x || jsonb_build_object('targetClass', pg_temp.t('s114-sole', 'Cup')) AS d) y \g /dev/null
+SELECT pg_temp.ida('d'||n||' yes', 's114-sole', 'kernel.vote', pg_temp.vote('d'||n)) FROM unnest(ARRAY[1, 3]) n \g /dev/null
+SELECT pg_temp.ok('two for one field: the other one is marked in the list, and only that', (SELECT string_agg(k, ' ' ORDER BY k) FROM res JOIN jsonb_array_elements(r.l->'proposals') p ON p->>'id' = res.r->>'proposal_iri' AND p->'outdated'->>'code' = 'rules_changed' AND length(p->'outdated'->>'hint') > 20) = 'd4 w2' AND jsonb_array_length(r.l->'proposals') = 3, r.l::text)
+  FROM (SELECT pg_temp.ida('l', 's114-sole', 'proposal.recall') l) r;
+SELECT pg_temp.ok('a yes ends it without the change', r->>'ok' = 'true' AND r->>'state' = 'rejected' AND r->'refusal'->>'code' = 'rules_changed' AND NOT r ? 'applied' AND pg_temp.make('s114-sole', 'Cup', '{"handle":"left"}')->>'ok' = 'true', r::text) FROM pg_temp.ida('x', 's114-sole', 'kernel.vote', pg_temp.vote('w2')) r;
+SELECT pg_temp.ok('and says why', p->>'state' = 'rejected' AND p->>'stateReason' LIKE 'what this changes in s114-sole is not what it was%', p::text) FROM (SELECT pg_temp.bot('x', 's114-sole', 'proposal.recall', jsonb_build_object('id', pg_temp.r('w2')->>'proposal'))->'proposals'->0 p) x;
+SELECT pg_temp.ok('two for different fields both take effect', r->>'state' = 'applied' AND r->'shows'->'rules'->>'addedCount' = '1', r::text) FROM pg_temp.ida('x', 's114-sole', 'kernel.vote', pg_temp.vote('d2')) r;
+SELECT pg_temp.ok('kernel.apply ends one that was overtaken too', r->>'ok' = 'false' AND r->>'state' = 'rejected' AND r->>'code' = 'rules_changed', r::text)
+  FROM pg_temp.ida('x', 's114-sole', 'kernel.apply', jsonb_build_object('about', pg_temp.r('d4')->>'proposal_iri')) r;
+SELECT pg_temp.ok('nobody is asked about a change that can not take effect: '||w, r->>'ok' = 'false' AND NOT EXISTS (SELECT 1 FROM told WHERE k = 'none') AND pg_temp.bot('x', 's114-sole', 'proposal.recall')->'counts'->>'pending' = '0', r::text)
+  FROM (VALUES ('a broken pattern', '{"path":"urn:s114/colour","pattern":"([a-z"}'::jsonb), ('no number', '{"path":"urn:s114/colour","minCount":"two"}')) v(w, d) CROSS JOIN LATERAL pg_temp.bot('none', 's114-sole', 'kernel.propose_change', pg_temp.op('add_property', d || jsonb_build_object('targetClass', pg_temp.t('s114-sole', 'Cup')))) r;
+
+-- ── E. modules ───────────────────────────────────────────────────────────────
+SELECT pg_temp.load('garden', '<'||pg_temp.m('garden')||'> a owl:Ontology ; rdfs:label "Garden" . '||pg_temp.shape('Plant', 'name')||pg_temp.shape('Tree', 'height')||'<urn:s114/Tree> rdfs:subClassOf <urn:s114/Plant> .') \g /dev/null
+SELECT pg_temp.load('pots', '<'||pg_temp.m('pots')||'> a owl:Ontology ; rdfs:label "Pots" . '||pg_temp.shape('Pot', 'name')) \g /dev/null
+SELECT pg_temp.load('strict', 'c:VoteShape sh:property <urn:s114/v> . <urn:s114/v> sh:path c:client ; sh:minCount 1 . <urn:s114/any> a sh:NodeShape ; sh:targetSubjectsOf <urn:s114/zz> ; sh:property <urn:s114/any/p> . <urn:s114/any/p> sh:path <urn:s114/yy> ; sh:minCount 1 . '||pg_temp.shape('Axe', 'blade')) \g /dev/null
+SELECT pg_temp.load('above', '<'||pg_temp.t('s114-sole', 'Cup')||'> rdfs:subClassOf <urn:s114/Thing> . '||pg_temp.shape('Thing', 'owner')) \g /dev/null
+SELECT pg_temp.ok('a module shows what its rules demand', r->>'state' = 'pending' AND r->'shows'->'about' = jsonb_build_object('kind', 'module', 'iri', pg_temp.m('garden'), 'label', 'Garden', 'new', true) AND r->'shows'->'rules'->>'addedCount' = '2' AND r->'shows'->'rules'->'added'->0->>'typeLabel' = 'Plant'
+    AND r->'shows'->'rules'->>'removedCount' = '0', r::text) FROM pg_temp.bot('e1', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('garden')))) r;
+SELECT pg_temp.ok('one that adds to the law shows that first, then what holds for any type', a->0->>'law' = 'true' AND a->0->>'type' = pg_temp.c('Vote') AND a->0->>'path' = pg_temp.c('client') AND a->1->>'anyType' = 'true' AND NOT a->1 ? 'type' AND a->2->>'type' = 'urn:s114/Axe'
+    AND (r->'shows'->'records'->>'unmet')::int > 0, r::text) FROM (SELECT r, r->'shows'->'rules'->'added' a FROM pg_temp.bot('e2', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('strict')))) r) x;
+SELECT pg_temp.ok('a type that gets the rules of another one', a @> jsonb_build_array(jsonb_build_object('type', pg_temp.t('s114-sole', 'Cup'), 'typeLabel', 'Cup', 'inherits', 'urn:s114/Thing')) AND r->'shows'->'rules'->>'addedCount' = '2' AND (r->'shows'->'records'->>'count')::int >= 5
+    AND r->'shows'->'records'->>'unmet' = r->'shows'->'records'->>'count', r::text) FROM (SELECT r, r->'shows'->'rules'->'added' a FROM pg_temp.bot('e3', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('above')))) r) x;
+SELECT pg_temp.ida('e1 yes', 's114-sole', 'kernel.vote', pg_temp.vote('e1')) \g /dev/null
+SELECT pg_temp.ida('pots yes', 's114-sole', 'kernel.vote', jsonb_build_object('about', r->>'proposal_iri', 'value', 'approve')) FROM pg_temp.bot('pots', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('pots')))) r \g /dev/null
+SELECT pg_temp.bot('x', 's114-sole', 'instance.create', '{"type":"urn:s114/Plant","urn:s114/name":"Rose"}'), pg_temp.bot('x', 's114-sole', 'instance.create', '{"type":"urn:s114/Pot","urn:s114/name":"Clay"}') \g /dev/null
+SELECT pg_temp.load('garden', pg_temp.shape('Plant', 'colour')) \g /dev/null
+SELECT pg_temp.ok('an update shows only what is new against what was agreed on', r->'shows'->'rules'->>'addedCount' = '1' AND pg_temp.row_(r->'shows'->'rules'->'added', 'colour')->>'minCount' = '1' AND r->'shows'->'rules'->>'removedCount' = '0' AND NOT r->'shows'->'about' ? 'new' AND r->'shows'->'records'->>'unmet' = '1', r::text)
+  FROM pg_temp.bot('e4', 's114-sole', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('garden')))) r;
+SELECT pg_temp.load('garden', pg_temp.shape('Plant', 'age')) \g /dev/null
+SELECT pg_temp.ok('changed while it waits: marked before anybody votes', p->'outdated'->>'code' = 'module_changed' AND p->>'state' = 'pending', p::text) FROM (SELECT pg_temp.bot('x', 's114-sole', 'proposal.recall', jsonb_build_object('id', pg_temp.r('e4')->>'proposal_iri'))->'proposals'->0 p) x;
+
+SELECT pg_temp.ok('a removal: a record of it could not be changed any more', r->'shows'->'rules'->>'removedCount' = '1' AND r->'shows'->'records'->>'count' = '1' AND r->'shows'->'records'->>'unmet' = '1' AND r->'shows'->'records'->>'unmetBefore' = '0' AND r->'detail'->'module'->>'label' = 'Pots' AND r->'detail'->'module' ? 'adoptedAt' AND NOT r->'detail'->'module' ? 'missing', r::text)
+  FROM pg_temp.bot('g1', 's114-sole', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', pg_temp.m('pots')))) r;
+SELECT pg_temp.ok('a list with one entry gives a list of cards', jsonb_array_length(r->'detail'->'modules') = 1 AND NOT r->'detail' ? 'module' AND r->'shows'->'about'->>'label' = 'Pots', r::text) FROM pg_temp.bot('x', 's114-sole', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', jsonb_build_array(pg_temp.m('pots'))))) r;
+SELECT pg_temp.ok('refused: '||w, r->>'ok' = 'false' AND r->>'code' = c, r::text) FROM (VALUES ('one of two is not adopted', jsonb_build_array(pg_temp.m('pots'), pg_temp.m('above')), 'not_adopted'), ('an empty list', '[]', 'invalid_param'), ('one twice', jsonb_build_array(pg_temp.m('pots'), pg_temp.m('pots')), 'invalid_param')) v(w, a, c)
+  CROSS JOIN LATERAL pg_temp.bot('x', 's114-sole', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', a))) r;
+-- both lose their content, and the kernel can record nothing
+SELECT pgrdf.clear_graph(pgrdf.graph_id(pg_temp.m(k))) FROM unnest(ARRAY['garden', 'pots']) k \g /dev/null
+SELECT pg_temp.ok('the kernel is stuck', pg_temp.make('s114-sole', 'Cup', '{"handle":"left"}')->>'ok' = 'false', pg_temp.r('made')::text);
+SELECT pg_temp.ok('one alone does not help, and the refusal names the other', r->>'code' = 'modules_missing' AND r->'also' = jsonb_build_array(pg_temp.m('pots')) AND r->>'hint' LIKE '%'||pg_temp.m('pots')||'%', r::text) FROM pg_temp.bot('x', 's114-sole', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', pg_temp.m('garden')))) r;
+SELECT pg_temp.ok('both together: the cards know their names and that the content is gone', r->>'state' = 'pending' AND r->'detail'->'modules'->0 @> '{"label":"Garden","missing":true,"adopted":true}' AND r->'detail'->'modules'->1 @> '{"label":"Pots","missing":true}' AND r->'detail'->'modules'->1->'types'->0->>'label' = 'Pot'
+    AND r->'shows'->'about' = '{"kind":"module","count":2}' AND (r->'shows'->'rules'->>'removedCount')::int >= 3 AND r->'shows'->'records'->>'unmet' = '2', r::text)
+  FROM pg_temp.bot('g2', 's114-sole', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', jsonb_build_array(pg_temp.m('garden'), pg_temp.m('pots'))), 'their content is gone')) r;
+SELECT pg_temp.ida('g2 yes', 's114-sole', 'kernel.vote', pg_temp.vote('g2')) \g /dev/null
+SELECT pg_temp.ok('one yes, and it records again', r->>'state' = 'applied' AND jsonb_array_length(r->'applied'->'dropped') = 2 AND ckp._adopted_graphs('s114-sole') = '{}' AND pg_temp.make('s114-sole', 'Cup', '{"handle":"left"}')->>'ok' = 'true', concat_ws(' ', r, pg_temp.r('made'))) FROM pg_temp.r('g2 yes') r;
+
+-- who changes rules that others adopted sees who uses them
+SELECT pg_temp.bot('x', 's114-giver', 'kernel.propose_change', pg_temp.op('add_class', jsonb_build_object('class', pg_temp.t('s114-giver', 'Leaf'), 'label', 'Leaf', 'properties', jsonb_build_array(jsonb_build_object('path', pg_temp.f('name')))))) \g /dev/null
+SELECT pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', 'urn:ckp:s114-giver/kernel/ck'))) \g /dev/null
+SELECT pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', pg_temp.t('s114-giver', 'Leaf'), pg_temp.f('name'), 'Oak')) \g /dev/null
+SELECT pg_temp.ok('usedBy', r->'shows'->'usedBy' = '{"count":1,"kernels":[{"name":"s114-bot","records":1}]}' AND r->'shows'->'records'->>'count' = '0', r::text) FROM pg_temp.bot('x', 's114-giver', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-giver', 'Leaf'), 'path', pg_temp.f('colour'), 'minCount', 0))) r;
+
+-- the law stays on
+SELECT pg_temp.ok('a signal without its fields is refused', pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', pg_temp.c('Signal')))->>'code' = 'shape_violation', pg_temp.r('x')::text);
+SELECT pg_temp.load(k, x) FROM (VALUES ('off', 'c:SignalShape sh:deactivated true .'), ('soft', 'c:SignalShape sh:severity sh:Warning .'), ('tools', pg_temp.shape('Saw', 'blade'))) v(k, x) \g /dev/null
+SELECT pg_temp.ok('no module switches it off: '||k||', '||w, r->>'ok' = 'false' AND r->>'code' = 'law_weakened' AND r->>'hint' LIKE '%SignalShape%', r::text)
+  FROM unnest(ARRAY['off', 'soft']) k CROSS JOIN LATERAL (VALUES ('by proposal', pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m(k))))),
+    ('by a plain record', pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', pg_temp.c('Adoption'), 'adopts', pg_temp.m(k), 'intoProject', 'urn:ckp:project:s114-bot', 'sourceDigest', repeat('a', 64), 'intoEpoch', 0)))) v(w, r);
+SELECT pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('adopt_module', jsonb_build_object('adopts', pg_temp.m('tools')))) \g /dev/null
+SELECT pg_temp.load('tools', 'c:SignalShape sh:deactivated true ; sh:severity sh:Warning . <urn:s114/SawShape> sh:deactivated true .') \g /dev/null
+SELECT pg_temp.ok('nor one that learns it later, while its own rules are its own', pg_temp.r('x')->>'state' = 'applied' AND pg_temp.bot('y', 's114-bot', 'instance.create', jsonb_build_object('type', pg_temp.c('Signal')))->>'code' = 'shape_violation'
+    AND pg_temp.bot('z', 's114-bot', 'instance.create', '{"type":"urn:s114/Saw"}')->>'ok' = 'true', concat_ws(' ', pg_temp.r('x'), pg_temp.r('y'), pg_temp.r('z')));
+SELECT pg_temp.ok('what was proved is still proved', count(*) > 0 AND bool_and(ckp.verify(i.id)), string_agg(i.id, ' ') FILTER (WHERE NOT ckp.verify(i.id))) FROM ckp.instances i WHERE i.body->>'type' = pg_temp.c('Proposal');

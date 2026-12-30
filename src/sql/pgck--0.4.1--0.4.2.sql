@@ -77,6 +77,7 @@ ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS nodeshapes INTEGER;
 ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS properties INTEGER;
 ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS asserted INTEGER;
 ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS types TEXT[];   -- 0.6.2
+ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS rules JSONB;    -- 0.6.3
 -- 0.4.101 — D-1 and E-1 JOIN THE INSTALL FLOOR.
 --
 -- Found by installing 0.4.100 into a VIRGIN database on pgck.localhost rather
@@ -147,6 +148,7 @@ BEGIN
   PERFORM pg_catalog.pg_extension_config_dump('ckp.outbox_seq_seq', '');
   PERFORM pg_catalog.pg_extension_config_dump('ckp.adoption_pins', '');
   PERFORM pg_catalog.pg_extension_config_dump('ckp.arrivals', '');
+  PERFORM pg_catalog.pg_extension_config_dump('ckp.shown', '');   -- 0.6.3
   -- 0.4.80 — ckp.config CARRIES THE SIGNING KEY, so it must survive a
   -- dump/restore or a restore brings back every sealed fact and loses the key
   -- that signs them: history restored, proofs unverifiable. (Until 0.4.80 this

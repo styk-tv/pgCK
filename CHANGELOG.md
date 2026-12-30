@@ -3,6 +3,46 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.6.3 — in progress
+
+**Whoever has to agree to a change sees what it does**
+
+- `proposal.recall {id, state, limit}` shows the changes that wait for somebody, or that ended: why each one was proposed, by
+  whom, who agreed and who is still asked, and what it would do. It only reads. A person was asked to agree to an op and a few
+  names before, and the reason was nowhere.
+- `shows`, in the reply of `kernel.propose_change` and in `proposal.recall`, says what a change does. `rules` has what will be
+  asked for and what no longer will, field by field, in the words of `add_class`. `records` says how many records of this
+  kernel are concerned and how many of them would not meet the rules, with examples: these can't be changed any more until
+  they are put right. `before` and `after` are for a policy and a state map, and `usedBy` names the kernels that have adopted
+  the rules that change. A module that adds to a type of the law shows that first.
+- A change that waits is tried out by the steps that will carry it out, and undone. One that can't take effect is refused
+  before anybody is asked, and so is a `pattern` that is no pattern.
+- What was shown is what takes effect. When the rules a proposal would change are others by now, it ends with
+  `rules_changed`. `outdated` in `proposal.recall` says so before anybody votes. Two changes that have nothing to do with each
+  other both take effect.
+- `authority.mine` has `proposals`: how many wait, and up to three that wait for the person or for this workspace.
+- `event.kernel.<kernel>.proposal` tells when a change starts to wait, with every vote on it, and when it ends.
+
+**Security**
+
+- No module switches the law off. One that says `sh:deactivated`, `sh:severity` or `sh:ignoredProperties` about a shape of
+  the law is refused with `law_weakened`, and what a module says about one later stays out of the rules. It took effect
+  before, also when the module said so only after it was adopted, and nobody was told.
+
+**Changed**
+
+- A change of a type takes effect as it was said. What is sent takes the place of what was there, and what is not sent stays.
+  `null` takes a setting away. A field that was sent again as optional was still mandatory, the state map of a type only
+  grew, and a new field on a closed type locked the type.
+- `minCount` left out means 1 for a new field only. For a field that is there it stays as it is.
+- The fields of a type take `label`, `nodeKind`, `in`, `pattern`, `minLength`, `message` and `severity` as well. A setting
+  that is not known is refused with `invalid_param`. It was dropped without a word.
+- `applied` has `removed_quads`, and `graph_changed` is true when something is only taken away.
+- `drop_module {adopts}` takes a list too, all of them or none. When the content of several modules was gone, none of them could
+  be removed, and the kernel could record nothing. A module whose content is gone is shown with its name and `missing`.
+- Somebody who is signed in while a new workspace connects can reach its kernel at once. It took a new connection before.
+
+
 ## 0.6.2 — 2026-12-30
 
 **Adopting a module needs the same agreement as any other change**

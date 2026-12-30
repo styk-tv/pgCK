@@ -388,7 +388,9 @@ async fn run_callout(client: async_nats::Client, ctx: CalloutContext) {
         // GucSetting::get() is postgres FFI, and pgrx 0.19 panics on it from a
         // non-postgres thread (guc.rs:194). The first live request did exactly
         // that and killed this task silently (measured on the bench, 0.4.34).
+        let announced = crate::inbound_dispatch::announced();
         let (admit_anonymous, kernels) = crate::callout_policy();
+        let kernels = announced.and(kernels);
         let (response, arrival) = crate::auth_callout::handle_request(
             request_jwt,
             ctx.auth,

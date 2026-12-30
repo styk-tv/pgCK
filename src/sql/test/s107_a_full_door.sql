@@ -67,7 +67,7 @@ SELECT format('CALL pg_temp.count_opened(%L, %L)', verb, format('ckp._dispatch_s
   ('adoption.check', '{}'), ('fleet.adoptions', '{}'), ('concept.match', '{"term":"Decision"}'), ('instance.explain', '{"id":"CLAIM"}'), ('instance.get', '{"id":"CLAIM"}'),
   ('instance.query', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}'), ('instance.verify', '{"id":"CLAIM"}'), ('provenance', '{"id":"CLAIM"}'),
   ('instance.reach', '{"from":"urn:ckp:s107-one/kernel","via":"https://conceptkernel.org/ontology/v3.11/core#inProject"}'), ('kernels.list', '{}'),
-  ('project.resolve', '{"kernel":"s107-one"}'), ('snapshot.board', '{}'), ('surface.explain', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}'),
+  ('project.resolve', '{"kernel":"s107-one"}'), ('proposal.recall', '{}'), ('snapshot.board', '{}'), ('surface.explain', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}'),
   ('surface.grounding', '{}'), ('surface.refusals', '{}'), ('surface.typecheck', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}'),
   ('surface.unshaped', '{}')) v(verb, payload) \gexec
 
@@ -79,6 +79,10 @@ CALL pg_temp.count_opened('what a module is', $q$jsonb_build_object('takes', ckp
 -- and what is not here at all. A number that is NULL says nothing about which graph is meant
 CALL pg_temp.count_opened('what is not here', $q$jsonb_build_object('card', ckp._module_card('urn:s107:none', 's107-one'), 'marks', ckp._graph_marks(ARRAY['urn:s107:none']), 'no', ckp._adoption_refusal(
   '{"type":"https://conceptkernel.org/ontology/v3.11/core#Adoption","https://conceptkernel.org/ontology/v3.11/core#intoProject":"urn:ckp:project:s107-none"}', 'urn:ckp:participant:local-kay-s107-one_a'))$q$);
+-- 0.6.3: what a change does is read from the rules, before and after it
+CALL pg_temp.count_opened('what a change does', $q$jsonb_build_object('book', ckp._book(NULL), 'here', ckp._book(pgrdf.graph_id('urn:ckp:s107-one/shapes/composed')), 'speaks', ckp._speaks_of(NULL, ARRAY['urn:ckp:core', 'urn:s107:none']),
+  'below', ckp._and_below(ARRAY['urn:s107:A'], NULL), 'called', ckp._called('urn:s107:A', NULL), 'states', ckp._state_map('urn:s107:A', NULL), 'closed', ckp._own_closed('urn:s107:A', NULL), 'said', ckp._said_in(NULL),
+  'types', ckp._datatypes(NULL), 'gone', ckp._gone_modules('s107-one'), 'weak', ckp._weakens_law('urn:s107:none'), 'used', ckp._used_by('s107-one', ARRAY['urn:s107:A']))$q$);
 RESET plan_cache_mode;
 
 -- Calls that judge a record go through pgrdf.validate.
@@ -137,3 +141,18 @@ BEGIN
   RAISE NOTICE 's107 PASS (surface.check looks % times at the list of graphs, not once for each)', v_n;
 END $$;
 SELECT count(pgrdf.drop_graph(pgrdf.graph_id('urn:s107:g'||n), true)) FROM generate_series(1, 200) n \g /dev/null
+
+-- 0.6.3: the engine keeps a count for each graph. After a write to its table that it did not do itself it trusts none
+-- of them, and whoever asks for the list of graphs counts them all again.
+SELECT pgrdf.recount_graph(g.graph_id) FROM pgrdf.graph_inventory() g WHERE NOT g.counts_verified \g /dev/null
+SELECT pgrdf.parse_turtle('@prefix sh: <http://www.w3.org/ns/shacl#> . <https://conceptkernel.org/ontology/v3.11/core#SignalShape> sh:deactivated true .', pgrdf.graph_id('urn:ckp:module:s107')) \g /dev/null
+SELECT ckp._dispatch_safe('kernel.propose_change', jsonb_build_object('op', op, 'detail', d::jsonb || '{"targetClass":"urn:ckp:s107-one/type/T1"}'))->>'state' AS state FROM (VALUES ('add_property', '{"path":"urn:s107:f","in":["a","b"]}'),
+  ('add_property', '{"path":"urn:s107:f","minCount":0,"in":["c"]}'), ('set_transition_map', '{"map":{"planned":["done"]}}'), ('set_transition_map', '{"map":{"planned":[]}}')) v(op, d) \g /dev/null
+DO $$
+DECLARE v_n int;
+BEGIN
+  SELECT count(*) INTO v_n FROM pgrdf.graph_inventory() g WHERE NOT g.counts_verified AND g.graph_id > 0;
+  IF v_n > 0 THEN RAISE EXCEPTION 's107 FAIL (after a change the engine does not trust % of its counts)', v_n; END IF;
+  IF NOT EXISTS (SELECT 1 FROM ckp._weakening(pgrdf.graph_id('urn:ckp:module:s107'), pgrdf.graph_id('urn:ckp:core'))) THEN RAISE EXCEPTION 's107 FAIL: nothing was taken out of the joined rules'; END IF;
+  RAISE NOTICE 's107 PASS (a change of the rules leaves the counts of the engine as they are)';
+END $$;

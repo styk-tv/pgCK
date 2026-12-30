@@ -347,6 +347,12 @@ CREATE TABLE IF NOT EXISTS ckp.composed (
   project text PRIMARY KEY,
   made_of text NOT NULL
 );
+-- 0.6.3 — what a change was shown to do, for whoever has to agree to it.
+CREATE TABLE IF NOT EXISTS ckp.shown (
+  proposal text PRIMARY KEY,
+  shows    jsonb NOT NULL,
+  base     jsonb
+);
 -- 0.5.4 — the decisions that name a workspace.
 CREATE INDEX IF NOT EXISTS instances_shared_idx ON ckp.instances
   USING gin ((body->'https://conceptkernel.org/ontology/v3.11/core#sharedWith'))
@@ -477,6 +483,8 @@ INSERT INTO ckp.affordance_registry (kernel, verb, in_topic, plane) VALUES
   -- 0.5.3 — workspace memory
   ('pgck','decision.record',      'input.kernel.pgck.action.decision.record',      'instance'),
   ('pgck','decision.recall',      'input.kernel.pgck.action.decision.recall',      'instance'),
+  -- 0.6.3 — the changes that wait for somebody
+  ('pgck','proposal.recall',      'input.kernel.pgck.action.proposal.recall',      'instance'),
   -- 0.5.8 — waves
   ('pgck','wave.open',            'input.kernel.pgck.action.wave.open',            'instance'),
   ('pgck','wave.invite',          'input.kernel.pgck.action.wave.invite',          'instance'),
@@ -909,6 +917,7 @@ BEGIN
   ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS asserted INTEGER;
   -- 0.6.2: and which types it had, so that an update can name what comes and what goes
   ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS types TEXT[];
+  ALTER TABLE ckp.adoption_pins ADD COLUMN IF NOT EXISTS rules JSONB;   -- 0.6.3: what its rules were then
   -- 0.4.65 — the obligation registry (§5b): governed proof-producers run at
   -- seal-exit. Registered only through add_proof_obligation (propose→vote→
   -- apply); consulted by ckp.seal via ckp._run_proof_obligations.
@@ -1281,14 +1290,45 @@ AS $function$ SELECT ckp._body_to_ttl(p_body, p_subj, NULL) $function$
 
 CREATE OR REPLACE FUNCTION ckp._body_to_ttl(p_body jsonb, p_subj text, p_shapes_graph integer)
  RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT ckp._body_to_ttl(p_body, p_subj, p_shapes_graph, ckp._datatypes(p_shapes_graph)) $function$
+;
+
+-- The datatype these rules declare for each field.
+CREATE OR REPLACE FUNCTION ckp._datatypes(p_shapes_graph integer)
+ RETURNS jsonb
  LANGUAGE plpgsql
- SECURITY DEFINER
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE v_dt jsonb := '{}'; j jsonb;
+BEGIN
+  IF p_shapes_graph IS NULL THEN RETURN v_dt; END IF;
+  FOR j IN SELECT * FROM pgrdf.sparql(format($q$
+      PREFIX sh: <http://www.w3.org/ns/shacl#>
+      SELECT ?path ?dt WHERE { GRAPH <%s> { ?s sh:property ?p . ?p sh:path ?path ; sh:datatype ?dt } }
+    $q$, (SELECT iri FROM pgrdf._pgrdf_graphs WHERE graph_id = p_shapes_graph)))
+  LOOP
+    v_dt := v_dt || jsonb_build_object(j->>'path', j->>'dt');
+  END LOOP;
+  RETURN v_dt;
+END;
+$function$
+;
+
+-- With the datatypes at hand, for whoever writes many records.
+CREATE OR REPLACE FUNCTION ckp._body_to_ttl(p_body jsonb, p_subj text, p_shapes_graph integer, p_datatypes jsonb)
+ RETURNS text
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
 DECLARE
   v_type text := p_body->>'type';
   v_ttl text; v_key text; v_val jsonb; v_obj text; s text;
-  v_dt jsonb := '{}'::jsonb; j jsonb; v_giri text; v_d text;
+  v_dt jsonb := COALESCE(p_datatypes, '{}'); v_d text;
 BEGIN
   -- 0.6.0: the names in it are IRIs, or there is no record. Values that are none are texts.
   SELECT x.what||' "'||left(x.said, 80)||'"' INTO s FROM (
@@ -1299,16 +1339,6 @@ BEGIN
    ORDER BY x.n LIMIT 1;
   IF FOUND THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'ckp.seal: not_an_iri — '||s; END IF;
-  IF p_shapes_graph IS NOT NULL THEN
-    SELECT iri INTO v_giri FROM pgrdf._pgrdf_graphs WHERE graph_id = p_shapes_graph;
-    FOR j IN SELECT * FROM pgrdf.sparql(format($q$
-        PREFIX sh: <http://www.w3.org/ns/shacl#>
-        SELECT ?path ?dt WHERE { GRAPH <%s> { ?s sh:property ?p . ?p sh:path ?path ; sh:datatype ?dt } }
-      $q$, v_giri))
-    LOOP
-      v_dt := v_dt || jsonb_build_object(j->>'path', j->>'dt');
-    END LOOP;
-  END IF;
 
   v_ttl := '<'||p_subj||'> a <'||COALESCE(v_type,'urn:ckp:Unknown')||'> .'||chr(10);
   FOR v_key, v_val IN SELECT key, value FROM jsonb_each(p_body)
@@ -1469,6 +1499,9 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_workspace', 'kernel', v_kernel,
       'hint', format('which modules belong to %s is said by that workspace or its person. Ask it to adopt the module, or to replace the adoption', v_kernel));
   END IF;
+  -- 0.6.3: whoever may adopt, no module weakens the law
+  IF p_op = 'adopt_module' AND NOT EXISTS (SELECT 1 FROM ckp.instances i WHERE i.id = p_id AND i.body->>(C||'adopts') = p_body->>(C||'adopts'))
+     AND ckp._weakens_law(p_body->>(C||'adopts')) IS NOT NULL THEN RETURN ckp._weakens_law(p_body->>(C||'adopts')); END IF;
   v_rule := ckp._agreement_rule(v_kernel);
   IF NOT v_door OR v_rule IS NULL OR v_rule = 'bot'
      OR (CASE p_op WHEN 'drop_module' THEN NOT EXISTS (SELECT 1 FROM ckp._adoptions(v_kernel) a WHERE a.id = p_id)   -- ended already
@@ -1527,6 +1560,38 @@ BEGIN
 END;
 $function$
 ;
+-- 0.6.3 — the statements of a graph that would switch off or weaken a shape of the law: sh:deactivated,
+-- sh:severity and sh:ignoredProperties about one that is there, unless the law says so itself.
+CREATE OR REPLACE FUNCTION ckp._weakening(p_graph bigint, p_law bigint)
+ RETURNS TABLE(subject bigint, predicate bigint, object bigint)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  SELECT q.subject_id, q.predicate_id, q.object_id FROM pgrdf._pgrdf_quads q
+   WHERE q.graph_id = COALESCE(p_graph, -1) AND q.predicate_id = ANY (ARRAY(SELECT d.id FROM pgrdf._pgrdf_dictionary d
+         WHERE d.lexical_value IN ('http://www.w3.org/ns/shacl#deactivated', 'http://www.w3.org/ns/shacl#severity', 'http://www.w3.org/ns/shacl#ignoredProperties')))
+     AND EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1) AND l.subject_id = q.subject_id)
+     AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1) AND l.subject_id = q.subject_id AND l.predicate_id = q.predicate_id AND l.object_id = q.object_id)
+$function$
+;
+
+-- Why a module can not be adopted for that. NULL when it says nothing of the kind.
+CREATE OR REPLACE FUNCTION ckp._weakens_law(p_iri text)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'law_weakened', 'module', p_iri, 'shape', s.lexical_value,
+           'hint', format('%s says %s about %s. That is a rule of the law, which every kernel shares, and a module can not switch it off or weaken it. Take this statement out of the module, and give a type of your own the rules you need',
+                          p_iri, regexp_replace(p.lexical_value, '^.*#', 'sh:'), s.lexical_value))
+    FROM ckp._weakening(pgrdf.graph_id(p_iri), pgrdf.graph_id('urn:ckp:core')) w JOIN pgrdf._pgrdf_dictionary s ON s.id = w.subject JOIN pgrdf._pgrdf_dictionary p ON p.id = w.predicate
+   ORDER BY s.lexical_value, p.lexical_value LIMIT 1
+$function$
+;
+
 -- 0.5.3 — pgrdf.auto_analyze is off here. After each materialize it refreshes the planner
 -- statistics of the whole store, which is right after a bulk load and wrong for a graph of a
 -- few hundred triples rebuilt on every seal: it took most of the time, and grew with the store.
@@ -1549,6 +1614,7 @@ DECLARE
   v_mods text[];   -- the modules that belong to it
   v_ids  text[];   -- and the adoption that counts for each
   v_from text;     -- what the parts say
+  v_off  record;
 BEGIN
   -- 0.4.79 -- CORE-ONLY IS A REAL STATE. Composition is the act of unioning a
   -- kernel's own graph and its sealed Adoptions INTO core. With no kernel there
@@ -1634,7 +1700,7 @@ BEGIN
     -- retained because bench-local drift detection is a real job — it is simply
     -- not the job its column name implied.
     INSERT INTO ckp.adoption_pins(adoption, graph_iri, graph_digest, structural_digest,
-                                  canonical_digest, methods, types, nodeshapes, properties, asserted)
+                                  canonical_digest, methods, types, rules, nodeshapes, properties, asserted)
     VALUES (v_id, v_iri, ckp._surface_digest(v_mod), ckp._structural_digest(v_mod),
       CASE WHEN to_regprocedure('pgrdf.graph_digest(bigint)') IS NOT NULL
            THEN pgrdf.graph_digest(v_mod) ELSE NULL END,
@@ -1643,7 +1709,7 @@ BEGIN
         'structural_digest','pgrdf-fd1-sha256',
         'canonical_digest', CASE WHEN to_regprocedure('pgrdf.graph_digest(bigint)') IS NOT NULL
                                  THEN 'rdfc-1.0-sha256' ELSE NULL END),
-      ckp._types_in(v_mod),
+      ckp._types_in(v_mod), ckp._book(v_mod),
       (SELECT count(DISTINCT q4.subject_id) FROM pgrdf._pgrdf_quads q4
          JOIN pgrdf._pgrdf_dictionary p4 ON p4.id = q4.predicate_id
          JOIN pgrdf._pgrdf_dictionary o4 ON o4.id = q4.object_id
@@ -1662,6 +1728,13 @@ BEGIN
       (SELECT count(*) FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_mod AND NOT q.is_inferred))
     ON CONFLICT (adoption) DO NOTHING;
     PERFORM pgrdf.copy_graph(v_mod, v_comp);
+  END LOOP;
+  -- 0.6.3 — THE LAW STAYS ON. A module could switch off a rule of it, or make it a warning, and one
+  -- that was adopted could learn to do so later. Whoever says that about a shape of the law, it stays out.
+  FOR v_off IN SELECT DISTINCT s.id AS s, p.id AS p, s.lexical_value AS shape, p.lexical_value AS word FROM ckp._weakening(v_comp, v_core) w
+                 JOIN pgrdf._pgrdf_dictionary s ON s.id = w.subject JOIN pgrdf._pgrdf_dictionary p ON p.id = w.predicate LOOP
+    PERFORM ckp._unsaid(v_comp, format('<%s> <%s> ?o', v_off.shape, v_off.word), format('<%s> <%s> ?o', v_off.shape, v_off.word));
+    PERFORM pgrdf.put_quad(l.subject_id, l.predicate_id, l.object_id, v_comp) FROM pgrdf._pgrdf_quads l WHERE l.graph_id = v_core AND l.subject_id = v_off.s AND l.predicate_id = v_off.p;
   END LOOP;
   -- Entailment is per-graph and pgrdf.validate does not entail, so the closure
   -- is computed HERE, once, rather than depended on at validate time.
@@ -2959,7 +3032,152 @@ END;
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp._op_to_ttl(p_prop jsonb)
+-- 0.6.3 — what a kernel's own rules say about the fields of a type: which shape has which field, under
+-- which path. The names are NULL where a hand has written a rule without one. `others`: the rule serves
+-- another type too.
+CREATE OR REPLACE FUNCTION ckp._own_fields(p_type text, p_graph bigint)
+ RETURNS TABLE(shape bigint, field bigint, name text, path text, datatype text, others boolean)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  WITH q AS MATERIALIZED (
+    SELECT q.subject_id AS s, s.lexical_value AS sv, substring(p.lexical_value from '[^#]*$') AS p, q.object_id AS o, o.term_type AS ot, o.lexical_value AS ov
+      FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id
+     WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
+       AND p.lexical_value = ANY (ARRAY(SELECT 'http://www.w3.org/ns/shacl#'||w FROM unnest(ARRAY['targetClass', 'property', 'path', 'datatype']) w))
+  ), mine AS (SELECT s FROM q WHERE p = 'targetClass' AND ov = p_type UNION SELECT s FROM q WHERE p = 'property' AND sv = p_type)
+  SELECT m.s, f.o, CASE WHEN f.ot = 1 THEN f.ov END, (SELECT h.ov FROM q h WHERE h.s = f.o AND h.p = 'path' AND h.ot = 1 LIMIT 1), (SELECT d.ov FROM q d WHERE d.s = f.o AND d.p = 'datatype' LIMIT 1),
+         EXISTS (SELECT 1 FROM q x WHERE x.s = m.s AND x.p = 'targetClass' AND x.ov <> p_type) OR EXISTS (SELECT 1 FROM q x WHERE x.o = f.o AND x.p = 'property' AND x.s NOT IN (SELECT s FROM mine))
+    FROM mine m LEFT JOIN q f ON f.s = m.s AND f.p = 'property'
+$function$
+;
+
+-- What a closed type of this kernel lets pass beside its fields. NULL when it is not closed.
+CREATE OR REPLACE FUNCTION ckp._own_closed(p_type text, p_graph bigint)
+ RETURNS text[]
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  WITH RECURSIVE own AS MATERIALIZED (SELECT DISTINCT f.shape FROM ckp._own_fields(p_type, p_graph) f),
+  q AS MATERIALIZED (
+    SELECT q.subject_id AS s, substring(p.lexical_value from '[^#]*$') AS p, q.object_id AS o, o.lexical_value AS ov FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+     WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred AND p.lexical_value IN ('http://www.w3.org/ns/shacl#closed', 'http://www.w3.org/ns/shacl#ignoredProperties',
+           'http://www.w3.org/1999/02/22-rdf-syntax-ns#first', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#rest')
+  ), l AS (SELECT q.o AS at, 1 AS n FROM q JOIN own ON own.shape = q.s WHERE q.p = 'ignoredProperties' UNION ALL SELECT r.o, l.n + 1 FROM l JOIN q r ON r.s = l.at AND r.p = 'rest' WHERE l.n < 1000)
+  SELECT CASE WHEN EXISTS (SELECT 1 FROM q JOIN own ON own.shape = q.s WHERE q.p = 'closed' AND q.ov = 'true')
+              THEN ARRAY(SELECT DISTINCT f.ov FROM l JOIN q f ON f.s = l.at AND f.p = 'first' ORDER BY 1) END
+$function$
+;
+
+-- 0.6.3 — a change says only what it knows. A setting nobody reads was dropped without a word, so a
+-- misspelled one looked as if it had been taken. NULL when everything in the detail is known.
+CREATE OR REPLACE FUNCTION ckp._detail_refusal(p_op text, p_detail jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  FIELD text[] := ARRAY['path', 'label', 'minCount', 'maxCount', 'datatype', 'nodeKind', 'in', 'pattern', 'minLength', 'message', 'severity'];
+  v_all text[] := CASE p_op WHEN 'add_class' THEN ARRAY['class', 'targetClass', 'label', 'comment', 'shared', 'closed', 'ignoredProperties', 'properties']
+                            WHEN 'add_property' THEN 'targetClass'::text || FIELD WHEN 'set_transition_map' THEN ARRAY['targetClass', 'map'] END;
+  v_key text;
+  v_one jsonb;
+BEGIN
+  IF v_all IS NULL OR jsonb_typeof(p_detail) <> 'object' THEN RETURN NULL; END IF;
+  IF NOT p_detail ? 'targetClass' AND NOT (p_op = 'add_class' AND p_detail ? 'class') THEN RETURN NULL; END IF;   -- what is missing is said first
+  SELECT k INTO v_key FROM jsonb_object_keys(p_detail) k WHERE k <> ALL (v_all) ORDER BY 1 LIMIT 1;
+  IF v_key IS NULL AND p_op = 'add_class' AND jsonb_typeof(p_detail->'properties') = 'array' THEN
+    FOR v_one IN SELECT jsonb_array_elements(p_detail->'properties') LOOP
+      CONTINUE WHEN jsonb_typeof(v_one) <> 'object';
+      SELECT k INTO v_key FROM jsonb_object_keys(v_one) k WHERE k <> ALL (FIELD) ORDER BY 1 LIMIT 1;
+      IF v_key IS NOT NULL THEN v_all := FIELD; EXIT; END IF;
+    END LOOP;
+  END IF;
+  IF v_key IS NULL THEN RETURN NULL; END IF;
+  RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'error', 'invalid_param', 'op', p_op, 'param', v_key, 'allowed', to_jsonb(v_all),
+    'hint', format('%s knows no %s, so it would have no effect. It takes: %s', CASE WHEN v_all = FIELD THEN 'a field' ELSE p_op END, v_key, array_to_string(v_all, ', ')));
+END;
+$function$
+;
+
+-- The settings of a field as statements about it. Only what is sent is said, and minCount for a new field: it
+-- is mandatory unless the change says otherwise. p_datatype is the one it has already.
+CREATE OR REPLACE FUNCTION ckp._field_ttl(p_say text, p_field jsonb, p_node text, p_new boolean, p_datatype text)
+ RETURNS text
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  SH       text  := 'http://www.w3.org/ns/shacl#';
+  v_says   text  := '';
+  v_more   text  := '';
+  v_dt     text  := CASE WHEN p_field ? 'datatype' THEN p_field->>'datatype' ELSE p_datatype END;
+  v_values jsonb := p_field->'in';
+  v_word   text;
+  v_said   text;
+  v_n      int;
+BEGIN
+  FOREACH v_word IN ARRAY ARRAY['minCount', 'maxCount', 'minLength'] LOOP
+    v_said := p_field->>v_word;
+    IF v_said IS NULL THEN
+      IF v_word = 'minCount' AND p_new AND NOT p_field ? v_word THEN v_says := v_says||' ; sh:minCount 1'; END IF;
+      CONTINUE;
+    END IF;
+    IF v_said !~ '^[0-9]{1,9}$' THEN RAISE EXCEPTION '% % must be an integer, got %', p_say, v_word, v_said; END IF;
+    v_says := v_says||format(' ; sh:%s %s', v_word, v_said::int);
+  END LOOP;
+  IF (p_field->>'minCount')::int > (p_field->>'maxCount')::int THEN
+    RAISE EXCEPTION '% minCount is more than maxCount, so no record could meet it', p_say; END IF;
+  IF p_field->>'datatype' IS NOT NULL THEN
+    IF p_field->>'datatype' !~ '^[A-Za-z][A-Za-z0-9+.-]*:[A-Za-z0-9+.:#/_-]+$' THEN RAISE EXCEPTION '% datatype must be an IRI, got %', p_say, p_field->>'datatype'; END IF;
+    v_says := v_says||' ; sh:datatype <'||(p_field->>'datatype')||'>';
+  END IF;
+  v_said := replace(p_field->>'nodeKind', SH, '');
+  IF v_said IS NOT NULL THEN
+    IF v_said NOT IN ('IRI', 'Literal') THEN RAISE EXCEPTION '% nodeKind is IRI or Literal, got %', p_say, v_said; END IF;
+    v_says := v_says||' ; sh:nodeKind sh:'||v_said;
+  END IF;
+  FOREACH v_word IN ARRAY ARRAY['label', 'pattern', 'message'] LOOP
+    CONTINUE WHEN COALESCE(jsonb_typeof(p_field->v_word), 'null') = 'null';
+    IF jsonb_typeof(p_field->v_word) <> 'string' OR btrim(p_field->>v_word) = '' THEN RAISE EXCEPTION '% % is a text, or left out', p_say, v_word; END IF;
+    v_says := v_says||format(' ; sh:%s %s', CASE v_word WHEN 'label' THEN 'name' ELSE v_word END, ckp._ttl_string(p_field->>v_word));
+  END LOOP;
+  v_said := lower(replace(p_field->>'severity', SH, ''));
+  IF v_said IS NOT NULL THEN
+    IF v_said NOT IN ('violation', 'warning', 'info') THEN RAISE EXCEPTION '% severity is violation, warning or info, got %', p_say, p_field->>'severity'; END IF;
+    IF v_said <> 'violation' THEN v_says := v_says||' ; sh:severity sh:'||initcap(v_said); END IF;
+  END IF;
+  IF COALESCE(jsonb_typeof(v_values), 'null') <> 'null' THEN
+    IF jsonb_typeof(v_values) <> 'array' OR jsonb_array_length(v_values) NOT BETWEEN 1 AND 200 OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_values) e WHERE jsonb_typeof(e) NOT IN ('string', 'number', 'boolean')) THEN
+      RAISE EXCEPTION '% in is a list of 1 to 200 values', p_say; END IF;
+    -- the parts of the list have names, so that the same list twice is the same list
+    v_n := jsonb_array_length(v_values);
+    v_says := v_says||format(' ; sh:in <%s/in/1>', p_node);
+    -- each value the way ckp._body_to_ttl writes it for a record
+    SELECT string_agg(format('<%s/in/%s> rdf:first %s ; rdf:rest %s .', p_node, x.n, CASE WHEN jsonb_typeof(x.v) <> 'string' THEN x.v::text
+               WHEN COALESCE(v_dt, '') = '' AND x.v #>> '{}' ~ '^[a-z][a-z0-9+.-]*:' AND ckp._is_iri(x.v #>> '{}') THEN '<'||(x.v #>> '{}')||'>'
+               ELSE ckp._ttl_string(x.v #>> '{}')||CASE WHEN COALESCE(v_dt, '') IN ('', 'http://www.w3.org/2001/XMLSchema#string') THEN '' ELSE '^^<'||v_dt||'>' END END,
+             CASE WHEN x.n = v_n THEN 'rdf:nil' ELSE format('<%s/in/%s>', p_node, x.n + 1) END), chr(10)) INTO v_more
+      FROM jsonb_array_elements(v_values) WITH ORDINALITY x(v, n);
+  END IF;
+  RETURN v_says||' .'||chr(10)||v_more||chr(10);
+END;
+$function$
+;
+
+-- What a change of a type says, as statements for the graph of its kernel. NULL for a change of
+-- another kind. It raises when the change can not be said, with the words the caller gets.
+--
+-- 0.4.67 — every shape has a NAME, made from the kernel, the type and the field, so the same change
+-- twice says the same thing and a later one can replace it. 0.6.3: what is sent takes the place of
+-- what was said about it, and what is not sent stays. ckp._unsay takes the old away, in p_graph.
+CREATE OR REPLACE FUNCTION ckp._op_to_ttl(p_prop jsonb, p_graph bigint DEFAULT NULL)
  RETURNS text
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -2971,71 +3189,63 @@ DECLARE
   v_state_re text := '^[A-Za-z][A-Za-z0-9_-]*$';            -- state names (no quote/space)
   v_op       text := p_prop->>(C||'proposalOp');
   v_detail   jsonb := COALESCE(p_prop->'proposalDetail', '{}'::jsonb);
+  -- the kernel whose rules change, from the sealed proposal and never from a field of the caller
+  v_seg      text := COALESCE(substring(p_prop->>(C||'about') from '^urn:ckp:([^/:]+)/kernel'), substring(p_prop->>(C||'producedBy') from '^urn:ckp:([^/]+)/kernel'));
   v_class    text;
   v_path     text;
-  v_min      int;
-  v_dtype    text;
-  v_dt_line  text := '';
-  v_map      jsonb;
-  v_fs       text;
-  v_ts       text;
-  v_ttl      text;
-  -- 0.4.67 — NAMED SHAPES, NEVER BRACKETS. The `[ a sh:NodeShape … ]` form
-  -- minted an anonymous NodeShape into the KERNEL graph — a blank node in the
-  -- doctrine. That breaks two things at once: the doctrine stops being
-  -- byte-pinnable (existential-free is the fleet rule, measured 22/22 ground
-  -- on this kernel), and a shape nobody can name can never be superseded by
-  -- name. Caught by the rule BEFORE any governed add_class ever fired on a
-  -- live kernel — the first prevented defect of the alignment. The shape IRI
-  -- is deterministic (project + local names + an 8-hex discriminator over the
-  -- full IRIs), so re-applying the same op re-emits the same subject.
-  -- Project segment from the SEALED producedBy — server-derived, never parsed
-  -- from a caller field.
-  v_seg      text := (regexp_match(COALESCE(p_prop->>(C||'producedBy'),''), '^urn:ckp:([^/]+)/kernel'))[1];
+  v_fields   jsonb := '[]';
+  v_field    jsonb;
+  v_own      jsonb := '[]';
+  v_known    jsonb;          -- what is there already for a field
   v_shape    text;
-  v_shared   text := '';
+  v_node     text;
+  v_say      text := v_op||': property';
+  v_ttl      text := '@prefix sh: <http://www.w3.org/ns/shacl#> .'||chr(10)||'@prefix owl: <http://www.w3.org/2002/07/owl#> .'||chr(10)||'@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .'||chr(10);
   v_word     text;
+  v_passes   text[];         -- what a closed type lets pass, as it is
+  v_closed   boolean;
+  v_closes   boolean;        -- this change says anew what it lets pass
+  v_seen     text[] := '{}';
+  v_map      jsonb;
+  v_from     text;
+  v_to       text;
 BEGIN
-  IF v_op = 'add_property' THEN
-    v_class := v_detail->>'targetClass';
-    v_path  := v_detail->>'path';
-    IF v_class IS NULL OR v_class !~ v_iri_re THEN
-      RAISE EXCEPTION 'add_property: targetClass must be an IRI, got %', v_class; END IF;
-    IF v_path IS NULL OR v_path !~ v_iri_re THEN
-      RAISE EXCEPTION 'add_property: path must be an IRI, got %', v_path; END IF;
-    BEGIN
-      v_min := COALESCE((v_detail->>'minCount')::int, 1);
-    EXCEPTION WHEN OTHERS THEN
-      RAISE EXCEPTION 'add_property: minCount must be an integer, got %', v_detail->>'minCount'; END;
-    v_dtype := v_detail->>'datatype';
-    IF v_dtype IS NOT NULL THEN
-      IF v_dtype !~ v_iri_re THEN RAISE EXCEPTION 'add_property: datatype must be an IRI, got %', v_dtype; END IF;
-      v_dt_line := ' ; sh:datatype <'||v_dtype||'>';
-    END IF;
-    IF v_seg IS NULL THEN
-      RAISE EXCEPTION 'add_property: cannot derive the project segment from the proposal''s producedBy — a shape must be NAMED into a kernel graph, never anonymous'; END IF;
-    v_shape := format('urn:ckp:%s/shape/%s--%s--%s', v_seg,
-                      ckp._slug(regexp_replace(v_class,'^.*[/#:]','')),
-                      ckp._slug(regexp_replace(v_path,'^.*[/#:]','')),
-                      left(md5(v_class||'|'||v_path),8));
-    -- the PROPERTY shape is named too — `sh:property [ … ]` would put the
-    -- blank node right back into the doctrine through the inner bracket.
-    RETURN '@prefix sh: <http://www.w3.org/ns/shacl#> .'||chr(10)||
-           '<'||v_shape||'> a sh:NodeShape ; sh:targetClass <'||v_class||'> ; '||
-           'sh:property <'||v_shape||'/p> .'||chr(10)||
-           '<'||v_shape||'/p> sh:path <'||v_path||'> ; sh:minCount '||v_min::text||v_dt_line||' .';
+  IF v_op IS NULL OR v_op NOT IN ('add_class', 'add_property', 'set_transition_map') THEN RETURN NULL; END IF;
+  v_class := CASE v_op WHEN 'add_class' THEN COALESCE(v_detail->>'class', v_detail->>'targetClass', p_prop->>(C||'about')) ELSE v_detail->>'targetClass' END;
+  -- 0.5.3: `about` is the kernel in most proposals, so a misspelled field declared the
+  -- kernel itself as a class and answered "applied".
+  IF v_op = 'add_class' AND (v_class IS NULL OR v_class ~ '^urn:ckp:[^/]+/kernel(/ck)?$') THEN
+    RAISE EXCEPTION 'add_class: detail.class is required and names the new class'; END IF;
+  IF v_class IS NULL OR v_class !~ v_iri_re THEN
+    RAISE EXCEPTION '%: % must be an IRI, got %', v_op, CASE v_op WHEN 'add_class' THEN 'class' ELSE 'targetClass' END, v_class; END IF;
+  IF v_seg IS NULL THEN
+    RAISE EXCEPTION '%: cannot derive the project segment from the proposal''s producedBy — a shape must be NAMED into a kernel graph, never anonymous', v_op; END IF;
+  v_shape := format('urn:ckp:%s/shape/%s--%s', v_seg, ckp._slug(regexp_replace(v_class, '^.*[/#:]', '')), left(md5(v_class), 8));
 
-  ELSIF v_op = 'add_class' THEN
-    v_class := COALESCE(v_detail->>'class', v_detail->>'targetClass', p_prop->>(C||'about'));
-    -- 0.5.3: `about` is the kernel in most proposals, so a misspelled field declared the
-    -- kernel itself as a class and answered "applied".
-    IF v_class IS NULL OR v_class ~ '^urn:ckp:[^/]+/kernel(/ck)?$' THEN
-      RAISE EXCEPTION 'add_class: detail.class is required and names the new class'; END IF;
-    IF v_class !~ v_iri_re THEN
-      RAISE EXCEPTION 'add_class: class must be an IRI, got %', v_class; END IF;
+  IF v_op = 'set_transition_map' THEN
+    v_map := v_detail->'map';
+    IF v_map IS NULL OR jsonb_typeof(v_map) <> 'object' THEN
+      RAISE EXCEPTION 'set_transition_map: map must be an object {from:[to,…]}'; END IF;
+    IF v_map = '{}' THEN RAISE EXCEPTION 'set_transition_map: map names no state, so it would change nothing'; END IF;
+    FOR v_from IN SELECT jsonb_object_keys(v_map) LOOP
+      IF v_from !~ v_state_re THEN RAISE EXCEPTION 'set_transition_map: bad from-state %', v_from; END IF;
+      IF jsonb_typeof(v_map->v_from) <> 'array' THEN
+        RAISE EXCEPTION 'set_transition_map: map[%] must be an array of to-states', v_from; END IF;
+      -- a state that leads nowhere is said too. Without it the type has no map, and the one for all types counts.
+      v_ttl := v_ttl||format('<%1$s> <%2$sallowsTransition> <%3$s/state/%4$s> . <%3$s/state/%4$s> <%2$sfromState> "%4$s" .', v_class, C, v_shape, v_from)||chr(10);
+      FOR v_to IN SELECT jsonb_array_elements_text(v_map->v_from) LOOP
+        IF v_to !~ v_state_re THEN RAISE EXCEPTION 'set_transition_map: bad to-state %', v_to; END IF;
+        v_ttl := v_ttl||format('<%s/state/%s> <%stoState> "%s" .', v_shape, v_from, C, v_to)||chr(10);
+      END LOOP;
+    END LOOP;
+    RETURN v_ttl;
+  END IF;
+
+  IF v_op = 'add_class' THEN
+    v_ttl := v_ttl||'<'||v_class||'> a owl:Class .'||chr(10);
     -- 0.5.6: every workspace may update its records, not only the one that made them
     IF v_detail->>'shared' = 'true' THEN
-      v_shared := chr(10)||'<'||v_class||'> <'||C||'sharedRecords> true .';
+      v_ttl := v_ttl||'<'||v_class||'> <'||C||'sharedRecords> true .'||chr(10);
     ELSIF v_detail->>'shared' IS NOT NULL THEN
       RAISE EXCEPTION 'add_class: shared can only be true. Without it the records of a type are changed by the workspace that made them'; END IF;
     -- 0.6.2: the name and the description were kept in the proposal and never reached the type
@@ -3043,111 +3253,141 @@ BEGIN
       CONTINUE WHEN COALESCE(jsonb_typeof(v_detail->v_word), 'null') = 'null';
       IF jsonb_typeof(v_detail->v_word) <> 'string' OR btrim(v_detail->>v_word) = '' THEN
         RAISE EXCEPTION 'add_class: % is a text, or left out', v_word; END IF;
-      v_shared := v_shared||chr(10)||format('<%s> <http://www.w3.org/2000/01/rdf-schema#%s> %s .', v_class, v_word, ckp._ttl_string(v_detail->>v_word));
+      v_ttl := v_ttl||format('<%s> <http://www.w3.org/2000/01/rdf-schema#%s> %s .', v_class, v_word, ckp._ttl_string(v_detail->>v_word))||chr(10);
     END LOOP;
-    -- detail.properties[] WAS ACCEPTED AND SILENTLY DROPPED. The op emitted one
-    -- quad (<class> a owl:Class) and reported graph_changed:true, so a caller
-    -- who declared constraints got a class carrying none and no complaint --
-    -- the same family as detail/proposalDetail and the inert epoch. Reported by
-    -- a client: two property shapes sent, one quad applied, nothing validatable.
-    --
-    -- Emit the NodeShape too, with the same per-property gate add_property uses.
-    -- A malformed property is REFUSED here, never dropped: silently narrowing a
-    -- shape is un-enforcement nobody sees.
-    IF v_seg IS NULL THEN
-      RAISE EXCEPTION 'add_class: cannot derive the project segment from the proposal''s producedBy — a shape must be NAMED into a kernel graph, never anonymous'; END IF;
-    v_shape := format('urn:ckp:%s/shape/%s--%s', v_seg,
-                      ckp._slug(regexp_replace(v_class,'^.*[/#:]','')),
-                      left(md5(v_class),8));
-    v_ts := ''; v_ttl := '';
-    IF jsonb_typeof(v_detail->'properties') = 'array' THEN
-      FOR v_map IN SELECT jsonb_array_elements(v_detail->'properties') LOOP
-        v_path := v_map->>'path';
-        IF v_path IS NULL OR v_path !~ v_iri_re THEN
-          RAISE EXCEPTION 'add_class: property path must be an IRI, got %', v_path; END IF;
-        BEGIN
-          v_min := COALESCE((v_map->>'minCount')::int, 1);
-        EXCEPTION WHEN OTHERS THEN
-          RAISE EXCEPTION 'add_class: property minCount must be an integer, got %', v_map->>'minCount'; END;
-        v_dtype := v_map->>'datatype';
-        v_dt_line := '';
-        IF v_dtype IS NOT NULL THEN
-          IF v_dtype !~ v_iri_re THEN
-            RAISE EXCEPTION 'add_class: property datatype must be an IRI, got %', v_dtype; END IF;
-          v_dt_line := ' ; sh:datatype <'||v_dtype||'>';
-        END IF;
-        -- named property shapes (…/p0, /p1, …): the inner bracket was the
-        -- other half of the bnode emission — see the DECLARE note.
-        v_fs := v_shape||'/p'||left(md5(v_path),8);
-        v_ts := v_ts||' ; sh:property <'||v_fs||'>';
-        v_ttl := v_ttl||'<'||v_fs||'> sh:path <'||v_path||'> ; sh:minCount '||v_min::text||v_dt_line||' .'||chr(10);
-      END LOOP;
-    END IF;
-    IF v_ts = '' THEN
-      -- bare declaration: a building block for a following add_property. NOTE it
-      -- is admitted the moment it lands (_type_admitted accepts `a owl:Class`),
-      -- so until a shape targets it an instance of this type validates
-      -- VACUOUSLY. That window is a doctrine question, not a projector bug.
-      RETURN '@prefix owl: <http://www.w3.org/2002/07/owl#> .'||chr(10)||
-             '<'||v_class||'> a owl:Class .'||v_shared;
-    END IF;
-    -- 0.4.71 — A SHAPE CAN BE LOCKED AND ENFORCED: detail.closed = true emits
-    -- sh:closed with sh:ignoredProperties, so an undeclared key REFUSES at the
-    -- gate instead of minting into the type namespace. The default ignore list
-    -- is the substrate envelope — rdf:type, the four server stamps,
-    -- participant, and the board timestamps — because those are derived onto
-    -- every candidate and a closed shape that forgets them refuses EVERYTHING
-    -- (the total-write-outage-presenting-as-bad-data class). Callers extend it
-    -- via detail.ignoredProperties (IRIs, gated). Closing a FLEET type demands
-    -- the same care through governance: enumerate its client-stamped envelope
-    -- first, or the close is a denial of service dressed as rigor.
-    IF COALESCE(v_detail->>'closed','false') = 'true' THEN
-      v_fs := ' <http://www.w3.org/1999/02/22-rdf-syntax-ns#type>'
-            ||' <'||C||'createdBy> <'||C||'producedBy> <'||C||'sealedAtEpoch>'
-            ||' <'||C||'conformsToShape> <'||C||'participant>'
-            ||' <'||C||'onBehalfOf> <'||C||'session> <'||C||'changedBy>'
-            ||' <urn:ckp:board/created_at> <urn:ckp:board/created_by>';
-      IF jsonb_typeof(v_detail->'ignoredProperties') = 'array' THEN
-        FOR v_path IN SELECT jsonb_array_elements_text(v_detail->'ignoredProperties') LOOP
-          IF v_path !~ v_iri_re THEN
-            RAISE EXCEPTION 'add_class: ignoredProperties entry must be an IRI, got %', v_path; END IF;
-          v_fs := v_fs||' <'||v_path||'>';
-        END LOOP;
-      END IF;
-      v_ts := v_ts||' ; sh:closed true ; sh:ignoredProperties ('||v_fs||' )';
-    END IF;
-    RETURN '@prefix owl: <http://www.w3.org/2002/07/owl#> .'||chr(10)||
-           '@prefix sh: <http://www.w3.org/ns/shacl#> .'||chr(10)||
-           '<'||v_class||'> a owl:Class .'||chr(10)||
-           '<'||v_shape||'> a sh:NodeShape ; sh:targetClass <'||v_class||'>'||v_ts||' .'||chr(10)||
-           v_ttl||v_shared;
-
-  ELSIF v_op = 'set_transition_map' THEN
-    v_class := v_detail->>'targetClass';
-    v_map   := v_detail->'map';
-    IF v_class IS NULL OR v_class !~ v_iri_re THEN
-      RAISE EXCEPTION 'set_transition_map: targetClass must be an IRI, got %', v_class; END IF;
-    IF v_map IS NULL OR jsonb_typeof(v_map) <> 'object' THEN
-      RAISE EXCEPTION 'set_transition_map: map must be an object {from:[to,…]}'; END IF;
-    v_ttl := '@prefix ckp: <'||C||'> .'||chr(10);
-    FOR v_fs IN SELECT jsonb_object_keys(v_map) LOOP
-      IF v_fs !~ v_state_re THEN RAISE EXCEPTION 'set_transition_map: bad from-state %', v_fs; END IF;
-      IF jsonb_typeof(v_map->v_fs) <> 'array' THEN
-        RAISE EXCEPTION 'set_transition_map: map[%] must be an array of to-states', v_fs; END IF;
-      FOR v_ts IN SELECT jsonb_array_elements_text(v_map->v_fs) LOOP
-        IF v_ts !~ v_state_re THEN RAISE EXCEPTION 'set_transition_map: bad to-state %', v_ts; END IF;
-        v_ttl := v_ttl || '<'||v_class||'> ckp:allowsTransition '||
-                 '[ ckp:fromState "'||v_fs||'" ; ckp:toState "'||v_ts||'" ] .'||chr(10);
-      END LOOP;
-    END LOOP;
-    RETURN v_ttl;
-
+    IF COALESCE(jsonb_typeof(v_detail->'properties'), 'null') NOT IN ('null', 'array') THEN RAISE EXCEPTION 'add_class: properties is a list of fields'; END IF;
+    IF jsonb_typeof(v_detail->'properties') = 'array' THEN v_fields := v_detail->'properties'; END IF;
+    IF COALESCE(v_detail->>'closed', 'false') NOT IN ('true', 'false') THEN RAISE EXCEPTION 'add_class: closed is true or false, got %', v_detail->>'closed'; END IF;
+  ELSE
+    v_fields := jsonb_build_array(v_detail - 'targetClass');
+    v_say    := 'add_property:';
   END IF;
-  -- Ops without a shape projection yet (modify_shape_constraint, set_quorum,
-  -- set_materialize_policy) leave the graph unchanged here; add_affordance with a query
-  -- is handled by ckp.apply's register step. Translators land as each is built.
-  RETURN NULL;
+
+  IF p_graph IS NOT NULL THEN
+    SELECT COALESCE(jsonb_agg(to_jsonb(f)), '[]') INTO v_own FROM ckp._own_fields(v_class, p_graph) f;
+    v_passes := ckp._own_closed(v_class, p_graph);
+  END IF;
+  -- a closed type refuses every field it does not name, so a new one is let in with it
+  v_closed := CASE WHEN v_detail ? 'closed' THEN COALESCE((v_detail->>'closed')::boolean, false) ELSE v_passes IS NOT NULL END;
+
+  FOR v_field IN SELECT jsonb_array_elements(v_fields) LOOP
+    v_path := v_field->>'path';
+    IF v_path IS NULL OR v_path !~ v_iri_re THEN
+      RAISE EXCEPTION '% path must be an IRI, got %', v_say, v_path; END IF;
+    IF v_path = ANY (v_seen) THEN RAISE EXCEPTION '% path % is there twice', v_say, v_path; END IF;
+    v_seen  := v_seen || v_path;
+    v_known := (SELECT jsonb_build_object('name', min(f->>'name'), 'datatype', min(f->>'datatype'), 'others', bool_or((f->>'others')::boolean)) FROM jsonb_array_elements(v_own) f WHERE f->>'path' = v_path HAVING count(*) > 0);
+    IF v_known->>'others' = 'true' THEN
+      RAISE EXCEPTION '% % is written in a rule that serves other types too, by hand. It is changed where it is written', v_say, v_path; END IF;
+    v_node := COALESCE(v_known->>'name', v_shape||'/p'||left(md5(v_path), 8));
+    IF v_known->>'name' IS NULL THEN v_ttl := v_ttl||'<'||v_shape||'> sh:property <'||v_node||'> .'||chr(10); END IF;
+    v_ttl := v_ttl||'<'||v_node||'> sh:path <'||v_path||'>'||ckp._field_ttl(v_say, v_field, v_node, v_known IS NULL, v_known->>'datatype');
+  END LOOP;
+
+  -- 0.4.71 — A CLOSED TYPE takes only the fields it names. What the door itself puts on every record passes
+  -- as well, or it would refuse everything. More of that is named in ignoredProperties.
+  IF COALESCE(jsonb_typeof(v_detail->'ignoredProperties'), 'null') <> 'null' THEN
+    IF jsonb_typeof(v_detail->'ignoredProperties') <> 'array' THEN RAISE EXCEPTION 'add_class: ignoredProperties is a list of IRIs'; END IF;
+    FOR v_path IN SELECT jsonb_array_elements_text(v_detail->'ignoredProperties') LOOP
+      IF v_path IS NULL OR v_path !~ v_iri_re THEN
+        RAISE EXCEPTION 'add_class: ignoredProperties entry must be an IRI, got %', v_path; END IF;
+    END LOOP;
+    IF NOT v_closed AND jsonb_array_length(v_detail->'ignoredProperties') > 0 THEN RAISE EXCEPTION 'add_class: ignoredProperties says something only for a closed type'; END IF;
+  END IF;
+  v_closes := v_detail ? 'closed' OR v_detail ? 'ignoredProperties' OR cardinality(v_seen) > 0;
+  IF v_closes AND (v_closed OR v_passes IS NOT NULL) AND EXISTS (SELECT 1 FROM jsonb_array_elements(v_own) f WHERE f->>'others' = 'true') THEN
+    RAISE EXCEPTION '%: % is closed by a rule that serves other types too, by hand. It is changed where it is written', v_op, v_class; END IF;
+  IF v_closed AND v_closes THEN
+    -- every field it has is one of its own shape
+    SELECT v_ttl||COALESCE(string_agg('<'||v_shape||'> sh:property <'||n.name||'> .'||chr(10), '' ORDER BY n.name), '') INTO v_ttl FROM (SELECT DISTINCT f->>'name' AS name FROM jsonb_array_elements(v_own) f WHERE f->>'name' IS NOT NULL) n;
+    v_passes := ARRAY(
+      SELECT 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' UNION SELECT C||w FROM unnest(ARRAY['createdBy', 'producedBy', 'sealedAtEpoch', 'conformsToShape', 'participant', 'onBehalfOf', 'session', 'changedBy']) w
+      UNION SELECT 'urn:ckp:board/created_at' UNION SELECT 'urn:ckp:board/created_by'
+      UNION SELECT unnest(CASE WHEN v_detail ? 'ignoredProperties' THEN ARRAY(SELECT jsonb_array_elements_text(NULLIF(v_detail->'ignoredProperties', 'null'))) ELSE v_passes END)
+      UNION SELECT f->>'path' FROM jsonb_array_elements(v_own) f WHERE f->>'name' IS NULL AND f->>'path' IS NOT NULL ORDER BY 1);
+    v_ttl := v_ttl||format('<%1$s> sh:closed true ; sh:ignoredProperties <%1$s/passes/1> .', v_shape)||chr(10)
+      ||(SELECT string_agg(format('<%s/passes/%s> rdf:first <%s> ; rdf:rest %s .', v_shape, x.n, x.iri, CASE WHEN x.n = cardinality(v_passes) THEN 'rdf:nil' ELSE format('<%s/passes/%s>', v_shape, x.n + 1) END), chr(10) ORDER BY x.n)
+           FROM unnest(v_passes) WITH ORDINALITY x(iri, n))||chr(10);
+  END IF;
+  IF position('<'||v_shape||'> sh:' in v_ttl) > 0 THEN v_ttl := v_ttl||'<'||v_shape||'> a sh:NodeShape ; sh:targetClass <'||v_class||'> .'||chr(10); END IF;
+  RETURN v_ttl;
 END;
+$function$
+;
+
+-- 0.6.3 — takes away what this change says anew: the settings that are sent, wherever in the rules of the
+-- kernel they stand, and the states. Until now it stayed beside the new, and the stricter one of the
+-- two counted: a field that was made optional was still mandatory, and the door said "applied".
+-- The engine takes it away. A DELETE on its table would make it count every graph of the door again.
+CREATE OR REPLACE FUNCTION ckp._unsay(p_prop jsonb, p_graph bigint)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+ SET join_collapse_limit TO '8'
+ SET from_collapse_limit TO '8'
+AS $function$
+DECLARE
+  C        text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_op     text  := p_prop->>(C||'proposalOp');
+  v_detail jsonb := COALESCE(p_prop->'proposalDetail', '{}');
+  v_class  text  := COALESCE(CASE v_op WHEN 'add_class' THEN v_detail->>'class' END, v_detail->>'targetClass', p_prop->>(C||'about'));
+  v_fields jsonb := CASE WHEN v_op = 'add_property' THEN jsonb_build_array(v_detail) WHEN jsonb_typeof(v_detail->'properties') = 'array' THEN v_detail->'properties' ELSE '[]' END;
+  v_words  text[];
+  v_field  jsonb;
+  v_rule   text;           -- a rule on this type: one that names it, or the type itself when it is its own rule
+  v_aim    text;
+BEGIN
+  IF v_op = 'set_transition_map' THEN
+    v_aim := format('<%s> c:allowsTransition ?n . ?n c:fromState ?from . FILTER(?from IN (%s))', v_class, (SELECT string_agg(format('"%s"', k), ', ') FROM jsonb_object_keys(v_detail->'map') k));
+    PERFORM ckp._unsaid(p_graph, format('?n ?p ?o . <%s> c:allowsTransition ?n', v_class), v_aim||' ?n ?p ?o');
+    RETURN;
+  END IF;
+  v_words := ARRAY(SELECT 'rdfs:'||w FROM unnest(ARRAY['label', 'comment']) w WHERE v_op = 'add_class' AND v_detail ? w);
+  IF v_words <> '{}' THEN PERFORM ckp._unsaid(p_graph, format('<%s> ?p ?o', v_class), format('<%s> ?p ?o . FILTER(?p IN (%s))', v_class, array_to_string(v_words, ', '))); END IF;
+
+  FOR v_rule IN SELECT DISTINCT CASE WHEN d.lexical_value = v_class THEN '<'||v_class||'>' ELSE '?s' END FROM ckp._own_fields(v_class, p_graph) f JOIN pgrdf._pgrdf_dictionary d ON d.id = f.shape LOOP
+    v_aim := CASE v_rule WHEN '?s' THEN format('?s sh:targetClass <%s> . ', v_class) ELSE '' END||v_rule;
+    -- closed is said again for the whole type as soon as a field comes to it
+    IF v_detail ? 'closed' OR v_detail ? 'ignoredProperties' OR (jsonb_array_length(v_fields) > 0 AND ckp._own_closed(v_class, p_graph) IS NOT NULL) THEN
+      PERFORM ckp._unsaid(p_graph, '?l ?p ?o', v_aim||' sh:ignoredProperties ?h . ?h rdf:rest* ?l . ?l ?p ?o'),
+              ckp._unsaid(p_graph, v_rule||' ?p ?o', v_aim||' ?p ?o . FILTER(?p IN (sh:closed, sh:ignoredProperties))'); END IF;
+    FOR v_field IN SELECT f FROM jsonb_array_elements(v_fields) f WHERE f->>'path' IN (SELECT o.path FROM ckp._own_fields(v_class, p_graph) o) LOOP
+      v_words := ARRAY(SELECT 'sh:'||CASE w WHEN 'label' THEN 'name' ELSE w END FROM unnest(ARRAY['label', 'minCount', 'maxCount', 'datatype', 'nodeKind', 'in', 'pattern', 'minLength', 'message', 'severity']) w WHERE v_field ? w);
+      CONTINUE WHEN v_words = '{}';
+      IF v_field ? 'in' THEN
+        PERFORM ckp._unsaid(p_graph, '?l ?p ?o', format('%s sh:property ?f . ?f sh:path <%s> . ?f sh:in ?h . ?h rdf:rest* ?l . ?l ?p ?o', v_aim, v_field->>'path')); END IF;
+      PERFORM ckp._unsaid(p_graph, '?f ?p ?o', format('%s sh:property ?f . ?f sh:path <%s> . ?f ?p ?o . FILTER(?p IN (%s))', v_aim, v_field->>'path', array_to_string(v_words, ', ')));
+    END LOOP;
+  END LOOP;
+END;
+$function$
+;
+
+-- Takes these statements out of a graph, where this is so. The words are ours or were checked by ckp._op_to_ttl.
+CREATE OR REPLACE FUNCTION ckp._unsaid(p_graph bigint, p_what text, p_where text)
+ RETURNS void
+ LANGUAGE sql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET join_collapse_limit TO '8'
+ SET from_collapse_limit TO '8'
+AS $function$
+  SELECT pgrdf.sparql(format('PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> '
+           'PREFIX c: <https://conceptkernel.org/ontology/v3.11/core#> DELETE { GRAPH <%1$s> { %2$s } } WHERE { GRAPH <%1$s> { %3$s } }', pgrdf.graph_iri(p_graph), p_what, p_where))
+$function$
+;
+
+-- The statements of a graph that were said, not concluded, so that two moments can be compared.
+CREATE OR REPLACE FUNCTION ckp._said_in(p_graph bigint)
+ RETURNS text[]
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  SELECT ARRAY(SELECT concat_ws(' ', q.subject_id, q.predicate_id, q.object_id) FROM pgrdf._pgrdf_quads q WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred)
 $function$
 ;
 
@@ -3838,6 +4078,10 @@ BEGIN
   IF NOT p_types THEN RETURN v_head; END IF;
 
   v_types := CASE WHEN p_leaves IS NULL THEN ckp._types_in(v_graph) ELSE ckp._types_leaving(p_leaves, p_iri) END;
+  -- 0.6.3: of one whose content is gone, the names are still in the rules that were joined last
+  IF p_leaves IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_graph AND NOT q.is_inferred) THEN
+    v_graph := COALESCE(pgrdf.graph_id(format('urn:ckp:%s/shapes/composed', p_leaves)), -1);
+    RETURN v_head || jsonb_strip_nulls(jsonb_build_object('label', ckp._called(p_iri, v_graph))) || jsonb_build_object('missing', true, 'types', ckp._type_cards(v_types, v_graph, p_leaves), 'typeCount', cardinality(v_types)); END IF;
   SELECT count(DISTINCT q.subject_id), COALESCE(bool_or(p.lexical_value IN (SH||'targetSubjectsOf', SH||'targetObjectsOf', SH||'targetNode', SH||'target')), false) INTO v_rules, v_any
     FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
    WHERE q.graph_id = v_graph AND NOT q.is_inferred
@@ -3954,32 +4198,47 @@ DECLARE
   v_old   jsonb;     -- the one that is to be replaced
   v_goes  text[];    -- the types this kernel would no longer have
   v_comes text[];
+  v_iris  text[] := ckp._adopts(p_detail);
+  v_cards jsonb := '[]';
 BEGIN
   IF jsonb_typeof(p_detail) <> 'object' THEN
     RETURN v_no || jsonb_build_object('error', 'invalid_param', 'param', 'detail', 'hint', 'detail is an object: {"adopts": "<IRI of the module>"}'); END IF;
   SELECT k INTO v_key FROM jsonb_object_keys(p_detail) k
-   WHERE NOT k = ANY (CASE p_op WHEN 'adopt_module' THEN ARRAY['adopts', 'sourceDigest', 'replaces', 'structuralDigest', 'module'] ELSE ARRAY['adopts', 'module'] END) ORDER BY 1 LIMIT 1;
+   WHERE NOT k = ANY (CASE p_op WHEN 'adopt_module' THEN ARRAY['adopts', 'sourceDigest', 'replaces', 'structuralDigest', 'module'] ELSE ARRAY['adopts', 'module', 'modules'] END) ORDER BY 1 LIMIT 1;
   IF v_key IS NOT NULL THEN
     RETURN v_no || jsonb_build_object('error', 'invalid_param', 'param', v_key, 'hint', CASE p_op
       WHEN 'adopt_module' THEN 'the detail of adopt_module has adopts, and sourceDigest and replaces when needed. The kernel is the one the proposal is about'
-      ELSE 'the detail of drop_module has adopts, the module. Every adoption of it in this kernel ends' END); END IF;
-  IF COALESCE(btrim(v_iri), '') = '' THEN
+      ELSE 'the detail of drop_module has adopts, the module or a list of them. Every adoption of it in this kernel ends' END); END IF;
+  -- 0.6.3: several go together or not at all
+  IF p_op = 'drop_module' AND jsonb_typeof(p_detail->'adopts') = 'array' THEN
+    IF cardinality(v_iris) NOT BETWEEN 1 AND 20 OR cardinality(v_iris) <> jsonb_array_length(p_detail->'adopts') OR EXISTS (SELECT 1 FROM unnest(v_iris) u WHERE ckp._is_iri(u) IS NOT TRUE) THEN
+      RETURN v_no || jsonb_build_object('error', 'invalid_param', 'param', 'adopts', 'hint', 'adopts is the IRI of a module, or a list of 1 to 20 of them, each once'); END IF;
+  ELSE  IF COALESCE(btrim(v_iri), '') = '' THEN
     RETURN v_no || jsonb_build_object('error', 'missing_param', 'sqlstate', '22004', 'param', 'adopts', 'hint', 'adopts is the IRI of the module, e.g. urn:ckp:module:wave'); END IF;
   IF jsonb_typeof(p_detail->'adopts') <> 'string' OR ckp._is_iri(v_iri) IS NOT TRUE THEN
     RETURN v_no || jsonb_build_object('error', 'not_an_iri', 'param', 'adopts', 'value', p_detail->'adopts', 'hint', 'adopts is the IRI of the module, e.g. urn:ckp:module:wave'); END IF;
+  END IF;
   SELECT m.adoption, m.source_digest, p.structural_digest, p.types INTO v_in FROM ckp._modules(p_project) m LEFT JOIN ckp.adoption_pins p ON p.adoption = m.adoption WHERE m.module = v_iri;
 
   IF p_op = 'drop_module' THEN
-    IF v_in.adoption IS NULL THEN
-      RETURN v_no || jsonb_build_object('error', 'not_adopted', 'sqlstate', '42704', 'kernel', p_project, 'module', v_iri,
-        'hint', format('%s has not adopted %s, so there is nothing to remove. adoption.check lists what it has', p_project, v_iri)); END IF;
-    RETURN jsonb_build_object('ok', true, 'detail', jsonb_build_object('adopts', v_iri, 'module', ckp._module_card(v_iri, p_project) || '{"adopted": true}'));
+    v_key := (SELECT u FROM unnest(v_iris) u WHERE u <> ALL (ckp._adopted_graphs(p_project)) LIMIT 1);
+    IF v_key IS NOT NULL THEN
+      RETURN v_no || jsonb_build_object('error', 'not_adopted', 'sqlstate', '42704', 'kernel', p_project, 'module', v_key,
+        'hint', format('%s has not adopted %s, so there is nothing to remove. adoption.check lists what it has', p_project, v_key)); END IF;
+    v_goes := ARRAY(SELECT u FROM unnest(ckp._gone_modules(p_project)) u WHERE u <> ALL (v_iris) ORDER BY 1);
+    IF v_goes <> '{}' THEN
+      RETURN v_no || jsonb_build_object('error', 'modules_missing', 'sqlstate', '55000', 'kernel', p_project, 'also', to_jsonb(v_goes),
+        'hint', format('the content of %s is gone as well, and as long as one of them stays, %s can record nothing. Remove them together: adopts: %s', array_to_string(v_goes, ', '), p_project, to_jsonb(v_iris || v_goes))); END IF;
+    SELECT jsonb_agg(ckp._module_card(u.iri, p_project) || jsonb_build_object('adopted', true, 'adoptedAt', (SELECT ckp._utc(max(a.made)) FROM ckp._adoptions(p_project) a WHERE a.adopts = u.iri)) ORDER BY u.n) INTO v_cards
+      FROM unnest(v_iris) WITH ORDINALITY u(iri, n);
+    RETURN jsonb_build_object('ok', true, 'detail', jsonb_build_object('adopts', p_detail->'adopts') || CASE jsonb_typeof(p_detail->'adopts') WHEN 'array' THEN jsonb_build_object('modules', v_cards) ELSE jsonb_build_object('module', v_cards->0) END);
   END IF;
 
   v_now := ckp._module_now(v_iri);
   IF v_now IS NULL THEN
     RETURN v_no || jsonb_build_object('error', 'unknown_module', 'sqlstate', '42704', 'module', v_iri,
       'hint', format('no module is here under %s. Its graph has this very name, and is loaded into the store before it is adopted', v_iri)); END IF;
+  IF ckp._weakens_law(v_iri) IS NOT NULL THEN RETURN ckp._weakens_law(v_iri) || jsonb_build_object('op', p_op); END IF;
   IF p_detail ? 'sourceDigest' AND COALESCE(v_said !~ '^[0-9a-f]{64}$', true) THEN
     RETURN v_no || jsonb_build_object('error', 'invalid_param', 'param', 'sourceDigest', 'hint', 'sourceDigest is the SHA-256 of the file of the module, 64 characters 0-9 a-f. Leave it out, and the one that was noted at loading is taken'); END IF;
   SELECT k INTO v_key FROM unnest(ARRAY['sourceDigest', 'structuralDigest']) k WHERE p_detail ? k AND v_now ? k AND p_detail->>k IS DISTINCT FROM v_now->>k LIMIT 1;
@@ -4044,7 +4303,7 @@ BEGIN
       SELECT i.body INTO v_prop FROM ckp.instances i WHERE i.body->>'@id' = p_body->>(C||'about') AND i.body->>'type' = C||'Proposal' LIMIT 1; END IF;
     IF substring(v_prop->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/') IS DISTINCT FROM p_project THEN RETURN NULL; END IF;   -- a vote from another kernel is judged there
     CASE v_prop->>(C||'proposalOp')
-      WHEN 'drop_module'  THEN v_iri := v_prop->'proposalDetail'->>'adopts';
+      WHEN 'drop_module'  THEN v_iri := (ckp._adopts(v_prop->'proposalDetail'))[1];
       WHEN 'adopt_module' THEN v_old := v_prop->'proposalDetail'->>'replaces';
       ELSE NULL; END CASE;
   END IF;
@@ -4052,6 +4311,18 @@ BEGIN
     SELECT i.body->>(C||'adopts') INTO v_iri FROM ckp.instances i WHERE v_old IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) AND i.body->>'type' = C||'Adoption' LIMIT 1; END IF;
   RETURN CASE WHEN v_iri IS NOT NULL AND (p_body->>'type' = C||'Supersession' OR v_prop->>(C||'proposalOp') = 'drop_module') THEN '*' ELSE v_iri END;
 END;
+$function$
+;
+
+-- The modules a change is about. adopts is one, or for drop_module a list.
+CREATE OR REPLACE FUNCTION ckp._adopts(p_detail jsonb)
+ RETURNS text[]
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE jsonb_typeof(p_detail->'adopts') WHEN 'array' THEN ARRAY(SELECT x.iri FROM (SELECT e #>> '{}' AS iri, min(n) AS n FROM jsonb_array_elements(p_detail->'adopts') WITH ORDINALITY j(e, n) WHERE jsonb_typeof(e) = 'string' GROUP BY 1) x ORDER BY x.n)
+              WHEN 'string' THEN ARRAY[p_detail->>'adopts'] ELSE '{}' END
 $function$
 ;
 
@@ -4068,7 +4339,8 @@ DECLARE
   v_iri    text  := v_detail->>'adopts';
   v_now    jsonb;
 BEGIN
-  IF v_op = 'drop_module' AND NOT EXISTS (SELECT 1 FROM ckp._adoptions(p_project) a WHERE a.adopts = v_iri) THEN
+  IF v_op = 'drop_module' THEN v_iri := (SELECT u FROM unnest(ckp._adopts(v_detail)) u WHERE NOT EXISTS (SELECT 1 FROM ckp._adoptions(p_project) a WHERE a.adopts = u) LIMIT 1); END IF;
+  IF v_op = 'drop_module' AND v_iri IS NOT NULL THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'not_adopted', 'kernel', p_project, 'module', v_iri,
       'hint', format('%s was removed from the rules of %s since this was proposed. There is nothing left to do', v_iri, p_project));
   ELSIF v_op = 'adopt_module' THEN
@@ -4095,6 +4367,7 @@ DECLARE
   C        text  := 'https://conceptkernel.org/ontology/v3.11/core#';
   v_detail jsonb := p_prop->'proposalDetail';
   v_iri    text  := v_detail->>'adopts';
+  v_iris   text[] := ckp._adopts(v_detail);
   v_other  text;      -- the module that goes, when it has another name
   v_ended  text[] := '{}';
   v_name   text;
@@ -4105,7 +4378,7 @@ BEGIN
   IF v_no IS NOT NULL THEN RETURN v_no; END IF;
   SELECT i.body->>(C||'adopts') INTO v_other FROM ckp.instances i WHERE v_detail->>'replaces' IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) AND i.body->>'type' = C||'Adoption' LIMIT 1;
   FOR a IN SELECT x.id, COALESCE(i.body->>'@id', 'urn:ckp:instance:'||x.id) AS iri FROM ckp._adoptions(p_project) x JOIN ckp.instances i ON i.id = x.id
-            WHERE x.adopts IN (v_iri, v_other) ORDER BY x.made, x.id LOOP
+            WHERE x.adopts = ANY (v_iris || v_other) ORDER BY x.made, x.id LOOP
     v_name := 'supersession-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
     PERFORM ckp._seal_own(v_name, jsonb_build_object('type', C||'Supersession', '@id', 'ckp://Supersession#'||v_name, C||'supersedes', a.iri, C||'intoProject', 'urn:ckp:project:'||p_project));
     v_ended := v_ended || a.id;
@@ -4167,7 +4440,303 @@ AS $function$
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp._change_refusal(p_prop jsonb, p_project text)
+-- 0.6.3 — WHAT A GRAPH OF RULES ASKS FOR, one row for a type, a field and a severity, in the words of
+-- add_class.properties[] and of SHACL. What a row can not say has `other`, and `mark` tells two such
+-- rules apart. A shape that is switched off says nothing. `field` is NULL for what holds for the whole type,
+-- `kind` NULL for a rule on records of any type. {type, inherits}: the rules of that type judge this one too.
+CREATE OR REPLACE FUNCTION ckp._rules(p_graph bigint)
+ RETURNS TABLE(kind text, field text, severity text, says jsonb, mark text)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+ SET join_collapse_limit TO 8
+ SET from_collapse_limit TO 8
+AS $function$
+  WITH RECURSIVE q AS MATERIALIZED (   -- the statements that make rules, with short names
+    SELECT q.subject_id AS s, q.object_id AS o, o.term_type AS ot, o.lexical_value AS ov, o.datatype_iri_id AS dt,
+           CASE WHEN p.lexical_value LIKE 'http://www.w3.org/ns/shacl#%' THEN substr(p.lexical_value, 28)
+                ELSE regexp_replace(p.lexical_value, '^.*[#]', ':') END AS p
+      FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+     WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
+       AND (p.lexical_value LIKE 'http://www.w3.org/ns/shacl#%' OR p.lexical_value IN ('http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+            'http://www.w3.org/1999/02/22-rdf-syntax-ns#first', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#rest', 'http://www.w3.org/2000/01/rdf-schema#label'))
+  ), off AS MATERIALIZED (SELECT s FROM q WHERE p = 'deactivated' AND ov = 'true'
+  ), aim AS MATERIALIZED (             -- which shape judges which type
+    SELECT q.s, q.ov AS kind FROM q WHERE q.p = 'targetClass' AND q.ot = 1 AND q.s NOT IN (SELECT s FROM off)
+    UNION SELECT b.s, d.lexical_value FROM (SELECT q.s FROM q WHERE q.p = ':type' GROUP BY q.s HAVING bool_or(q.ov = 'http://www.w3.org/ns/shacl#NodeShape')
+             AND bool_or(q.ov IN ('http://www.w3.org/2000/01/rdf-schema#Class', 'http://www.w3.org/2002/07/owl#Class'))) b JOIN pgrdf._pgrdf_dictionary d ON d.id = b.s
+     WHERE d.term_type = 1 AND b.s NOT IN (SELECT s FROM off)
+    UNION SELECT q.s, NULL FROM q WHERE q.p IN ('targetSubjectsOf', 'targetObjectsOf', 'targetNode', 'target') AND q.s NOT IN (SELECT s FROM off)
+  ), part AS MATERIALIZED (            -- the fields of it, and with ps = NULL the type as a whole
+    SELECT a.kind, a.s AS ns, p.o AS ps FROM aim a JOIN q p ON p.s = a.s AND p.p = 'property' AND p.o NOT IN (SELECT s FROM off)
+    UNION ALL SELECT a.kind, a.s, NULL FROM aim a
+  ), member AS (                       -- lists, in their order
+    SELECT q.s AS list, q.s AS at, 1 AS n FROM q WHERE q.p = 'first' OR q.p = ':first'
+     AND q.s IN (SELECT o FROM q l WHERE l.p IN ('in', 'ignoredProperties'))
+    UNION ALL SELECT m.list, r.o, m.n + 1 FROM member m JOIN q r ON r.s = m.at AND r.p = ':rest' WHERE m.n < 1000
+  ), list AS MATERIALIZED (
+    SELECT m.list, jsonb_agg(CASE WHEN f.ot = 1 THEN to_jsonb(f.ov) WHEN d.lexical_value ~ '#(integer|decimal|double)$' AND f.ov ~ '^-?[0-9]+([.][0-9]+)?$' THEN to_jsonb(f.ov::numeric)
+             WHEN d.lexical_value LIKE '%#boolean' THEN to_jsonb(f.ov = 'true') ELSE to_jsonb(f.ov) END ORDER BY m.n) AS values
+      FROM member m JOIN q f ON f.s = m.at AND f.p = ':first' LEFT JOIN pgrdf._pgrdf_dictionary d ON d.id = f.dt GROUP BY m.list
+  ), say AS MATERIALIZED (             -- every statement about a part of a rule
+    SELECT x.kind, x.ns, x.ps, q.p, q.o, q.ot, q.ov,
+           CASE WHEN x.ps IS NULL THEN q.p NOT IN ('targetClass', 'targetSubjectsOf', 'targetObjectsOf', 'targetNode', 'property', 'closed', 'ignoredProperties', 'message', 'name', 'description', 'severity', 'order')
+                ELSE q.p NOT IN ('path', 'minCount', 'maxCount', 'datatype', 'nodeKind', 'class', 'in', 'pattern', 'minLength', 'message', 'severity', 'name', 'description', 'order', 'group', 'deactivated', 'defaultValue')
+                  OR (q.p = 'path' AND q.ot <> 1) END AS more
+      FROM part x JOIN q ON q.s = COALESCE(x.ps, x.ns) AND q.p NOT LIKE ':%' AND q.p <> 'deactivated'
+  ), deep AS (                         -- what stands under a statement that no row can say
+    SELECT s.ns, s.ps, s.o AS node, s.p||' '||CASE WHEN s.ot = 2 THEN '' ELSE s.ov END AS said, 1 AS n, s.ot FROM say s WHERE s.more
+    UNION ALL SELECT d.ns, d.ps, q.o, q.p||' '||CASE WHEN q.ot = 2 THEN '' ELSE q.ov END, d.n + 1, q.ot FROM deep d JOIN q ON q.s = d.node AND d.ot = 2 WHERE d.n < 40
+  ), marks AS MATERIALIZED (SELECT d.ns, COALESCE(d.ps, 0) AS pk, string_agg(d.said, E'\n' ORDER BY d.n, d.said) AS said FROM deep d GROUP BY d.ns, d.ps
+  ), whom AS MATERIALIZED (            -- a rule for any type says otherwise which records it is for
+    SELECT q.s, string_agg(q.p||' '||q.ov, ' ' ORDER BY q.p, q.ov) AS said FROM q WHERE q.p IN ('targetSubjectsOf', 'targetObjectsOf', 'targetNode') GROUP BY q.s
+  ), each AS MATERIALIZED (            -- with the field and the severity of the part it is about
+    SELECT s.*, COALESCE(s.ps, 0) AS pk, max(s.ov) FILTER (WHERE s.p = 'path' AND s.ot = 1) OVER w AS field,
+           COALESCE(max(lower(substr(s.ov, 28))) FILTER (WHERE s.p = 'severity') OVER w, 'violation') AS severity
+      FROM say s WINDOW w AS (PARTITION BY s.kind, s.ns, s.ps)
+  ), one AS (
+    SELECT s.kind, s.field, s.severity, s.ps IS NULL AS whole,
+           max(s.ov::numeric) FILTER (WHERE s.p = 'minCount' AND s.ov ~ '^[0-9]+$') AS minc, min(s.ov::numeric) FILTER (WHERE s.p = 'maxCount' AND s.ov ~ '^[0-9]+$') AS maxc,
+           max(s.ov::numeric) FILTER (WHERE s.p = 'minLength' AND s.ov ~ '^[0-9]+$') AS minl,
+           array_agg(DISTINCT s.ov) FILTER (WHERE s.p = 'datatype') AS dt, array_agg(DISTINCT s.ov) FILTER (WHERE s.p = 'class') AS cl,
+           array_agg(DISTINCT substr(s.ov, 28)) FILTER (WHERE s.p = 'nodeKind') AS nk, array_agg(DISTINCT s.ov) FILTER (WHERE s.p = 'pattern') AS pt,
+           array_agg(DISTINCT l.values) FILTER (WHERE s.p = 'in' AND s.ps IS NOT NULL) AS vals,
+           min(s.ov) FILTER (WHERE s.p = 'message') AS message, min(s.ov) FILTER (WHERE s.p = 'name' AND s.ps IS NOT NULL) AS name,
+           COALESCE(bool_or(s.p = 'closed' AND s.ov = 'true'), false) AS closed,
+           COALESCE(bool_or(s.more), false) AS more,
+           concat_ws(E'\n', string_agg(DISTINCT m.said, E'\n' ORDER BY m.said), string_agg(DISTINCT l.values::text, ' ') FILTER (WHERE s.p = 'ignoredProperties'), string_agg(DISTINCT w.said, ' ')) AS mark
+      FROM each s LEFT JOIN list l ON l.list = s.o AND s.p IN ('in', 'ignoredProperties')
+           LEFT JOIN marks m ON m.ns = s.ns AND m.pk = s.pk LEFT JOIN whom w ON w.s = s.ns AND s.kind IS NULL
+     GROUP BY s.kind, s.field, s.severity, s.ps IS NULL
+  ), names AS MATERIALIZED (SELECT COALESCE(jsonb_object_agg(d.lexical_value, l.label), '{}') AS of FROM (SELECT q.s, left(min(q.ov), 200) AS label FROM q WHERE q.p = ':label' GROUP BY q.s) l
+           JOIN pgrdf._pgrdf_dictionary d ON d.id = l.s)
+  SELECT o.kind, o.field, CASE WHEN o.whole THEN 'type' ELSE o.severity END, jsonb_strip_nulls(jsonb_build_object('type', o.kind, 'typeLabel', (SELECT n.of FROM names n)->>o.kind, 'anyType', CASE WHEN o.kind IS NULL THEN true END,
+           'law', CASE WHEN o.kind LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN true END, 'path', o.field, 'label', COALESCE(o.name, (SELECT n.of FROM names n)->>o.field),
+           'minCount', o.minc, 'maxCount', o.maxc, 'datatype', CASE cardinality(o.dt) WHEN 1 THEN o.dt[1] END, 'nodeKind', CASE cardinality(o.nk) WHEN 1 THEN o.nk[1] END,
+           'class', CASE cardinality(o.cl) WHEN 1 THEN o.cl[1] END, 'in', CASE cardinality(o.vals) WHEN 1 THEN o.vals[1] END, 'pattern', CASE cardinality(o.pt) WHEN 1 THEN o.pt[1] END,
+           'minLength', o.minl, 'message', o.message, 'severity', NULLIF(o.severity, 'violation'), 'closed', NULLIF(o.closed, false),
+           'other', CASE WHEN o.more OR (NOT o.whole AND o.field IS NULL) OR GREATEST(cardinality(o.dt), cardinality(o.nk), cardinality(o.cl), cardinality(o.vals), cardinality(o.pt)) > 1 THEN true END)),
+         COALESCE(o.mark, '')||COALESCE(array_to_string(o.dt||o.nk||o.cl||o.pt, ' '), '')
+    FROM one o
+   WHERE NOT o.whole OR o.closed OR o.more
+  UNION ALL
+  SELECT c.lexical_value, NULL, 'inherits '||a.lexical_value, jsonb_strip_nulls(jsonb_build_object('type', c.lexical_value, 'typeLabel', (SELECT n.of FROM names n)->>c.lexical_value,
+           'law', CASE WHEN c.lexical_value LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN true END, 'inherits', a.lexical_value)), ''
+    FROM (SELECT DISTINCT q.subject_id, q.object_id FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
+           WHERE q.graph_id = COALESCE(p_graph, -1) AND p.lexical_value = 'http://www.w3.org/2000/01/rdf-schema#subClassOf' AND q.subject_id <> q.object_id) e
+         JOIN pgrdf._pgrdf_dictionary c ON c.id = e.subject_id AND c.term_type = 1 JOIN pgrdf._pgrdf_dictionary a ON a.id = e.object_id
+   WHERE a.lexical_value IN (SELECT aim.kind FROM aim WHERE aim.kind IS NOT NULL)
+$function$
+;
+
+-- The same as one value: each rule under the name of its type, field and severity.
+CREATE OR REPLACE FUNCTION ckp._book(p_graph bigint)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE(jsonb_object_agg(concat_ws(' ', COALESCE(r.kind, '*'), COALESCE(r.field, '*'), r.severity), jsonb_build_array(r.says, r.mark)), '{}') FROM ckp._rules(p_graph) r
+$function$
+;
+
+-- What two of these have to agree in to be the same rule. How a type is called is no rule, and a
+-- field that is asked for zero times is not asked for.
+CREATE OR REPLACE FUNCTION ckp._rule_core(p_rule jsonb)
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN jsonb_typeof(p_rule) = 'array' THEN jsonb_build_array((p_rule->0) - 'typeLabel' - CASE WHEN p_rule->0->>'minCount' = '0' THEN 'minCount' ELSE '' END, p_rule->1) ELSE 'null' END
+$function$
+;
+
+-- What is different between two of them, for a person to read: at most 20 rules that come and 20 that
+-- go, one that changes in both. First the types of the law, then rules for any type. `kinds` are the types it is
+-- about, '*' for any, and `base` what is needed to see later whether it is still so. That a type
+-- inherits is told of one that was there, not of every new one. p_was NULL: what it was is not known.
+CREATE OR REPLACE FUNCTION ckp._book_change(p_was jsonb, p_is jsonb, p_had text[] DEFAULT NULL, p_has text[] DEFAULT NULL)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  WITH d AS MATERIALIZED (
+    SELECT key, a.value->0 AS was, b.value->0 AS now, COALESCE(b.value, a.value)->0 AS says, ckp._rule_core(a.value) AS core
+      FROM jsonb_each(COALESCE(p_was, '{}')) a FULL JOIN jsonb_each(p_is) b USING (key)
+     WHERE ckp._rule_core(a.value) IS DISTINCT FROM ckp._rule_core(b.value)
+       AND NOT (COALESCE(b.value, a.value)->0 ? 'inherits' AND (CASE WHEN a.key IS NULL THEN p_had ELSE p_has END) IS NOT NULL
+                AND NOT COALESCE(b.value, a.value)->0->>'type' = ANY (CASE WHEN a.key IS NULL THEN p_had ELSE p_has END))
+  ), n AS (SELECT d.*, row_number() OVER (PARTITION BY d.now IS NULL ORDER BY s.o, says->>'type', says->>'path', key) AS comes,
+                  row_number() OVER (PARTITION BY d.was IS NULL ORDER BY s.o, says->>'type', says->>'path', key) AS goes
+             FROM d CROSS JOIN LATERAL (SELECT CASE WHEN says ? 'law' THEN 0 WHEN says ? 'anyType' THEN 1 ELSE 2 END AS o) s)
+  SELECT jsonb_build_object(
+    'rules', jsonb_build_object('added', COALESCE(jsonb_agg(now ORDER BY comes) FILTER (WHERE now IS NOT NULL AND comes <= 20), '[]'), 'addedCount', count(now))
+      || CASE WHEN p_was IS NULL THEN '{}' ELSE jsonb_build_object('removed', COALESCE(jsonb_agg(was ORDER BY goes) FILTER (WHERE was IS NOT NULL AND goes <= 20), '[]'), 'removedCount', count(was)) END,
+    'kinds', COALESCE(jsonb_agg(DISTINCT COALESCE(says->>'type', '*')), '[]'),
+    'base', COALESCE(jsonb_object_agg(key, core), '{}')) FROM n
+$function$
+;
+
+-- The types a graph has something to say about: '*' when it speaks of any type, or adds to a shape that
+-- another part of the kernel's rules has.
+CREATE OR REPLACE FUNCTION ckp._speaks_of(p_graph bigint, p_others text[])
+ RETURNS text[]
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE
+  v_kinds text[] := ckp._types_in(p_graph);
+  v_other text;
+  v_graph bigint;
+BEGIN
+  SELECT v_kinds || COALESCE(array_agg(DISTINCT CASE WHEN p.lexical_value LIKE '%#subClassOf' THEN s.lexical_value ELSE '*' END), '{}') INTO v_kinds
+    FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id
+   WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred AND p.lexical_value IN ('http://www.w3.org/2000/01/rdf-schema#subClassOf',
+         'http://www.w3.org/ns/shacl#targetSubjectsOf', 'http://www.w3.org/ns/shacl#targetObjectsOf', 'http://www.w3.org/ns/shacl#targetNode', 'http://www.w3.org/ns/shacl#target');
+  FOREACH v_other IN ARRAY p_others LOOP
+    EXIT WHEN '*' = ANY (v_kinds);
+    v_graph := COALESCE(pgrdf.graph_id(v_other), -1);
+    IF EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
+                  AND q.subject_id IN (SELECT x.subject_id FROM pgrdf._pgrdf_quads x WHERE x.graph_id = v_graph)) THEN v_kinds := v_kinds || '*'::text; END IF;
+  END LOOP;
+  RETURN v_kinds;
+END;
+$function$
+;
+
+-- These types and every type under them.
+CREATE OR REPLACE FUNCTION ckp._and_below(p_kinds text[], p_graph bigint)
+ RETURNS text[]
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  SELECT ARRAY(SELECT unnest(p_kinds) UNION
+    SELECT s.lexical_value FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+     WHERE q.graph_id = COALESCE(p_graph, -1) AND p.lexical_value = 'http://www.w3.org/2000/01/rdf-schema#subClassOf' AND o.lexical_value = ANY (p_kinds) ORDER BY 1)
+$function$
+;
+
+-- What a graph calls this.
+CREATE OR REPLACE FUNCTION ckp._called(p_iri text, p_graph bigint)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  SELECT left(l.lexical_value, 200) FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary l ON l.id = q.object_id
+   WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred AND p.lexical_value = 'http://www.w3.org/2000/01/rdf-schema#label'
+     AND q.subject_id = (SELECT d.id FROM pgrdf._pgrdf_dictionary d WHERE d.lexical_value = p_iri AND d.term_type = 1 LIMIT 1)
+   ORDER BY COALESCE(l.language_tag, 'en') NOT LIKE 'en%', l.lexical_value LIMIT 1
+$function$
+;
+
+-- The modules of a kernel whose content is not here any more. One of them is enough to keep the
+-- kernel from recording anything.
+CREATE OR REPLACE FUNCTION ckp._gone_modules(p_project text)
+ RETURNS text[]
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE
+  v_iri   text;
+  v_graph bigint;          -- looked up first: a number the plan does not know opens every graph
+  v_gone  text[] := '{}';
+BEGIN
+  FOREACH v_iri IN ARRAY ckp._adopted_graphs(p_project) LOOP
+    v_graph := COALESCE(pgrdf.graph_id(v_iri), -1);
+    IF NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = v_graph AND NOT q.is_inferred) THEN v_gone := v_gone || v_iri; END IF;
+  END LOOP;
+  RETURN v_gone;
+END;
+$function$
+;
+
+-- Which of these records the rules in that graph would refuse, if they were recorded again as they
+-- are. All of them are judged together. A warning refuses nothing.
+CREATE OR REPLACE FUNCTION ckp._unmet(p_ids text[], p_project text, p_shapes integer)
+ RETURNS text[]
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_dt    jsonb;
+  v_ttl   text[] := '{}';
+  v_no    text[] := '{}';
+  v_above jsonb := '{}';    -- what each type inherits from, NULL for a type nobody declares
+  r       record;
+BEGIN
+  IF COALESCE(cardinality(p_ids), 0) = 0 THEN RETURN '{}'; END IF;
+  v_dt := ckp._datatypes(p_shapes);
+  FOR r IN SELECT i.id, i.body, i.body->>'type' AS kind, 'urn:ckp:try:'||x.n AS name FROM unnest(p_ids) WITH ORDINALITY x(id, n) JOIN ckp.instances i ON i.id = x.id ORDER BY x.n LOOP
+    IF NOT v_above ? r.kind THEN
+      v_above := v_above || jsonb_build_object(r.kind, CASE WHEN ckp._type_admitted(r.kind, p_project, p_shapes) THEN ckp._parent_closure_ttl(r.kind, '@', p_shapes) END); END IF;
+    IF v_above->>r.kind IS NULL THEN v_no := v_no || r.id; CONTINUE; END IF;
+    BEGIN
+      v_ttl := v_ttl || (ckp._body_to_ttl(ckp._as_judged(r.body, p_project), r.name, p_shapes, v_dt) || replace(v_above->>r.kind, '<@>', '<'||r.name||'>'));
+    EXCEPTION WHEN OTHERS THEN v_no := v_no || r.id;   -- a name in it is no IRI, so it could not be recorded today either
+    END;
+  END LOOP;
+  IF cardinality(v_ttl) > 0 THEN
+    v_no := v_no || ARRAY(SELECT DISTINCT p_ids[substring(v->>'focusNode' from '^urn:ckp:try:([0-9]+)$')::int]
+      FROM jsonb_array_elements(ckp.validate_report(array_to_string(v_ttl, ''), p_shapes)->'violations') v
+     WHERE v->>'focusNode' ~ '^urn:ckp:try:[0-9]+$' AND v->>'resultSeverity' IS DISTINCT FROM 'sh:Warning' AND v->>'resultSeverity' IS DISTINCT FROM 'sh:Info'); END IF;
+  RETURN v_no;
+END;
+$function$
+;
+
+-- From which state a record of this type leads where: {from: [to]}. NULL when the type has no such map.
+CREATE OR REPLACE FUNCTION ckp._state_map(p_type text, p_graph bigint)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  WITH q AS MATERIALIZED (
+    SELECT q.subject_id AS s, substring(p.lexical_value from '[^#]*$') AS p, q.object_id AS o, o.lexical_value AS ov
+      FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+     WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
+       AND p.lexical_value = ANY (ARRAY(SELECT 'https://conceptkernel.org/ontology/v3.11/core#'||w FROM unnest(ARRAY['allowsTransition', 'fromState', 'toState']) w)))
+  SELECT jsonb_object_agg(x.f, x.t) FROM (
+    SELECT f.ov AS f, COALESCE(jsonb_agg(DISTINCT t.ov) FILTER (WHERE t.ov IS NOT NULL), '[]') AS t
+      FROM q a JOIN pgrdf._pgrdf_dictionary d ON d.id = a.s AND d.lexical_value = p_type JOIN q f ON f.s = a.o AND f.p = 'fromState' LEFT JOIN q t ON t.s = a.o AND t.p = 'toState'
+     WHERE a.p = 'allowsTransition' GROUP BY f.ov) x
+$function$
+;
+
+-- What counts today where this change puts something else: the value of a policy, or the state map
+-- of a type. NULL when nothing does.
+CREATE OR REPLACE FUNCTION ckp._today(p_prop jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN x.op = 'set_transition_map' THEN COALESCE(ckp._state_map(x.detail->>'targetClass',
+                     COALESCE(pgrdf.graph_id(format('urn:ckp:%s/shapes/composed', p_project)), pgrdf.graph_id('urn:ckp:core'))), (SELECT v::jsonb FROM ckp.config WHERE k = 'transition_map'))
+              WHEN x.op <> 'set_kernel_policy' THEN NULL
+              WHEN x.detail->>'field' = 'owner' THEN to_jsonb(ckp._kernel_owner(p_project))
+              WHEN x.detail->>'field' = 'agreement' THEN to_jsonb(ckp._agreement_rule(p_project))
+              ELSE (SELECT i.body->(C||(x.detail->>'field')) FROM ckp.instances i WHERE i.body->>'@id' = format('urn:ckp:%s/kernel', p_project) AND i.body->>'type' = C||'Kernel' LIMIT 1) END
+    FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C, p_prop->>'https://conceptkernel.org/ontology/v3.11/core#proposalOp' AS op, p_prop->'proposalDetail' AS detail) x
+$function$
+;
+
+-- 0.6.3 — WHOEVER HAS TO AGREE SEES WHAT A CHANGE DOES. The kernel is looked at before and after it
+-- by the steps that carry it out, and what is different is shown. This is the first look.
+CREATE OR REPLACE FUNCTION ckp._look_before(p_prop jsonb, p_project text)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
@@ -4176,50 +4745,378 @@ AS $function$
 DECLARE
   C        text  := 'https://conceptkernel.org/ontology/v3.11/core#';
   v_op     text  := p_prop->>(C||'proposalOp');
-  v_detail jsonb := COALESCE(p_prop->'proposalDetail', '{}'::jsonb);
-  v_error  text  := CASE v_op WHEN 'add_affordance' THEN 'affordance_register_failed'
-                              WHEN 'add_proof_obligation' THEN 'obligation_register_failed'
-                              WHEN 'set_kernel_policy' THEN 'policy_apply_refused' ELSE 'module_apply_refused' END;
-  v_res    jsonb := ckp._type_refusal(p_prop, p_project);
-  v_told   text;
+  v_detail jsonb := COALESCE(p_prop->'proposalDetail', '{}');
+  v_look   jsonb := jsonb_build_object('at', ckp._utc(clock_timestamp()));
+  v_comp   bigint;
+  v_kinds  text[];
+  v_parts  text[];
+  v_ids    text[];
+  v_iri    text;
+  v_pin    record;
 BEGIN
-  IF v_res IS NOT NULL THEN RETURN v_res; END IF;
-  BEGIN
-    PERFORM ckp._op_to_ttl(p_prop);
-  EXCEPTION WHEN OTHERS THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'op_translate_failed', 'sqlstate', '22023', 'detail', SQLERRM);
-  END;
-  IF v_op NOT IN ('set_kernel_policy', 'add_affordance', 'add_proof_obligation', 'adopt_module', 'drop_module') THEN
-    RETURN NULL;
+  IF v_op IN ('set_kernel_policy', 'set_transition_map') THEN
+    IF v_op = 'set_transition_map' THEN PERFORM ckp._composed_shapes(p_project); END IF;
+    RETURN v_look || jsonb_build_object('today', ckp._today(p_prop, p_project));
+  ELSIF v_op = 'add_affordance' THEN
+    RETURN v_look || jsonb_build_object('new', NOT EXISTS (SELECT 1 FROM ckp.affordance_registry a WHERE a.kernel IN (p_project, 'pgck') AND a.verb = v_detail->>'verb'));
+  ELSIF v_op = 'add_proof_obligation' THEN
+    RETURN v_look || jsonb_build_object('new', NOT EXISTS (SELECT 1 FROM ckp.proof_obligations o WHERE o.project = p_project AND o.obligation = v_detail->>'obligation'));
+  END IF;
+  -- without the content of a module nothing can be joined, and what was joined last is what counts
+  v_comp := CASE WHEN ckp._gone_modules(p_project) = '{}' THEN ckp._composed_shapes(p_project) ELSE COALESCE(pgrdf.graph_id(format('urn:ckp:%s/shapes/composed', p_project)), pgrdf.graph_id('urn:ckp:core')) END;
+  IF v_op IN ('adopt_module', 'drop_module') THEN
+    v_kinds := '{}';
+    v_parts := ckp._adopts(v_detail) || ARRAY(SELECT i.body->>(C||'adopts') FROM ckp.instances i WHERE v_detail->>'replaces' IN (i.body->>'@id', 'urn:ckp:instance:'||i.id) AND i.body->>'type' = C||'Adoption');
+    FOREACH v_iri IN ARRAY v_parts LOOP
+      v_kinds := v_kinds || ckp._speaks_of(pgrdf.graph_id(v_iri), array_remove(ARRAY['urn:ckp:core', format('urn:ckp:%s/kernel/ck', p_project)] || ckp._adopted_graphs(p_project), v_iri));
+      SELECT m.adoption, p.types, p.rules INTO v_pin FROM ckp._modules(p_project) m LEFT JOIN ckp.adoption_pins p ON p.adoption = m.adoption WHERE m.module = v_iri;
+      v_kinds := v_kinds || COALESCE(v_pin.types, '{}');
+      -- the rules of an adopted module are in force as they are now, so the news is against what was agreed on
+      IF v_op = 'adopt_module' AND v_iri = v_detail->>'adopts' AND v_pin.adoption IS NOT NULL THEN v_look := v_look || jsonb_build_object('agreed', v_pin.rules); END IF;
+    END LOOP;
+  ELSE
+    v_kinds := ARRAY[COALESCE(v_detail->>'class', v_detail->>'targetClass', p_prop->>(C||'about'))];
+  END IF;
+  v_kinds := ckp._and_below(v_kinds, v_comp);
+  SELECT COALESCE(array_agg(x.id ORDER BY x.ts_created DESC, x.id DESC), '{}') INTO v_ids
+    FROM (SELECT i.id, i.ts_created FROM ckp.instances i WHERE ('*' = ANY (v_kinds) OR i.body->>'type' = ANY (v_kinds)) AND ckp._record_kernel(i.body) = p_project ORDER BY i.ts_created DESC, i.id DESC LIMIT 200) x;
+  RETURN v_look || jsonb_build_object('book', ckp._book(v_comp), 'had', to_jsonb(ckp._types_in(v_comp)), 'ids', to_jsonb(v_ids), 'unmet', to_jsonb(ckp._unmet(v_ids, p_project, v_comp::int)),
+    'counts', CASE WHEN cardinality(v_ids) = 0 THEN '{}' ELSE (SELECT jsonb_object_agg(n.kind, n.n) FROM (SELECT i.body->>'type' AS kind, count(*) AS n FROM ckp.instances i
+      WHERE ('*' = ANY (v_kinds) OR i.body->>'type' = ANY (v_kinds)) AND ckp._record_kernel(i.body) = p_project GROUP BY 1) n) END);
+END;
+$function$
+;
+
+-- What the change is about, for a person: {kind, iri, label, new}.
+CREATE OR REPLACE FUNCTION ckp._about_what(p_prop jsonb, p_graph bigint, p_new boolean)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_strip_nulls(CASE
+      WHEN x.op = 'set_kernel_policy'    THEN jsonb_build_object('kind', 'policy', 'label', x.detail->'field')
+      WHEN x.op = 'add_affordance'       THEN jsonb_build_object('kind', 'verb', 'label', x.detail->'verb')
+      WHEN x.op = 'add_proof_obligation' THEN jsonb_build_object('kind', 'check', 'label', x.detail->'obligation')
+      WHEN x.op LIKE '%module' AND jsonb_array_length(x.detail->'modules') > 1 THEN jsonb_build_object('kind', 'module', 'count', jsonb_array_length(x.detail->'modules'))
+      WHEN x.op LIKE '%module'           THEN jsonb_build_object('kind', 'module', 'iri', m->'iri', 'label', m->'label')
+      ELSE jsonb_build_object('kind', 'type', 'iri', t.iri, 'label', COALESCE(NULLIF(x.detail->>'label', ''), ckp._called(t.iri, p_graph))) END
+    || CASE WHEN p_new THEN '{"new": true}' ELSE '{}' END::jsonb)
+    FROM (SELECT p_prop->>(C||'proposalOp') AS op, COALESCE(p_prop->'proposalDetail', '{}') AS detail, C FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) c) x
+         CROSS JOIN LATERAL (SELECT COALESCE(x.detail->'module', x.detail->'modules'->0) AS m) m
+         CROSS JOIN LATERAL (SELECT COALESCE(x.detail->>'class', x.detail->>'targetClass', p_prop->>(x.C||'about')) AS iri) t
+$function$
+;
+
+-- The second look, and what is different. `base` is for ckp._outdated and goes to nobody.
+CREATE OR REPLACE FUNCTION ckp._look_after(p_prop jsonb, p_project text, p_was jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text  := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_op     text  := p_prop->>(C||'proposalOp');
+  v_detail jsonb := COALESCE(p_prop->'proposalDetail', '{}');
+  v_shows  jsonb := jsonb_build_object('at', p_was->'at');
+  v_comp   int;
+  v_is     jsonb;
+  v_has    text[];
+  v_change jsonb;
+  v_kinds  text[];
+  v_ids    text[];
+  v_no     text[];
+  v_before text[] := ARRAY(SELECT jsonb_array_elements_text(p_was->'unmet'));
+  v_count  bigint;
+  v_type   text;
+BEGIN
+  IF v_op IN ('add_affordance', 'add_proof_obligation') THEN RETURN v_shows || jsonb_build_object('about', ckp._about_what(p_prop, NULL, (p_was->>'new')::boolean)); END IF;
+  v_comp := ckp._composed_shapes(p_project);
+  IF v_op IN ('set_kernel_policy', 'set_transition_map') THEN
+    v_is := ckp._today(p_prop, p_project);
+    v_shows := v_shows || jsonb_build_object('about', ckp._about_what(p_prop, v_comp, false), 'base', jsonb_build_object('today', p_was->'today'))
+      || CASE WHEN p_was->'today' = 'null' THEN '{}' ELSE jsonb_build_object('before', p_was->'today') END || CASE WHEN v_is IS NULL THEN '{}' ELSE jsonb_build_object('after', v_is) END;
+    IF v_op = 'set_kernel_policy' THEN RETURN v_shows; END IF;
+    -- a record in a state the map does not know can not go anywhere
+    RETURN v_shows || (SELECT jsonb_build_object('records', jsonb_build_object('count', count(*), 'unmet', count(*) FILTER (WHERE r.lost), 'unmetBefore', count(*) FILTER (WHERE r.lost AND r.was),
+        'examples', COALESCE((jsonb_agg(ckp._example(r.id, r.body) ORDER BY r.ts_created DESC, r.id DESC) FILTER (WHERE r.lost AND NOT r.was)) #- '{3}', '[]')))
+      FROM (SELECT i.id, i.body, i.ts_created, NOT ckp._knows_state(v_is, s.state) AS lost, NOT ckp._knows_state(p_was->'today', s.state) AS was
+              FROM ckp.instances i CROSS JOIN LATERAL (SELECT COALESCE(i.body->>'urn:ckp:board/lifecycle_state', i.body->>'state', i.body->>(C||'lifecycle_state'), 'planned') AS state) s
+             WHERE i.body->>'type' = v_detail->>'targetClass' AND ckp._record_kernel(i.body) = p_project) r);
   END IF;
 
+  v_has := ckp._types_in(v_comp);
+  IF p_was ? 'agreed' THEN
+    v_change := ckp._book_change(NULLIF(p_was->'agreed', 'null'), ckp._book(pgrdf.graph_id(v_detail->>'adopts')));
+  ELSE
+    v_change := ckp._book_change(p_was->'book', ckp._book(v_comp), ARRAY(SELECT jsonb_array_elements_text(p_was->'had')), v_has);
+  END IF;
+  v_kinds := ckp._and_below(ARRAY(SELECT jsonb_array_elements_text(v_change->'kinds') UNION SELECT jsonb_array_elements_text(p_was->'had') EXCEPT SELECT unnest(v_has)), v_comp);
+  v_kinds := v_kinds || ARRAY(SELECT jsonb_array_elements_text(v_change->'kinds'));
+  SELECT COALESCE(sum(n.value::bigint), 0) INTO v_count FROM jsonb_each_text(p_was->'counts') n WHERE '*' = ANY (v_kinds) OR n.key = ANY (v_kinds);
+  SELECT COALESCE(array_agg(x.id ORDER BY x.n), '{}') INTO v_ids FROM jsonb_array_elements_text(p_was->'ids') WITH ORDINALITY x(id, n) JOIN ckp.instances i ON i.id = x.id WHERE '*' = ANY (v_kinds) OR i.body->>'type' = ANY (v_kinds);
+  v_no := ckp._unmet(v_ids, p_project, v_comp);
+  v_type := CASE WHEN v_op LIKE 'add%' THEN COALESCE(v_detail->>'class', v_detail->>'targetClass', p_prop->>(C||'about')) END;
+  RETURN v_shows || jsonb_build_object(
+      'about', ckp._about_what(p_prop, v_comp, CASE WHEN v_type IS NULL THEN v_op = 'adopt_module' AND NOT p_was ? 'agreed' ELSE NOT p_was->'had' ? v_type END),
+      'rules', v_change->'rules',
+      'records', jsonb_build_object('count', v_count, 'unmet', cardinality(v_no), 'unmetBefore', (SELECT count(*) FROM unnest(v_no) n WHERE n = ANY (v_before)),
+          'examples', COALESCE((SELECT jsonb_agg(ckp._example(i.id, i.body) ORDER BY x.n) FROM (SELECT u.id, u.n FROM unnest(v_ids) WITH ORDINALITY u(id, n) WHERE u.id = ANY (v_no) AND NOT u.id = ANY (v_before) ORDER BY u.n LIMIT 3) x JOIN ckp.instances i ON i.id = x.id), '[]'))
+        || CASE WHEN v_count > cardinality(v_ids) THEN jsonb_build_object('checked', cardinality(v_ids)) ELSE '{}' END)
+    || CASE WHEN v_type IS NOT NULL AND v_change->'base' <> '{}' THEN ckp._used_by(p_project, v_kinds) ELSE '{}' END
+    -- a module that changed is found by its digest. Of its rules only what they change is looked at again.
+    || CASE v_op WHEN 'drop_module' THEN '{}' WHEN 'adopt_module' THEN CASE WHEN p_was ? 'agreed' THEN '{}' ELSE jsonb_build_object('base', jsonb_build_object('rules', (SELECT COALESCE(jsonb_object_agg(b.key, b.value), '{}') FROM jsonb_each(v_change->'base') b WHERE b.value <> 'null'))) END
+       ELSE jsonb_build_object('base', jsonb_build_object('rules', v_change->'base')) END;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._knows_state(p_map jsonb, p_state text)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_typeof(p_map) = 'object' AND (p_map ? p_state OR EXISTS (SELECT 1 FROM jsonb_each(p_map) m WHERE m.value ? p_state))
+$function$
+;
+
+-- A record as an example: {id, label}.
+CREATE OR REPLACE FUNCTION ckp._example(p_id text, p_body jsonb)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_strip_nulls(jsonb_build_object('id', COALESCE(p_body->>'@id', p_id), 'label', left(COALESCE(p_body->>'http://www.w3.org/2000/01/rdf-schema#label', p_body->>'label',
+    (SELECT b.value #>> '{}' FROM jsonb_each(p_body) b WHERE b.key ~ '[/#:](name|title|label)$' AND jsonb_typeof(b.value) = 'string' ORDER BY b.key LIMIT 1)), 120)))
+$function$
+;
+
+-- The kernels that have adopted the rules of this one, with how many records of these types they have.
+CREATE OR REPLACE FUNCTION ckp._used_by(p_project text, p_kinds text[])
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  WITH k AS MATERIALIZED (
+    SELECT n.kernel, (SELECT count(*) FROM ckp.instances i WHERE i.body->>'type' = ANY (p_kinds) AND ckp._record_kernel(i.body) = n.kernel) AS records
+      FROM (SELECT DISTINCT ckp._project_of(i.body->>'https://conceptkernel.org/ontology/v3.11/core#intoProject') AS kernel FROM ckp.instances i
+             WHERE i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Adoption' AND i.body->>'https://conceptkernel.org/ontology/v3.11/core#adopts' = format('urn:ckp:%s/kernel/ck', p_project)) n
+     WHERE n.kernel <> p_project AND format('urn:ckp:%s/kernel/ck', p_project) = ANY (ckp._adopted_graphs(n.kernel)))
+  SELECT CASE WHEN count(*) = 0 THEN '{}' ELSE jsonb_build_object('usedBy', jsonb_build_object('count', count(*),
+           'kernels', (SELECT jsonb_agg(jsonb_build_object('name', x.kernel, 'records', x.records) ORDER BY x.records DESC, x.kernel) FROM (SELECT * FROM k ORDER BY k.records DESC, k.kernel LIMIT 5) x))) END FROM k
+$function$
+;
+
+-- What a change was shown to do is kept beside the proposal, not in it: it is worked out here and
+-- nobody signed for it. Returns the reply without what is only for ckp._outdated.
+CREATE OR REPLACE FUNCTION ckp._keep_shown(p_about text, p_res jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+BEGIN
+  IF p_res->'shows' IS NULL THEN RETURN p_res; END IF;
+  INSERT INTO ckp.shown AS s (proposal, shows, base) VALUES (p_about, (p_res->'shows') - 'base', p_res->'shows'->'base')
+  ON CONFLICT (proposal) DO UPDATE SET shows = EXCLUDED.shows, base = EXCLUDED.base;
+  RETURN p_res #- '{shows,base}';
+END;
+$function$
+;
+
+-- Why a proposal that waits does not fit any more: the module it is about is another one, or what it
+-- was shown to change is no longer so. Only that is compared, so two changes that have nothing to do with each
+-- other both take effect. NULL when it fits. p_now: the rules of the kernel, for whoever has them.
+CREATE OR REPLACE FUNCTION ckp._outdated(p_prop jsonb, p_project text, p_now jsonb DEFAULT NULL)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_no   jsonb := ckp._module_moved(p_prop, p_project);
+  v_base jsonb;
+  v_now  jsonb := p_now;
+BEGIN
+  IF v_no IS NOT NULL THEN RETURN v_no; END IF;
+  SELECT s.base INTO v_base FROM ckp.shown s WHERE s.proposal = p_prop->>'@id';
+  IF COALESCE(v_base->'rules', '{}') <> '{}' AND v_now IS NULL THEN
+    v_now := ckp._book(COALESCE(pgrdf.graph_id(format('urn:ckp:%s/shapes/composed', p_project)), pgrdf.graph_id('urn:ckp:core'))); END IF;
+  IF (v_base ? 'today' AND v_base->'today' IS DISTINCT FROM COALESCE(ckp._today(p_prop, p_project), 'null'))
+     OR EXISTS (SELECT 1 FROM jsonb_each(v_base->'rules') b WHERE b.value IS DISTINCT FROM ckp._rule_core(v_now->b.key)) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'rules_changed', 'kernel', p_project,
+      'hint', format('what this changes in %s is not what it was when it was proposed, so nothing was changed. Look at it and propose it again', p_project));
+  END IF;
+  RETURN NULL;
+END;
+$function$
+;
+
+-- A rule the engine can not read stops everything that is judged by the rules it stands in, so the change
+-- that brings it is refused. NULL for any other failure.
+CREATE OR REPLACE FUNCTION ckp._unreadable_rule(p_op text, p_said text)
+ RETURNS jsonb
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN p_said LIKE 'validate: shapes compile failed%' THEN jsonb_build_object('ok', false, 'refused', true) || CASE WHEN p_op LIKE '%module' THEN '{"error": "module_apply_refused", "sqlstate": "55000"}' ELSE '{"error": "op_translate_failed", "sqlstate": "22023"}' END::jsonb
+    || jsonb_build_object('detail', regexp_replace(p_said, '^validate: shapes compile failed: *', 'a rule can not be read: ')) END
+$function$
+;
+
+-- 0.6.3 — a change that waits is tried out by the very steps that will carry it out, and undone. If
+-- it can not take effect, nobody is asked. If it can, `shows` says what it does.
+CREATE OR REPLACE FUNCTION ckp._try_out(p_about text, p_op text, p_project text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_res  jsonb;
+  v_told text;
+BEGIN
   BEGIN
     PERFORM set_config('ckp.project', p_project, true);
-    v_res := '{"ok": true}';
-    IF v_op = 'set_kernel_policy' THEN
-      v_res := ckp._set_kernel_policy(p_prop, p_project);
-    ELSIF v_op = 'add_proof_obligation' THEN
-      PERFORM ckp.register_proof_obligation(p_prop, p_project, 0);
-    ELSIF v_op IN ('adopt_module', 'drop_module') THEN
-      v_res := ckp._change_modules(p_prop, p_project);
-      IF v_res->>'ok' = 'true' THEN PERFORM ckp._move_record(p_prop->>'@id', C||'Proposal', jsonb_build_object(C||'proposalState', 'applied')); END IF;   -- judged by the module as well
-    ELSIF COALESCE((v_detail->>'delegate')::boolean, false) THEN
-      PERFORM ckp.register_delegate_affordance(p_prop, p_project, 0);
-    ELSE
-      PERFORM ckp.register_query_affordance(p_prop, p_project, 0);
-    END IF;
+    v_res := ckp._enact(p_about, p_project, 0, 0);
     RAISE EXCEPTION 'tried out' USING ERRCODE = 'CK002', DETAIL = v_res::text;
   EXCEPTION
     WHEN SQLSTATE 'CK002' THEN
       GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
       v_res := v_told::jsonb;
     WHEN OTHERS THEN
-      v_res := jsonb_build_object('ok', false, 'error', v_error, 'sqlstate', '55000', 'detail', SQLERRM);
+      v_res := COALESCE(ckp._unreadable_rule(p_op, SQLERRM), jsonb_build_object('ok', false, 'sqlstate', '55000', 'error', CASE p_op WHEN 'add_affordance' THEN 'affordance_register_failed' WHEN 'add_proof_obligation' THEN 'obligation_register_failed'
+        WHEN 'set_kernel_policy' THEN 'policy_apply_refused' WHEN 'adopt_module' THEN 'module_apply_refused' WHEN 'drop_module' THEN 'module_apply_refused' ELSE 'graph_apply_failed' END, 'detail', SQLERRM));
   END;
   -- terms first seen inside an undone block are poisoned in the engine's cache (0.4.71)
   IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
-  RETURN CASE WHEN v_res->>'ok' = 'true' THEN NULL ELSE v_res END;
+  RETURN v_res;
 END;
+$function$
+;
+
+-- Tell a kernel that a change of it waits, was voted on or has ended. One that takes effect at once
+-- is told to nobody. `by` is who proposed it.
+CREATE OR REPLACE FUNCTION ckp._tell_proposal(p_about text, p_vote text DEFAULT NULL)
+ RETURNS void
+ LANGUAGE sql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  INSERT INTO ckp.outbox (ledger_seq, subject, payload, headers)
+  SELECT l.seq, format('event.kernel.%s.proposal', p->>'kernel'), convert_to((p - 'agreement' || jsonb_build_object('waitingFor', p->'agreement'->'waitingFor'))::text, 'UTF8'),
+         jsonb_build_object('Ck-Seq', l.seq::text, 'Content-Type', 'application/json',
+           'Nats-Msg-Id', format('proposal-%s-%s', pg_current_xact_id(), substring(p_about from '[0-9]+$')), 'by', concat_ws('_', ckp._me(), ckp._session()))
+    FROM ckp._proposal_line(p_about) p
+         -- a client takes a second message with the same Ck-Seq on one subject for a repeat
+         CROSS JOIN LATERAL (SELECT max(g.seq) AS seq FROM ckp.ledger g WHERE g.instance_id IN (p_vote, substring(p_about from '[^#]*$'))) l
+$function$
+;
+
+-- A proposal in few words: {id, op, about, kernel, state, by, agreement}.
+CREATE OR REPLACE FUNCTION ckp._proposal_line(p_about text)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_build_object('id', p_about, 'op', i.body->(C||'proposalOp'), 'about', COALESCE((SELECT s.shows->'about' FROM ckp.shown s WHERE s.proposal = p_about), ckp._about_what(i.body, NULL, false)),
+           'kernel', substring(i.body->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/'), 'state', i.body->(C||'proposalState'),
+           'by', ckp._chat_shown(concat_ws('_', substring(i.body->>(C||'createdBy') from '^urn:ckp:participant:(.*)$'), i.body->>(C||'session'))), 'agreement', ckp._agreement(p_about))
+    FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) c JOIN ckp.instances i ON i.body->>'@id' = p_about AND i.body->>'type' = C||'Proposal'
+   LIMIT 1
+$function$
+;
+
+-- A proposal as proposal.recall shows it. Why it was proposed stands in the vote of whoever did, and why
+-- it ended in the record, or in the votes against it.
+CREATE OR REPLACE FUNCTION ckp._proposal(p_about text, p_now jsonb DEFAULT NULL)
+ RETURNS jsonb
+ LANGUAGE sql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT l.line - 'about' - 'agreement' || jsonb_strip_nulls(jsonb_build_object('at', ckp._utc(i.ts_created),
+           'reason', (SELECT s.reason FROM ckp._said(p_about) s WHERE s.by = i.body->>(C||'createdBy') ORDER BY s.nth LIMIT 1),
+           'stateReason', CASE WHEN l.line->>'state' = 'rejected' THEN COALESCE(i.body->>(C||'reason'), (SELECT string_agg(n->>'reason', ' · ') FROM jsonb_array_elements(l.line->'agreement'->'rejectedBy') n)) END,
+           'outdated', (SELECT jsonb_build_object('hint', o->'hint', 'code', o->'error') FROM ckp._outdated(i.body, l.line->>'kernel', p_now) o WHERE l.line->>'state' = 'pending' AND o IS NOT NULL)))
+         || jsonb_build_object('agreement', l.line->'agreement', 'detail', i.body->'proposalDetail')
+         || COALESCE((SELECT jsonb_build_object('shows', s.shows) FROM ckp.shown s WHERE s.proposal = p_about), '{}')
+    FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) c JOIN ckp.instances i ON i.body->>'@id' = p_about AND i.body->>'type' = C||'Proposal'
+         CROSS JOIN LATERAL (SELECT ckp._proposal_line(p_about) AS line) l
+   LIMIT 1
+$function$
+;
+
+-- The proposals about a kernel, the newest first.
+CREATE OR REPLACE FUNCTION ckp._proposals_of(p_project text, p_state text)
+ RETURNS TABLE(iri text, nth bigint)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT i.body->>'@id', ckp._nth(i.id) FROM ckp.instances i
+   WHERE i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Proposal'
+     AND substring(i.body->>'https://conceptkernel.org/ontology/v3.11/core#about' from '^urn:ckp:([a-z0-9-]+)/') = p_project
+     AND (p_state = 'all' OR i.body->>'https://conceptkernel.org/ontology/v3.11/core#proposalState' = p_state)
+$function$
+;
+
+-- 0.6.3 — proposal.recall: the changes that wait for somebody, or that ended, in the words of
+-- decision.recall. It only looks.
+CREATE OR REPLACE FUNCTION ckp.recall_proposals(p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C       text   := 'https://conceptkernel.org/ontology/v3.11/core#';
+  STATES  text[] := ARRAY['pending', 'applied', 'rejected', 'all'];
+  v_proj  text   := ckp._project();
+  v_id    text   := NULLIF(btrim(p_payload->>'id'), '');
+  v_state text   := COALESCE(NULLIF(btrim(p_payload->>'state'), ''), 'pending');
+  v_limit int    := CASE WHEN p_payload->>'limit' ~ '^[0-9]{1,6}$' THEN LEAST(GREATEST((p_payload->>'limit')::int, 1), 50) ELSE 10 END;
+  v_res   jsonb;
+  v_iris  text[];
+  v_now   jsonb;
+  v_total bigint;
+BEGIN
+  IF v_state <> ALL (STATES) THEN
+    RETURN jsonb_build_object('ok', false, 'sqlstate', '22023', 'error', 'invalid_state', 'state', v_state, 'allowed', to_jsonb(STATES), 'hint', 'state is pending, applied, rejected or all'); END IF;
+  v_res := jsonb_build_object('ok', true, 'kernel', v_proj, 'counts', (SELECT jsonb_build_object('pending', count(*), 'needsPerson', count(*) FILTER (WHERE ckp._agreement(o.iri)->'waitingFor' ?| ARRAY['person', 'named-person', 'owner']))
+             FROM ckp._proposals_of(v_proj, 'pending') o));
+  IF v_id IS NOT NULL THEN
+    SELECT i.body->>'@id' INTO v_id FROM ckp.instances i WHERE (i.body->>'@id' = v_id OR i.id = v_id) AND i.body->>'type' = C||'Proposal';
+    IF v_id IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'unknown_proposal', 'id', p_payload->'id', 'hint', 'no proposal has this id. proposal.recall without `id` lists those about this kernel'); END IF;
+    RETURN v_res || jsonb_build_object('proposals', jsonb_build_array(ckp._proposal(v_id)), 'more', 0);
+  END IF;
+  SELECT count(*), (array_agg(o.iri ORDER BY o.nth DESC))[1:v_limit] INTO v_total, v_iris FROM ckp._proposals_of(v_proj, v_state) o;
+  -- the rules of the kernel are read once for all of them
+  IF EXISTS (SELECT 1 FROM ckp.shown s WHERE s.proposal = ANY (v_iris) AND s.base ? 'rules') THEN
+    v_now := ckp._book(COALESCE(pgrdf.graph_id(format('urn:ckp:%s/shapes/composed', v_proj)), pgrdf.graph_id('urn:ckp:core'))); END IF;
+  RETURN v_res || jsonb_build_object('proposals', COALESCE((SELECT jsonb_agg(ckp._proposal(u.iri, v_now) ORDER BY u.n) FROM unnest(v_iris) WITH ORDINALITY u(iri, n)), '[]'), 'more', v_total - COALESCE(cardinality(v_iris), 0));
+END;
+$function$
+;
+
+-- The part of authority.mine that says what waits here: for the person, or for this workspace itself.
+CREATE OR REPLACE FUNCTION ckp._proposals_waiting(p_project text)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  WITH w AS MATERIALIZED (SELECT o.iri, o.nth, ckp._proposal_line(o.iri) AS line FROM ckp._proposals_of(p_project, 'pending') o),
+       y AS (SELECT * FROM w WHERE line->'agreement'->'waitingFor' ?| ARRAY['person', 'named-person', 'owner', 'own-bot'] ORDER BY nth DESC LIMIT 3)
+  SELECT jsonb_build_object('pending', (SELECT count(*) FROM w), 'needsYou', COALESCE((SELECT jsonb_agg(jsonb_strip_nulls(y.line - 'agreement' - 'kernel' - 'state' || jsonb_build_object(
+           'reason', (SELECT s.reason FROM ckp._said(y.iri) s ORDER BY s.nth LIMIT 1), 'waitingFor', y.line->'agreement'->'waitingFor')) ORDER BY y.nth DESC) FROM y), '[]'))
 $function$
 ;
 
@@ -4243,6 +5140,10 @@ DECLARE
   v_ttl       text;
   v_ga        jsonb;
   v_applied   jsonb := jsonb_build_object('graph_changed', false);
+  v_was       jsonb;      -- how things were before
+  v_kgraph    int;
+  v_said      text[];
+  v_says      text[];
 BEGIN
   SELECT id, body INTO v_pid, v_prop FROM ckp.instances
     WHERE body->>'@id' = v_about AND body->>'type' = C||'Proposal';
@@ -4251,19 +5152,26 @@ BEGIN
   IF v_ga IS NOT NULL THEN RETURN v_ga; END IF;
   -- 0.6.2: the epoch and the rest too, see ckp._leaving. When this fails, ckp._settle takes it back.
   IF v_op = 'drop_module' THEN PERFORM set_config('ckp.removing', 'on', true); END IF;
+  v_was := ckp._look_before(v_prop, v_proj);
 
   -- 4a. GRAPH APPLY (shape ops) — translate the op into the kernel graph (the §5.2 EFFECT).
   BEGIN
-    v_ttl := ckp._op_to_ttl(v_prop);
+    v_kgraph := pgrdf.graph_id(format('urn:ckp:%s/kernel/ck', v_proj));
+    v_ttl := ckp._op_to_ttl(v_prop, v_kgraph);
   EXCEPTION WHEN OTHERS THEN
     RETURN jsonb_build_object('ok', false, 'error', 'op_translate_failed', 'sqlstate', '22023', 'detail', SQLERRM);
   END;
   IF v_ttl IS NOT NULL THEN
+    v_said := ckp._said_in(v_kgraph);
+    IF v_kgraph IS NOT NULL THEN PERFORM ckp._unsay(v_prop, v_kgraph); END IF;
     v_ga := ckp.apply_shape_ttl(v_ttl, v_proj);
     IF (v_ga->>'ok') IS DISTINCT FROM 'true' THEN
       RETURN jsonb_build_object('ok', false, 'error', 'graph_apply_failed', 'sqlstate', '55000', 'detail', v_ga);
     END IF;
-    v_applied := jsonb_build_object('graph_changed', (v_ga->>'applied_quads')::bigint > 0, 'applied_quads', v_ga->'applied_quads');
+    -- 0.6.3: what is really new, and what is gone. Said again in the same words, it is neither.
+    v_says := ckp._said_in((v_ga->>'kernel_graph')::bigint);
+    v_applied := (SELECT jsonb_build_object('graph_changed', x.new + x.gone > 0, 'applied_quads', x.new, 'removed_quads', x.gone)
+      FROM (SELECT (SELECT count(*) FROM (SELECT unnest(v_says) EXCEPT SELECT unnest(v_said)) n) AS new, (SELECT count(*) FROM (SELECT unnest(v_said) EXCEPT SELECT unnest(v_says)) g) AS gone) x);
   END IF;
 
   -- 4a-bis. KERNEL POLICY — see ckp._set_kernel_policy. No shape projection: _op_to_ttl
@@ -4397,11 +5305,11 @@ BEGIN
   PERFORM ckp.seal(v_pid, v_new_body);
   PERFORM set_config('ckp.governed_act', '', true);
   IF v_op = 'drop_module' THEN PERFORM set_config('ckp.removing', '', true); END IF;
-  IF (v_applied->>'applied_quads')::bigint > 0 THEN PERFORM ckp._tell_adopters(format('urn:ckp:%s/kernel/ck', v_proj)); END IF;
+  IF v_applied->>'graph_changed' = 'true' THEN PERFORM ckp._tell_adopters(format('urn:ckp:%s/kernel/ck', v_proj)); END IF;
 
   RETURN jsonb_build_object('ok', true, 'proposal', v_about, 'state', 'applied', 'epoch', v_epoch,
                             'op', v_op, 'approvals', v_approvals, 'quorum', v_quorum,
-                            'applied', v_applied,
+                            'applied', v_applied, 'shows', ckp._look_after(v_prop, v_proj, v_was),
                             'verified', ckp.verify(v_pid));
 END;
 $function$
@@ -4430,6 +5338,7 @@ BEGIN
   END IF;
   IF ckp._agreement(v_about) IS NULL THEN RETURN ckp._no_kernel(v_prop); END IF;
   v_res := ckp._settle(v_about);
+  IF v_res->>'state' IN ('applied', 'rejected') AND v_prop->>'https://conceptkernel.org/ontology/v3.11/core#proposalState' = 'pending' THEN PERFORM ckp._tell_proposal(v_about); END IF;
   IF v_res->>'state' = 'pending' AND (v_res->>'ok')::boolean THEN
     RETURN v_res || jsonb_build_object('ok', false, 'refused', true, 'error', 'quorum_not_met', 'sqlstate', '55000');
   END IF;
@@ -6601,6 +7510,8 @@ BEGIN
     RETURN ckp.record_decision(p_payload) || jsonb_build_object('req', req);
   ELSIF p_verb = 'decision.recall' THEN
     RETURN ckp.recall(p_payload) || jsonb_build_object('req', req);
+  ELSIF p_verb = 'proposal.recall' THEN
+    RETURN ckp.recall_proposals(p_payload) || jsonb_build_object('req', req);
   ELSIF p_verb IN ('wave.open', 'wave.invite', 'wave.join', 'wave.leave', 'wave.close', 'wave.status') THEN
     RETURN ckp.wave(p_verb, p_payload) || jsonb_build_object('req', req);
   -- Tier 2 (v0.4.4): generic typed create. A uniform {type:<class IRI>, …fields} body
@@ -6658,7 +7569,7 @@ BEGIN
   WHEN 'authority.mine' THEN
     PERFORM ckp._note_chat(p_payload->>'threadName', p_payload->>'tool', p_payload->>'was');
     res := ckp.authority_of(NULL) || ckp._arrival_report(v_proj)
-           || jsonb_build_object('memory', ckp._memory(v_proj), 'changedModules', ckp._changed_modules(v_proj)) || ckp._my_wave();
+           || jsonb_build_object('memory', ckp._memory(v_proj), 'proposals', ckp._proposals_waiting(v_proj), 'changedModules', ckp._changed_modules(v_proj)) || ckp._my_wave();
 
   -- 0.4.51 — THE CHECKER SURFACE. Every one of these answered a question this
   -- kernel had to answer with a hand-written psql probe in PASS-30, which is a
@@ -7087,6 +7998,9 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('digest_mismatch',          '22023', 'the module that is here is another one than the one with this digest. Look at it, and leave the digest out to adopt what is here'),
   ('already_adopted',          '55000', 'this kernel has adopted that module as it is, so there is nothing to agree on'),
   ('module_changed',           '55000', 'the module has changed since the proposal, so what was agreed on is not what is here. Look at it and propose it again'),
+  ('law_weakened',             '42501', 'a module adds rules. It does not switch off or weaken one of the law, which every kernel shares and which changes with a release of pgCK. The reply''s `hint` names the statement'),
+  ('modules_missing',          '55000', 'the content of other modules of this kernel is gone too, and one of them is enough to keep it from recording anything. Name all of them: drop_module {adopts: [...]}'),
+  ('rules_changed',            '55000', 'what the proposal would change is not what it was when it was proposed, so what was agreed on is not what would happen. Look at it and propose it again'),
   ('module_apply_refused',     '55000', 'the kernel did not take the module: `detail` says which check refused it'),
   ('needs_agreement',          '42501', 'the agent does not decide this alone in that kernel. Send `op` and `detail` of this reply with kernel.propose_change'),
   ('unknown_instance',         '42704', 'no record has this id. Use the id or the @id a reply gave you'),
@@ -7171,7 +8085,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('too_many_workspaces',        '22023', 'one decision is shared with at most eight workspaces'),
   ('your_user_decides',          '42501', 'your user stood behind what your workspace holds on this topic, in the reply''s `current`. Ask them: only their word replaces it'),
   ('type_not_admitted',          '42704', 'this kernel does not know the type. surface.declared lists what it knows. Adopt the module that has it, or add it with kernel.propose_change {op: add_class}'),
-  ('invalid_state',              '22023', 'decision.recall takes state waiting, settled, replaced, rejected, withdrawn or all'),
+  ('invalid_state',              '22023', 'there is no such state. decision.recall takes waiting, settled, replaced, rejected, withdrawn or all, proposal.recall pending, applied, rejected or all'),
   ('unknown_decision',           '42704', '`replaces` names a decision in force in this workspace, by its id. decision.recall lists them'),
   ('not_your_workspace',         '42501', 'only the workspace itself, or its person, does this for it. Everyone may read its decisions'),
   ('not_asked',                  '42501', 'a no stops a claim, so only those it asks can say one. The reply''s `hint` says who they are'),
@@ -7381,7 +8295,7 @@ AS $function$
   SELECT COALESCE(p_verb = ANY (ARRAY[
     'adoption.check', 'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'fleet.adoptions', 'instance.explain', 'instance.get',
     'instance.query', 'instance.reach', 'instance.verify', 'instances.count', 'instances.last',
-    'instances.list', 'kernels.list', 'project.resolve', 'provenance', 'snapshot.board',
+    'instances.list', 'kernels.list', 'project.resolve', 'proposal.recall', 'provenance', 'snapshot.board',
     'surface.check', 'surface.declared', 'surface.explain', 'surface.grounding', 'surface.refusals',
     'surface.typecheck', 'surface.unshaped', 'wave.signals', 'wave.status']), false);
 $function$
@@ -8253,8 +9167,10 @@ BEGIN
     PERFORM ckp._make_record(v_project, v_pid, v_prop || jsonb_build_object(C||'proposalState', 'rejected'));   -- 0.6.2: it stays in its kernel, whoever said no
     RETURN v_res || jsonb_build_object('state', 'rejected');
   END IF;
-  -- 0.6.2: looked at with every vote, so that nobody is asked any longer about what is not there
-  v_no := ckp._module_moved(v_prop, v_project);
+  -- 0.6.2: looked at with every vote, so that nobody is asked any longer about what is not there.
+  -- 0.6.3: and about what is not as it was shown.
+  IF v_prop->>(C||'proposalOp') IN ('add_class', 'add_property', 'set_transition_map') AND ckp._gone_modules(v_project) = '{}' THEN PERFORM ckp._composed_shapes(v_project); END IF;
+  v_no := ckp._outdated(v_prop, v_project);
   IF v_no IS NOT NULL THEN RETURN v_res || ckp._turned_down(v_pid, v_prop, v_no); END IF;
   IF v_a->>'state' <> 'settled' THEN
     RETURN v_res || jsonb_build_object('state', 'pending');
@@ -8272,13 +9188,13 @@ BEGIN
     -- terms first seen inside an aborted block are poisoned in the engine's cache (0.4.71)
     IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
     v_res := CASE WHEN SQLSTATE = 'CK001' THEN v_detail::jsonb
-                  ELSE jsonb_build_object('ok', false, 'refused', true, 'error', SQLERRM, 'sqlstate', SQLSTATE) END;
+                  ELSE COALESCE(ckp._unreadable_rule(v_prop->>(C||'proposalOp'), SQLERRM), jsonb_build_object('ok', false, 'refused', true, 'error', SQLERRM, 'sqlstate', SQLSTATE)) END;
     IF v_res->>'error' = 'module_changed' THEN   -- in the very moment it was to take effect
       RETURN jsonb_build_object('ok', true, 'proposal', p_about, 'approvals', v_n, 'quorum', v_q) || ckp._turned_down(v_pid, v_prop, v_res); END IF;
     RETURN v_res || jsonb_build_object('proposal', p_about, 'state', 'pending', 'agreement', v_a);
   END;
   PERFORM set_config('ckp.project', COALESCE(v_was, ''), true);
-  RETURN v_res || jsonb_build_object('agreement', ckp._agreement(p_about));
+  RETURN ckp._keep_shown(p_about, v_res) || jsonb_build_object('agreement', ckp._agreement(p_about));
 END;
 $function$
 ;
@@ -10423,6 +11339,7 @@ DECLARE
   v_res    jsonb;
   v_detail_text text;
   v_shown  jsonb := '{}';    -- what the reply says of the detail
+  v_try    jsonb;
   v_note   text := 'The change could not take effect, so nothing was recorded. Correct it and propose again.';
 BEGIN
   -- 1. INJECTION-SAFE FIELD GATE (mirrors ProposalShape; makes step 2's TTL construction safe).
@@ -10513,6 +11430,7 @@ BEGIN
 
   -- 0.6.2: what a module is, is looked up here and goes into the proposal
   v_detail := COALESCE(p_payload->'detail', p_payload->'proposalDetail', '{}'::jsonb);
+  IF ckp._detail_refusal(v_op, v_detail) IS NOT NULL THEN RETURN ckp._detail_refusal(v_op, v_detail) || jsonb_build_object('note', v_note); END IF;
   IF v_op IN ('adopt_module', 'drop_module') THEN
     v_res := ckp._module_detail(v_op, v_detail, v_target);
     IF v_res->>'ok' <> 'true' THEN RETURN v_res; END IF;
@@ -10562,10 +11480,12 @@ BEGIN
     PERFORM ckp._cast_vote('ckp://Proposal#'||v_pid, 'approve', NULLIF(btrim(p_payload->>'reason'), ''), NULLIF(btrim(p_payload->>'client'), ''));
     v_res := ckp._settle('ckp://Proposal#'||v_pid);
     IF v_res->>'state' = 'pending' AND v_res->>'ok' = 'true' THEN
-      -- somebody else has to agree first: make sure there is something to agree to
-      v_res := COALESCE(ckp._change_refusal(
-                 v_body || jsonb_build_object(C||'producedBy', 'urn:ckp:'||v_target||'/kernel/ck'), v_target)
-                 || '{"refused": true}', v_res);
+      -- somebody else has to agree first: make sure there is something to agree to, and say what it is
+      v_try := ckp._try_out('ckp://Proposal#'||v_pid, v_op, v_target);
+      IF v_try->>'ok' = 'true' THEN
+        v_res := v_res || ckp._keep_shown('ckp://Proposal#'||v_pid, jsonb_build_object('shows', v_try->'shows'));
+        PERFORM ckp._tell_proposal('ckp://Proposal#'||v_pid);
+      ELSE v_res := v_try || '{"refused": true}'; END IF;
     END IF;
     IF v_res ? 'refusal' THEN v_res := (v_res - 'refusal') || jsonb_build_object('ok', false, 'refused', true, 'sqlstate', v_res->'refusal'->'sqlstate', 'error', v_res->'refusal'->'code', 'hint', v_res->'refusal'->'hint'); END IF;
     IF (v_res->>'ok') IS DISTINCT FROM 'true' THEN
@@ -11856,6 +12776,21 @@ END;
 $function$
 ;
 
+-- A retired record is judged as the record it was. When and why it was retired is said by the door, and
+-- a type of a kernel does not have to know these fields.
+CREATE OR REPLACE FUNCTION ckp._as_judged(p_body jsonb, p_project text)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN p_body ? 'https://conceptkernel.org/ontology/v3.11/core#retiredAtEpoch' AND p_body->>'type' NOT LIKE 'https://conceptkernel.org/ontology/v3.11/core#%'
+              THEN p_body - 'https://conceptkernel.org/ontology/v3.11/core#retiredAtEpoch'
+                   - CASE WHEN ckp._propmap(p_body->>'type', p_project) ? 'reason' THEN '' ELSE 'https://conceptkernel.org/ontology/v3.11/core#reason' END
+              ELSE p_body END
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.seal(p_instance_id text, p_body jsonb)
  RETURNS text
  LANGUAGE plpgsql
@@ -12086,9 +13021,7 @@ BEGIN
     END;
     -- 0.5.6: what retiring writes is pgCK's own. A type that is closed does not list it, and
     -- none of its records could be retired.
-    v_cand := ckp._body_to_ttl(CASE WHEN p_body ? (N||'retiredAtEpoch') AND left(v_type, length(N)) <> N
-                                 THEN p_body - (N||'retiredAtEpoch') - CASE WHEN ckp._propmap(v_type, v_project) ? 'reason' THEN '' ELSE N||'reason' END
-                                 ELSE p_body END, p_instance_id, v_comp)
+    v_cand := ckp._body_to_ttl(ckp._as_judged(p_body, v_project), p_instance_id, v_comp)
               || ckp._parent_closure_ttl(v_type, p_instance_id, v_comp)
               || ckp._stamps_to_ttl(p_instance_id, v_stamps);
     v_report := ckp.validate_report(v_cand, v_comp);
@@ -12253,7 +13186,8 @@ BEGIN
   -- 0.6.1: in the kernel it names, whichever way that is written and wherever this was said. The
   -- fingerprint is taken here too, and taken later it would be of what the module says by then.
   IF v_type = N||'Supersession' THEN
-    PERFORM ckp._composed_shapes(v_project);
+    -- of several that go together, the last one makes it whole. ckp._enact joins them then.
+    IF current_setting('ckp.removing', true) IS DISTINCT FROM 'on' THEN PERFORM ckp._composed_shapes(v_project); END IF;
   ELSIF v_type = N||'Adoption' AND pgrdf.graph_id('urn:ckp:'||ckp._project_of(p_body->>(N||'intoProject'))||'/kernel/ck') IS NOT NULL
         AND EXISTS (SELECT 1 FROM pgrdf.sparql(format('SELECT ?s WHERE { GRAPH <%s> { ?s ?p ?o } } LIMIT 1', p_body->>(N||'adopts')))) THEN
     PERFORM ckp._composed_shapes(ckp._project_of(p_body->>(N||'intoProject')));
@@ -13168,6 +14102,7 @@ BEGIN
 
   -- 0.5.2 — this voice may be the one that settles it.
   v_res := ckp._settle(v_about);
+  PERFORM ckp._tell_proposal(v_about, v_vid);
   RETURN v_res || jsonb_build_object('vote', v_vid, 'value', v_value,
                                      'quorum_met', v_res->'agreement'->>'state' = 'settled',
                                      'verified', ckp.verify(v_vid))
