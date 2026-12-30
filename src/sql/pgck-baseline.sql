@@ -1542,7 +1542,10 @@ DECLARE
   v_iri  text;
   v_id   text;
   v_cnt  int;
-  v_self text := format('urn:ckp:%s/shapes/composed', p_project);
+  -- 0.6.2: what judges a removal is joined in a place of its own. The stored rules of a kernel are read
+  -- by everything that has to know a field or a type, and they were left without the modules.
+  v_self text := format('urn:ckp:%s/shapes/%s', p_project, CASE WHEN p_exclude IS NULL THEN 'composed' ELSE 'removal' END);
+  v_key  text := p_project||CASE WHEN p_exclude IS NULL THEN '' ELSE '/removal' END;
   v_mods text[];   -- the modules that belong to it
   v_ids  text[];   -- and the adoption that counts for each
   v_from text;     -- what the parts say
@@ -1567,7 +1570,7 @@ BEGIN
   END IF;
   v_from := ckp._graph_marks(ARRAY['urn:ckp:core', format('urn:ckp:%s/kernel/ck', p_project)] || v_mods)||E'\n'||array_to_string(v_ids, ' ');
   SELECT g.graph_id INTO v_comp FROM ckp.composed c JOIN pgrdf._pgrdf_graphs g ON g.iri = v_self
-   WHERE c.project = p_project AND c.made_of = v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]);
+   WHERE c.project = v_key AND c.made_of = v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]);
   IF FOUND THEN RETURN v_comp; END IF;
   v_core   := pgrdf.add_graph('urn:ckp:core');
   v_comp   := pgrdf.add_graph(v_self);
@@ -1665,7 +1668,7 @@ BEGIN
   PERFORM pgrdf.materialize(v_comp);
   -- What the parts said BEFORE they were copied. If one of them grew meanwhile, this is no longer
   -- true, and the next call joins them again.
-  INSERT INTO ckp.composed AS c (project, made_of) VALUES (p_project, v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]))
+  INSERT INTO ckp.composed AS c (project, made_of) VALUES (v_key, v_from||E'\n'||ckp._graph_marks(ARRAY[v_self]))
   ON CONFLICT (project) DO UPDATE SET made_of = EXCLUDED.made_of;
   RETURN v_comp;
 END;

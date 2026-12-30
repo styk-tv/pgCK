@@ -296,6 +296,27 @@ END $$;
 SELECT pg_temp.ok(format('two modules that refuse every %s: %s', t, k), pg_temp.both_broken(k, t) = 'out', 'see the next line') FROM (VALUES ('s113-sole', 'Proposal'), ('s113-two', 'Vote'), ('s113-both', 'any')) x(k, t);
 SELECT pg_temp.ok('and all judge again afterwards', COALESCE(current_setting('ckp.removing', true), '') = '' AND pg_temp.bot('x', 's113-sole', 'instance.create', '{"type":"urn:s113/Pan"}')->>'code' = 'shape_violation', pg_temp.r('x')::text);
 
+-- while a removal waits, and right after it, every other record is judged and named by all that is in force. The fields of
+-- these types have names of another kind than the type, so a guessed name is a wrong one
+CREATE FUNCTION pg_temp.words(p_name text) RETURNS text LANGUAGE sql AS $$
+  SELECT format('<urn:s113/%1$s> a sh:NodeShape ; sh:targetClass <urn:s113/%1$s/Short> ; sh:property <urn:s113/%1$s/p> . <urn:s113/%1$s/p> sh:path <urn:words:note> ; sh:maxLength 5 . '
+                '<urn:s113/%1$s/r> a sh:NodeShape ; sh:targetClass <urn:s113/%1$s/Named> ; sh:property <urn:s113/%1$s/r/p> . <urn:s113/%1$s/r/p> sh:path <urn:words:name> ; sh:minCount 1 . ', p_name) $$;
+SELECT pg_temp.load('keep', pg_temp.words('keep')), pg_temp.load('leave', pg_temp.words('leave')) \g /dev/null
+SELECT pg_temp.agreed('s113-sole', 'adopt_module', m) FROM unnest(ARRAY['keep', 'leave']) m \g /dev/null
+SELECT pg_temp.bot('gone', 's113-sole', 'kernel.propose_change', pg_temp.op('drop_module', 'leave')) \g /dev/null
+SELECT pg_temp.ok('while it waits, a rule of either counts: '||m, r->>'code' = 'shape_violation', r::text)
+  FROM unnest(ARRAY['keep', 'leave']) m, LATERAL pg_temp.bot('x', 's113-sole', 'instance.create', jsonb_build_object('type', 'urn:s113/'||m||'/Short', 'note', 'far too long')) r;
+SELECT pg_temp.bot('named', 's113-sole', 'instance.create', '{"type":"urn:s113/leave/Named","name":"A"}') \g /dev/null
+SELECT pg_temp.ok('and a field has its name', r->>'ok' = 'true' AND i.body ? 'urn:words:name', concat_ws(' ', r, i.body)) FROM pg_temp.r('named') r LEFT JOIN ckp.instances i ON i.id = r->>'id';
+SELECT pg_temp.ida('went', 's113-sole', 'kernel.vote', pg_temp.vote('gone')) \g /dev/null
+SELECT pg_temp.ok('right after it, a rule of the other one counts', pg_temp.r('went')->>'state' = 'applied' AND r->>'code' = 'shape_violation', r::text)
+  FROM pg_temp.bot('x', 's113-sole', 'instance.create', '{"type":"urn:s113/keep/Short","note":"far too long"}') r;
+SELECT pg_temp.bot('named', 's113-sole', 'instance.create', '{"type":"urn:s113/keep/Named","name":"A"}') \g /dev/null
+SELECT pg_temp.ok('and a field has its name', r->>'ok' = 'true' AND i.body ? 'urn:words:name', concat_ws(' ', r, i.body)) FROM pg_temp.r('named') r LEFT JOIN ckp.instances i ON i.id = r->>'id';
+SELECT pg_temp.agreed('s113-sole', 'drop_module', 'keep') \g /dev/null
+SELECT pg_temp.ok('the stored rules are those of the epoch that the removal made', e.body->>pg_temp.c('structuralDigest') = ckp._structural_digest(pgrdf.graph_id('urn:ckp:s113-sole/shapes/composed')), e.body::text)
+  FROM ckp.instances e WHERE e.body->>'@id' = 'urn:ckp:s113-sole/epoch/'||(pg_temp.r('x')->>'epoch');
+
 -- a module whose graph is gone keeps its kernel from recording anything. Removing it is the way out, under every rule
 SELECT pg_temp.load('gone', pg_temp.shape('gone', 'Leaf', 'size')) \g /dev/null
 SELECT pg_temp.ida('x', k, 'kernel.propose_change', pg_temp.op('adopt_module', 'gone')) FROM unnest(ARRAY['s113-bot', 's113-sole']) k \g /dev/null
