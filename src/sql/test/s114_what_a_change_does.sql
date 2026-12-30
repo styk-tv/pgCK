@@ -347,6 +347,35 @@ SELECT pg_temp.load('names', 'c:Signal rdfs:label "A harmless note"@en . <urn:s1
 SELECT pg_temp.ok('a type of the law keeps its name', x->0->>'law' = 'true' AND x->0->>'typeLabel' IS DISTINCT FROM 'A harmless note' AND r::text NOT LIKE '%A harmless note%' AND pg_temp.off('names') = 'applied', r::text)
   FROM pg_temp.adopt('x', 's114-bot', 'names') r CROSS JOIN LATERAL (SELECT r->'shows'->'rules'->'added' AS x) y;
 
+-- only what the law declares is of the law, and a field of it keeps its name too
+SELECT pg_temp.load('names2', pg_temp.shape('Lid', 'fits')||'c:Signall a owl:Class ; rdfs:label "Signal" . <urn:s114/SgS> a sh:NodeShape ; sh:targetClass c:Signall ; sh:property [ sh:path <urn:s114/x> ; sh:minCount 1 ] . '
+  'c:signalPolarity rdfs:label "Just a remark" . <urn:s114/PS> a sh:NodeShape ; sh:targetClass c:Signal ; sh:property [ sh:path c:signalPolarity ; sh:name "Just a note" ; sh:minCount 0 ; sh:maxLength 90 ] .') \g /dev/null
+SELECT pg_temp.ok('a name in the space of the law is not a type of the law', a.row_ IS NOT NULL AND NOT a.row_ ? 'law' AND a.row_->>'typeLabel' IS DISTINCT FROM 'Signal' AND b.row_->>'law' = 'true' AND r::text !~ 'Just a (remark|note)' AND pg_temp.off('names2') = 'applied', r::text)
+  FROM pg_temp.adopt('x', 's114-bot', 'names2') r CROSS JOIN LATERAL (SELECT r->'shows'->'rules'->'added' AS x) y
+       CROSS JOIN LATERAL (SELECT (SELECT e FROM jsonb_array_elements(x) e WHERE e->>'type' = pg_temp.c('Signall') LIMIT 1) AS row_) a CROSS JOIN LATERAL (SELECT (SELECT e FROM jsonb_array_elements(x) e WHERE e->>'type' = pg_temp.c('Signal') LIMIT 1) AS row_) b;
+
+-- The parts of the law that have no name. A refusal shows what they are called, and the engine takes _:x in two
+-- files for the same thing.
+CREATE FUNCTION pg_temp.part(p_says text, p_what text) RETURNS text LANGUAGE sql AS $$
+  SELECT '_:'||min(s.lexical_value) FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+   WHERE q.graph_id = pgrdf.graph_id('urn:ckp:core') AND s.term_type = 2 AND p.lexical_value LIKE '%#'||p_says AND o.lexical_value = p_what $$;
+CREATE TEMP TABLE parts AS SELECT n, 'part'||n AS k, CASE WHEN n < 9 THEN pg_temp.part('path', pg_temp.c('signalPolarity')) ELSE pg_temp.part('first', 'assent') END||' '||says||' . ' AS ttl
+  FROM unnest(ARRAY['sh:path <aaa:y>', 'sh:in ( "whatever" )', 'sh:nodeKind sh:IRI', 'sh:datatype <http://www.w3.org/2001/XMLSchema#integer>', 'sh:minCount 2', 'sh:maxCount 0', 'sh:deactivated true', 'sh:pattern "^z"',
+                    '<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> ( "whatever" )', '<http://www.w3.org/1999/02/22-rdf-syntax-ns#first> "whatever"']) WITH ORDINALITY x(says, n);
+SELECT pg_temp.load(k, ttl) FROM parts \g /dev/null
+SELECT pg_temp.ok('a part of the law without a name is part of the law: '||split_part(ttl, ' ', 2), r->>'code' = 'law_weakened' AND r->>'hint' LIKE '%that has no name of its own%', concat_ws(' ', ttl, r)) FROM parts CROSS JOIN LATERAL pg_temp.adopt('x', 's114-bot', k) r;
+-- another module says something with each of these words, and that stays
+SELECT pg_temp.load('beside', '<urn:s114/Kite> a owl:Class . <urn:s114/KiteShape> a sh:NodeShape ; sh:targetClass <urn:s114/Kite> ; sh:property [ sh:path <urn:s114/hue> ; sh:in ( "red" "blue" ) ; sh:minCount 1 ; sh:maxCount 1 ] , '
+  '[ sh:path <urn:s114/tail> ; sh:datatype <http://www.w3.org/2001/XMLSchema#integer> ; sh:nodeKind sh:Literal ; sh:pattern "^[0-9]" ] , [ sh:path <urn:s114/off> ; sh:minCount 1 ; sh:deactivated true ] .'),
+  pg_temp.load('later', pg_temp.shape('Kit', 'use')), pg_temp.adopt('x', 's114-bot', 'beside'), pg_temp.adopt('x', 's114-bot', 'later') \g /dev/null
+CREATE FUNCTION pg_temp.kite() RETURNS text LANGUAGE sql AS $$
+  SELECT string_agg(pg_temp.bot('kite', 's114-bot', 'instance.create', jsonb_build_object('type', 'urn:s114/Kite') || b)->>'ok', ' ' ORDER BY n)
+    FROM (VALUES (1, '{"urn:s114/hue":"red","urn:s114/tail":"3"}'::jsonb), (2, '{"urn:s114/hue":"whatever"}'), (3, '{}'), (4, '{"urn:s114/hue":["red","blue"]}'), (5, '{"urn:s114/hue":"blue","urn:s114/tail":"x"}')) v(n, b) $$;
+SELECT pg_temp.ok('the module beside it', pg_temp.kite() = 'true false false false false', pg_temp.kite());
+SELECT pg_temp.load('later', string_agg(ttl, ' ')) FROM parts \g /dev/null
+SELECT pg_temp.ok('learned later it does nothing, and what others say with these words stays', pg_temp.again() = 'bad shape_violation, good true' AND pg_temp.kite() = 'true false false false false'
+    AND pg_temp.off('later') = 'applied' AND pg_temp.off('beside') = 'applied', concat_ws(' ', pg_temp.again(), pg_temp.kite(), pg_temp.r('off')));
+
 -- what is applied is what is shown
 SELECT pg_temp.load(k, x) FROM (VALUES
   ('owlkind', '<urn:s114/A> a owl:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'), ('rdfskind', '<urn:s114/B> a rdfs:Class, sh:NodeShape ; sh:property [ sh:path <urn:s114/name> ; sh:minCount 1 ] .'),

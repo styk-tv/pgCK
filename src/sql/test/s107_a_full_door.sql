@@ -82,7 +82,7 @@ CALL pg_temp.count_opened('what is not here', $q$jsonb_build_object('card', ckp.
 -- 0.6.3: what a change does is read from the rules, before and after it
 CALL pg_temp.count_opened('what a change does', $q$jsonb_build_object('book', ckp._book(NULL), 'here', ckp._book(pgrdf.graph_id('urn:ckp:s107-one/shapes/composed')), 'speaks', ckp._speaks_of(NULL, ARRAY['urn:ckp:core', 'urn:s107:none']),
   'below', ckp._and_below(ARRAY['urn:s107:A'], NULL), 'called', ckp._called('urn:s107:A', NULL), 'states', ckp._state_map('urn:s107:A', NULL), 'closed', ckp._own_closed('urn:s107:A', NULL), 'said', ckp._said_in(NULL),
-  'types', ckp._datatypes(NULL), 'gone', ckp._gone_modules('s107-one'), 'weak', ckp._weakens_law('urn:s107:none'), 'used', ckp._used_by('s107-one', ARRAY['urn:s107:A']))$q$);
+  'types', ckp._datatypes(NULL), 'gone', ckp._gone_modules('s107-one'), 'weak', ckp._weakens_law('urn:s107:none'), 'weak2', ckp._weakens_law('urn:ckp:module:s107'), 'cards', ckp._type_cards(ARRAY['urn:s107:A'], NULL), 'used', ckp._used_by('s107-one', ARRAY['urn:s107:A']))$q$);
 RESET plan_cache_mode;
 
 -- Calls that judge a record go through pgrdf.validate.

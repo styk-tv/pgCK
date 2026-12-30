@@ -19,6 +19,7 @@ All notable changes to `pgCK` are logged here.
   under the name the law gives it.
   Rules of types that come or go with the change are marked `comes` and `goes` and stand last, so with many of them what
   changes for the types that stay is still seen. `shared: true` marks a type whose records everybody may change afterwards.
+  `law: true` stands only at a type the law declares, and types and fields of the law keep the names it gives them.
 - A change that waits is tried out by the steps that will carry it out, and undone. One that can't take effect is refused
   before anybody is asked, and so is a `pattern` that is no pattern.
 - What was shown is what takes effect. When the rules a proposal would change are others by now, it ends with
@@ -43,6 +44,8 @@ All notable changes to `pgCK` are logged here.
   kernel are joined once more, so this holds for the modules that are there already.
 - A rule is what is said, never what is concluded. A module that made two values the same, without naming the law, changed what
   a rule of the law accepts, or left the kernel unable to record anything.
+- The parts of the law that have no name of their own are part of it too. A refusal shows what they are called inside, and a
+  module that used such a name changed the rule for its kernel. It is refused with `law_weakened`.
 - `owl:InverseFunctionalProperty` in a module is refused for now: the engine takes any two things with such a property for the
   same, whatever its values are (pgRDF#203).
 

@@ -1617,7 +1617,8 @@ $function$
 -- The statements of a graph about the words rules are written in: one of sh:, rdf:, rdfs: or owl: is said to be
 -- something else, or something is said to be one of sh: or a name of the law. The rules are made of what
 -- follows from all statements, so with one of these a module could conclude anything about the law.
--- A plain declaration, and a sh: word where SHACL itself puts it, change nothing. An
+-- A plain declaration, and a sh: word where SHACL itself puts it, change nothing. Nor may it say anything about a
+-- part of the law that has no name: the engine takes `_:x` in two files for the same thing. An
 -- owl:InverseFunctionalProperty is one of them as long as the engine does not compare its values (pgRDF#203).
 CREATE OR REPLACE FUNCTION ckp._redefining(p_graph bigint, p_law bigint)
  RETURNS TABLE(subject bigint, predicate bigint, object bigint)
@@ -1632,6 +1633,7 @@ AS $function$
     FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
    WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
      AND CASE
+       WHEN s.term_type = 2 AND q.subject_id IN (SELECT l.subject_id FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1)) THEN true
        WHEN s.term_type = 1 AND s.lexical_value ~ '^http://www[.]w3[.]org/(ns/shacl|1999/02/22-rdf-syntax-ns|2000/01/rdf-schema|2002/07/owl)#.'
          THEN p.lexical_value NOT IN ('http://www.w3.org/2000/01/rdf-schema#label', 'http://www.w3.org/2000/01/rdf-schema#comment', 'http://www.w3.org/2000/01/rdf-schema#seeAlso', 'http://www.w3.org/2000/01/rdf-schema#isDefinedBy')
               AND NOT (p.lexical_value = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type' AND o.lexical_value IN ('http://www.w3.org/2002/07/owl#Class', 'http://www.w3.org/2002/07/owl#ObjectProperty', 'http://www.w3.org/2002/07/owl#DatatypeProperty',
@@ -1647,6 +1649,26 @@ AS $function$
 $function$
 ;
 
+-- Leaves of all statements with this property only what is said, without these. The engine can't be told to take
+-- out one about a thing without a name, so all of them go and the others are said again.
+CREATE OR REPLACE FUNCTION ckp._keep_said(p_graph bigint, p_predicate bigint, p_not_s bigint[] DEFAULT '{}', p_not_o bigint[] DEFAULT '{}')
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE
+  v_said bigint[] := ARRAY(SELECT ARRAY[q.subject_id, q.object_id] FROM pgrdf._pgrdf_quads q WHERE q.graph_id = p_graph AND q.predicate_id = p_predicate AND NOT q.is_inferred
+                              AND NOT EXISTS (SELECT 1 FROM unnest(p_not_s, p_not_o) x(s, o) WHERE x.s = q.subject_id AND x.o = q.object_id));
+  v_what text := (SELECT format('?s <%s> ?o', d.lexical_value) FROM pgrdf._pgrdf_dictionary d WHERE d.id = p_predicate);
+BEGIN
+  PERFORM ckp._unsaid(p_graph, v_what, v_what);
+  PERFORM pgrdf.put_quad(v_said[n][1], p_predicate, v_said[n][2], p_graph) FROM generate_series(1, COALESCE(array_length(v_said, 1), 0)) n;
+END;
+$function$
+;
+
 -- Takes all of that out of the joined rules of a kernel. Asked once before the engine concludes what follows, and
 -- once after, for what was only a conclusion.
 CREATE OR REPLACE FUNCTION ckp._law_stays_on(p_graph bigint, p_law bigint, p_own bigint, p_concluded boolean)
@@ -1657,27 +1679,19 @@ CREATE OR REPLACE FUNCTION ckp._law_stays_on(p_graph bigint, p_law bigint, p_own
  SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
 DECLARE
-  r      record;
-  v_what text;
-  v_said bigint[];
+  r record;
 BEGIN
-  FOR r IN SELECT w.subject, w.predicate, w.object, s.lexical_value AS s, p.lexical_value AS p, o.lexical_value AS o, s.term_type AS st, o.term_type AS ot
+  FOR r IN SELECT w.predicate AS id, array_agg(w.subject) AS s, array_agg(w.object) AS o
              FROM (SELECT * FROM ckp._weakening(p_graph, p_law, p_own) UNION SELECT * FROM ckp._redefining(p_graph, p_law) WHERE NOT p_concluded) w
-                  JOIN pgrdf._pgrdf_dictionary s ON s.id = w.subject JOIN pgrdf._pgrdf_dictionary p ON p.id = w.predicate JOIN pgrdf._pgrdf_dictionary o ON o.id = w.object LOOP
-    -- a value or a node without a name has no words here, so all that is said there goes, and the law and the kernel say their part again
-    v_what := format('%s <%s> %s', CASE WHEN r.st = 1 AND ckp._is_iri(r.s) THEN '<'||r.s||'>' ELSE '?s' END, r.p, CASE WHEN r.ot = 1 AND ckp._is_iri(r.o) THEN '<'||r.o||'>' ELSE '?o' END);
-    PERFORM ckp._unsaid(p_graph, v_what, v_what);
-    PERFORM pgrdf.put_quad(l.subject_id, l.predicate_id, l.object_id, p_graph) FROM pgrdf._pgrdf_quads l WHERE l.graph_id IN (p_law, COALESCE(p_own, -1)) AND l.predicate_id = r.predicate AND NOT l.is_inferred AND (l.subject_id = r.subject OR l.object_id = r.object);
+            WHERE NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_own, -1) AND l.subject_id = w.subject AND l.predicate_id = w.predicate AND l.object_id = w.object) GROUP BY 1 LOOP
+    PERFORM ckp._keep_said(p_graph, r.id, r.s, r.o);
   END LOOP;
   -- What makes a rule is said, never concluded. With a property of its own a module could make two values the same,
   -- and then the one of the module stood in the lists of the law.
-  FOR r IN SELECT DISTINCT q.predicate_id AS id, p.lexical_value AS p FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
+  FOR r IN SELECT DISTINCT q.predicate_id AS id FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
             WHERE p_concluded AND q.graph_id = p_graph AND q.is_inferred
               AND (p.lexical_value LIKE 'http://www.w3.org/ns/shacl#%' OR p.lexical_value IN ('http://www.w3.org/1999/02/22-rdf-syntax-ns#first', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#rest')) LOOP
-    v_said := ARRAY(SELECT ARRAY[q.subject_id, q.object_id] FROM pgrdf._pgrdf_quads q WHERE q.graph_id = p_graph AND q.predicate_id = r.id AND NOT q.is_inferred);
-    v_what := format('?s <%s> ?o', r.p);
-    PERFORM ckp._unsaid(p_graph, v_what, v_what);
-    PERFORM pgrdf.put_quad(v_said[n][1], r.id, v_said[n][2], p_graph) FROM generate_series(1, COALESCE(array_length(v_said, 1), 0)) n;
+    PERFORM ckp._keep_said(p_graph, r.id);
   END LOOP;
 END;
 $function$
@@ -1695,6 +1709,18 @@ AS $function$
 $function$
 ;
 
+-- Whether a graph says anything about this.
+CREATE OR REPLACE FUNCTION ckp._says_of(p_graph bigint, p_subject bigint)
+ RETURNS boolean
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+  SELECT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = COALESCE(p_graph, -1) AND q.subject_id = p_subject)
+$function$
+;
+
 -- Why a module can not be adopted for that. NULL when it says nothing of the kind.
 CREATE OR REPLACE FUNCTION ckp._weakens_law(p_iri text)
  RETURNS jsonb
@@ -1704,12 +1730,14 @@ CREATE OR REPLACE FUNCTION ckp._weakens_law(p_iri text)
 AS $function$
   SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'law_weakened', 'module', p_iri, 'shape', x.s,
            'hint', CASE
+             WHEN x.part THEN format('%s says something about a part of a rule of the law that has no name of its own: %s %s. A name that begins with _: stands for the same thing in every file, so this would change the rule for every kernel. Take it out of the module, and write [ ] or a name of your own', p_iri, ckp._short(x.p), ckp._short(x.o))
              WHEN x.p LIKE '%#sharedRecords' THEN format('%s says that everybody may change the records of %s. That is a type of the law, and only the law or the kernel itself says that of it. Take this statement out of the module', p_iri, ckp._short(x.s))
              WHEN x.p LIKE '%#allowsTransition' THEN format('%s says which state of %s leads where. That is a type of the law, and only the law or the kernel itself says that of it. Take this statement out of the module', p_iri, ckp._short(x.s))
              WHEN x.kind = 1 THEN format('%s says %s about %s. That is a rule of the law, which every kernel shares, and a module can not switch it off or weaken it. Take this statement out of the module, and give a type of your own the rules you need', p_iri, ckp._short(x.p), ckp._short(x.s))
              WHEN x.o LIKE '%#InverseFunctionalProperty' THEN format('%s says that %s is an owl:InverseFunctionalProperty. The engine then takes everything that has this property for one and the same thing, whatever the value is (pgRDF#203). Take this statement out of the module until that is mended', p_iri, ckp._short(x.s))
              ELSE format('%s says: %s %s %s. All rules are written in these words or belong to the law, and with a statement about them a module could change every rule. Take it out of the module, and use a name of your own', p_iri, ckp._short(x.s), ckp._short(x.p), ckp._short(x.o)) END)
-    FROM (SELECT w.kind, CASE WHEN s.term_type = 1 THEN s.lexical_value ELSE '[]' END AS s, p.lexical_value AS p, CASE WHEN o.term_type = 2 THEN '[]' ELSE left(o.lexical_value, 200) END AS o
+    FROM (SELECT w.kind, CASE WHEN s.term_type = 1 THEN s.lexical_value ELSE '[]' END AS s, p.lexical_value AS p, CASE WHEN o.term_type = 2 THEN '[]' ELSE left(o.lexical_value, 200) END AS o,
+                 s.term_type = 2 AND ckp._says_of(pgrdf.graph_id('urn:ckp:core'), w.subject) AS part
             FROM (SELECT 1 AS kind, w.* FROM ckp._weakening(pgrdf.graph_id(p_iri), pgrdf.graph_id('urn:ckp:core')) w
                   UNION ALL SELECT 2, w.* FROM ckp._redefining(pgrdf.graph_id(p_iri), pgrdf.graph_id('urn:ckp:core')) w) w
                  JOIN pgrdf._pgrdf_dictionary s ON s.id = w.subject JOIN pgrdf._pgrdf_dictionary p ON p.id = w.predicate JOIN pgrdf._pgrdf_dictionary o ON o.id = w.object) x
@@ -4223,12 +4251,12 @@ CREATE OR REPLACE FUNCTION ckp._type_cards(p_types text[], p_graph bigint, p_ker
  SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
   SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(jsonb_build_object('type', y.iri, 'label', y.label, 'records', y.records,
-           'law', CASE WHEN y.iri LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN true END)) ORDER BY y.records DESC NULLS LAST, y.iri), '[]')
+           'law', CASE WHEN y.iri = ANY (w.types) THEN true END)) ORDER BY y.records DESC NULLS LAST, y.iri), '[]')
     FROM (SELECT t.iri, n.records,
                  ckp._called(t.iri, CASE WHEN t.iri LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN pgrdf.graph_id('urn:ckp:core') ELSE p_graph END) AS label
             FROM unnest(p_types) t(iri)
                  LEFT JOIN LATERAL (SELECT count(*) AS records FROM ckp.instances i WHERE i.body->>'type' = t.iri AND NOT i.body ? 'https://conceptkernel.org/ontology/v3.11/core#retiredAtEpoch' AND ckp._record_kernel(i.body) = p_kernel) n ON p_kernel IS NOT NULL
-           ORDER BY n.records DESC NULLS LAST, t.iri LIMIT 20) y
+           ORDER BY n.records DESC NULLS LAST, t.iri LIMIT 20) y CROSS JOIN (SELECT ckp._types_in(pgrdf.graph_id('urn:ckp:core')) AS types) w
 $function$
 ;
 
@@ -4649,29 +4677,30 @@ AS $function$
            LEFT JOIN marks m ON m.ns = s.ns AND m.pk = s.pk LEFT JOIN whom w ON w.s = s.ns AND s.kind IS NULL
      GROUP BY s.kind, s.field, s.severity, s.ps IS NULL
   ), names AS MATERIALIZED (SELECT COALESCE(jsonb_object_agg(d.lexical_value, l.label), '{}') || ckp._law_names(pgrdf.graph_id('urn:ckp:core')) AS of FROM (SELECT q.s, left(min(q.ov), 200) AS label FROM q WHERE q.p = ':label' GROUP BY q.s) l
-           JOIN pgrdf._pgrdf_dictionary d ON d.id = l.s)
+           JOIN pgrdf._pgrdf_dictionary d ON d.id = l.s WHERE d.lexical_value NOT LIKE 'https://conceptkernel.org/ontology/v3.11/core#%'   -- these only the law calls something
+  ), law AS MATERIALIZED (SELECT ckp._types_in(pgrdf.graph_id('urn:ckp:core')) AS types)
   SELECT o.kind, o.field, CASE WHEN o.whole THEN 'type' ELSE o.severity END, jsonb_strip_nulls(jsonb_build_object('type', o.kind, 'typeLabel', (SELECT n.of FROM names n)->>o.kind, 'anyType', CASE WHEN o.kind IS NULL THEN true END,
-           'law', CASE WHEN o.kind LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN true END, 'path', o.field, 'label', COALESCE(o.name, (SELECT n.of FROM names n)->>o.field),
+           'law', CASE WHEN o.kind = ANY (w.types) THEN true END, 'path', o.field, 'label', COALESCE(CASE WHEN o.field NOT LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN o.name END, (SELECT n.of FROM names n)->>o.field),
            'minCount', o.minc, 'maxCount', o.maxc, 'datatype', CASE cardinality(o.dt) WHEN 1 THEN o.dt[1] END, 'nodeKind', CASE cardinality(o.nk) WHEN 1 THEN o.nk[1] END,
            'class', CASE cardinality(o.cl) WHEN 1 THEN o.cl[1] END, 'in', CASE cardinality(o.vals) WHEN 1 THEN o.vals[1] END, 'pattern', CASE cardinality(o.pt) WHEN 1 THEN o.pt[1] END,
            'minLength', o.minl, 'message', o.message, 'severity', NULLIF(o.severity, 'violation'), 'closed', NULLIF(o.closed, false),
            'other', CASE WHEN o.more OR (NOT o.whole AND o.field IS NULL) OR GREATEST(cardinality(o.dt), cardinality(o.nk), cardinality(o.cl), cardinality(o.vals), cardinality(o.pt)) > 1 THEN true END)),
          COALESCE(o.mark, '')||COALESCE(array_to_string(o.dt||o.nk||o.cl||o.pt, ' '), '')
-    FROM one o
+    FROM one o CROSS JOIN law w
    WHERE NOT o.whole OR o.closed OR o.more
   UNION ALL
   SELECT c.lexical_value, NULL, 'inherits '||a.lexical_value, jsonb_strip_nulls(jsonb_build_object('type', c.lexical_value, 'typeLabel', (SELECT n.of FROM names n)->>c.lexical_value,
-           'law', CASE WHEN c.lexical_value LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN true END, 'inherits', a.lexical_value)), ''
+           'law', CASE WHEN c.lexical_value = ANY (w.types) THEN true END, 'inherits', a.lexical_value)), ''
     FROM (SELECT DISTINCT q.subject_id, q.object_id FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
            WHERE q.graph_id = COALESCE(p_graph, -1) AND p.lexical_value = 'http://www.w3.org/2000/01/rdf-schema#subClassOf' AND q.subject_id <> q.object_id) e
-         JOIN pgrdf._pgrdf_dictionary c ON c.id = e.subject_id AND c.term_type = 1 JOIN pgrdf._pgrdf_dictionary a ON a.id = e.object_id
+         JOIN pgrdf._pgrdf_dictionary c ON c.id = e.subject_id AND c.term_type = 1 JOIN pgrdf._pgrdf_dictionary a ON a.id = e.object_id CROSS JOIN law w
    WHERE a.lexical_value IN (SELECT aim.kind FROM aim WHERE aim.kind IS NOT NULL)
   UNION ALL
   SELECT t.lexical_value, NULL, 'shared', jsonb_strip_nulls(jsonb_build_object('type', t.lexical_value, 'typeLabel', (SELECT n.of FROM names n)->>t.lexical_value,
-           'law', CASE WHEN t.lexical_value LIKE 'https://conceptkernel.org/ontology/v3.11/core#%' THEN true END, 'shared', true)), ''
+           'law', CASE WHEN t.lexical_value = ANY (w.types) THEN true END, 'shared', true)), ''
     FROM (SELECT DISTINCT q.subject_id FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
            WHERE q.graph_id = COALESCE(p_graph, -1) AND p.lexical_value = 'https://conceptkernel.org/ontology/v3.11/core#sharedRecords' AND o.lexical_value = 'true') e
-         JOIN pgrdf._pgrdf_dictionary t ON t.id = e.subject_id AND t.term_type = 1
+         JOIN pgrdf._pgrdf_dictionary t ON t.id = e.subject_id AND t.term_type = 1 CROSS JOIN law w
 $function$
 ;
 
