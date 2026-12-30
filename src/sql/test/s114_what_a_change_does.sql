@@ -116,7 +116,7 @@ SELECT pg_temp.ok('all states taken away: the type still has its own map', r->>'
 -- ── B. what is shown is what is so afterwards ────────────────────────────────
 SELECT pg_temp.ok('a new type', r->'shows'->'about' = jsonb_build_object('kind', 'type', 'iri', pg_temp.t('s114-bot', 'Bed'), 'label', 'Bed', 'new', true) AND r->'shows'->'records' = '{"count":0,"unmet":0,"unmetBefore":0,"examples":[]}'
     AND r->'shows'->'rules'->>'addedCount' = '2' AND r->'shows'->'rules'->>'removedCount' = '0' AND (r->'shows'->>'at')::timestamptz <= now() + interval '1 second'
-    AND pg_temp.row_(r->'shows'->'rules'->'added', 'size') = jsonb_build_object('type', pg_temp.t('s114-bot', 'Bed'), 'typeLabel', 'Bed', 'path', pg_temp.f('size'), 'minCount', 1), r::text) FROM pg_temp.r('a1') r;
+    AND pg_temp.row_(r->'shows'->'rules'->'added', 'size') = jsonb_build_object('type', pg_temp.t('s114-bot', 'Bed'), 'typeLabel', 'Bed', 'path', pg_temp.f('size'), 'minCount', 1, 'comes', true), r::text) FROM pg_temp.r('a1') r;
 SELECT pg_temp.ok('a rule that changes is in both', pg_temp.row_(r->'removed', 'size')->>'minCount' = '1' AND pg_temp.row_(r->'added', 'size')->>'minCount' = '0' AND r->>'addedCount' = '1' AND r->>'removedCount' = '1', r::text) FROM (SELECT pg_temp.r('a3')->'shows'->'rules' r) x;
 SELECT pg_temp.ok('with every setting that was sent, and those that stayed', pg_temp.row_(r->'added', 'size') = jsonb_build_object('type', pg_temp.t('s114-bot', 'Bed'), 'typeLabel', 'Bed', 'path', pg_temp.f('size'), 'label', 'Size', 'minCount', 0, 'in', '["S","M","L"]'::jsonb, 'message', 'S, M or L'), r::text)
   FROM (SELECT pg_temp.r('a4')->'shows'->'rules' r) x;
@@ -336,4 +336,11 @@ SELECT pg_temp.ok('nobody is locked', r->'shows'->'records'->>'count' = '3' AND 
 SELECT pg_temp.ok('a rule of a type holds for the types below it: their records are looked at too', r->'shows'->'records'->>'count' = '3' AND r->'shows'->'records'->>'unmet' = '3'
     AND r->'shows'->'records'->'examples'->0->>'id' LIKE 'ckp://Feast#%', r::text) FROM pg_temp.bot('t4', 's114-bot', 'kernel.propose_change', pg_temp.op('add_property', jsonb_build_object('targetClass', pg_temp.t('s114-bot', 'Day'), 'path', pg_temp.f('why'), 'minCount', 1))) r;
 SELECT pg_temp.ok('and that is so', pg_temp.bot('x', 's114-bot', 'instance.create', jsonb_build_object('type', 'urn:s114/Feast', pg_temp.f('on'), '2026-12-31'))->>'code' = 'shape_violation', pg_temp.r('x')::text);
+-- what a type that stays gains or loses stands before the rules of the types that come or go with the module
+SELECT pg_temp.load('many', '<urn:s114/DeskMore> a sh:NodeShape ; sh:targetClass <urn:s114/Desk> ; sh:property [ sh:path <urn:s114/zip> ; sh:minCount 0 ] . '
+  || string_agg(format('<urn:s114/A%1$s> a owl:Class . <urn:s114/A%1$sShape> a sh:NodeShape ; sh:targetClass <urn:s114/A%1$s> ; sh:property [ sh:path <urn:s114/a> ; sh:minCount 1 ] .', n), ' ')) FROM generate_series(1, 25) n \g /dev/null
+SELECT pg_temp.ok('many types come, and one that is there gets a rule: that first', x->0 = '{"type":"urn:s114/Desk","typeLabel":"Desk","path":"urn:s114/zip","minCount":0}' AND x->1->>'comes' = 'true' AND jsonb_array_length(x) = 20
+    AND r->'shows'->'rules'->>'addedCount' = '26', r::text) FROM pg_temp.adopt('x', 's114-bot', 'many') r CROSS JOIN LATERAL (SELECT r->'shows'->'rules'->'added' AS x) y;
+SELECT pg_temp.ok('and when they go again', x->0 = '{"type":"urn:s114/Desk","typeLabel":"Desk","path":"urn:s114/zip","minCount":0}' AND x->1->>'goes' = 'true' AND NOT x->1 ? 'comes' AND jsonb_array_length(x) = 20
+    AND r->'shows'->'rules'->>'removedCount' = '26', r::text) FROM pg_temp.bot('x', 's114-bot', 'kernel.propose_change', pg_temp.op('drop_module', jsonb_build_object('adopts', pg_temp.m('many')))) r CROSS JOIN LATERAL (SELECT r->'shows'->'rules'->'removed' AS x) y;
 SELECT pg_temp.ok('what was proved is still proved', count(*) > 0 AND bool_and(ckp.verify(i.id)), string_agg(i.id, ' ') FILTER (WHERE NOT ckp.verify(i.id))) FROM ckp.instances i WHERE i.body->>'type' = pg_temp.c('Proposal');

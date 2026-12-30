@@ -15,8 +15,9 @@ All notable changes to `pgCK` are logged here.
   kernel are concerned and how many of them would not meet the rules, with examples: these can't be changed any more until
   they are put right. Records of a type below the one that changes are looked at too. Retired records don't count, and neither
   do votes, proposals and the other records only the door writes. `before` and `after` are for a policy and a state map, and
-  `usedBy` names the kernels that have adopted the rules that change. A module that adds to a type of the law shows that first,
-  and `shared: true` marks a type whose records everybody may change afterwards.
+  `usedBy` names the kernels that have adopted the rules that change. A module that adds to a type of the law shows that first.
+  Rules of types that come or go with the change are marked `comes` and `goes` and stand last, so with many of them what
+  changes for the types that stay is still seen. `shared: true` marks a type whose records everybody may change afterwards.
 - A change that waits is tried out by the steps that will carry it out, and undone. One that can't take effect is refused
   before anybody is asked, and so is a `pattern` that is no pattern.
 - What was shown is what takes effect. When the rules a proposal would change are others by now, it ends with
@@ -50,6 +51,8 @@ All notable changes to `pgCK` are logged here.
 - `minCount` left out means 1 for a new field only. For a field that is there it stays as it is.
 - The fields of a type take `label`, `nodeKind`, `in`, `pattern`, `minLength`, `message` and `severity` as well. A setting
   that is not known is refused with `invalid_param`. It was dropped without a word.
+- `instance.update` without `patch` is refused with `invalid_patch` when it has nothing to change. It answered `ok` with the old
+  proof, and nothing had changed.
 - `applied` has `removed_quads`, and `graph_changed` is true when something is only taken away.
 - `drop_module {adopts}` takes a list too, all of them or none. When the content of several modules was gone, none of them could
   be removed, and the kernel could record nothing. A module whose content is gone is shown with its name and `missing`.

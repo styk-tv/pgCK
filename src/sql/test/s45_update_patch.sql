@@ -107,4 +107,15 @@ BEGIN
   IF (res->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's45 FAIL (3): legacy flat task.update broke: %', res; END IF;
 END $$;
 
+-- (4) fields beside the patch: nothing was changed, and the answer was ok with the old proof (0.6.3).
+DO $$
+DECLARE res jsonb;
+BEGIN
+  SET LOCAL ROLE ck_participant;
+  res := ckp.dispatch('instance.update', jsonb_build_object('id', current_setting('s45.ship'), 'warp', 'x'));
+  RESET ROLE;
+  IF res->>'ok' <> 'false' OR res->>'code' <> 'invalid_patch' OR res->>'hint' NOT LIKE '%`patch`%' THEN
+    RAISE EXCEPTION 's45 FAIL (4): an update without a patch: %', res; END IF;
+END $$;
+
 \echo s45_update_patch: PASS

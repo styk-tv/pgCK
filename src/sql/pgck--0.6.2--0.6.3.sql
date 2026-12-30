@@ -1375,12 +1375,14 @@ AS $function$
      WHERE ckp._rule_core(a.value) IS DISTINCT FROM ckp._rule_core(b.value)
        AND NOT (COALESCE(b.value, a.value)->0 ? 'inherits' AND (CASE WHEN a.key IS NULL THEN p_had ELSE p_has END) IS NOT NULL
                 AND NOT COALESCE(b.value, a.value)->0->>'type' = ANY (CASE WHEN a.key IS NULL THEN p_had ELSE p_has END))
-  ), n AS (SELECT d.*, row_number() OVER (PARTITION BY d.now IS NULL ORDER BY s.o, says->>'type', says->>'path', key) AS comes,
-                  row_number() OVER (PARTITION BY d.was IS NULL ORDER BY s.o, says->>'type', says->>'path', key) AS goes
-             FROM d CROSS JOIN LATERAL (SELECT CASE WHEN says ? 'law' THEN 0 WHEN says ? 'anyType' THEN 1 ELSE 2 END AS o) s)
+  ), n AS (SELECT d.*, s.brings, s.ends, row_number() OVER (PARTITION BY d.now IS NULL ORDER BY s.brings, s.o, says->>'type', says->>'path', key) AS comes,
+                  row_number() OVER (PARTITION BY d.was IS NULL ORDER BY s.ends, s.o, says->>'type', says->>'path', key) AS goes
+             -- a rule of a type that comes or goes with the change stands behind those of the types that stay
+             FROM d CROSS JOIN LATERAL (SELECT CASE WHEN says ? 'law' THEN 0 WHEN says ? 'anyType' THEN 1 ELSE 2 END AS o,
+                    COALESCE(NOT says->>'type' = ANY (p_had), false) AS brings, COALESCE(NOT says->>'type' = ANY (p_has), false) AS ends) s)
   SELECT jsonb_build_object(
-    'rules', jsonb_build_object('added', COALESCE(jsonb_agg(now ORDER BY comes) FILTER (WHERE now IS NOT NULL AND comes <= 20), '[]'), 'addedCount', count(now))
-      || CASE WHEN p_was IS NULL THEN '{}' ELSE jsonb_build_object('removed', COALESCE(jsonb_agg(was ORDER BY goes) FILTER (WHERE was IS NOT NULL AND goes <= 20), '[]'), 'removedCount', count(was)) END,
+    'rules', jsonb_build_object('added', COALESCE(jsonb_agg(now || CASE WHEN brings THEN '{"comes": true}' ELSE '{}' END::jsonb ORDER BY comes) FILTER (WHERE now IS NOT NULL AND comes <= 20), '[]'), 'addedCount', count(now))
+      || CASE WHEN p_was IS NULL THEN '{}' ELSE jsonb_build_object('removed', COALESCE(jsonb_agg(was || CASE WHEN ends THEN '{"goes": true}' ELSE '{}' END::jsonb ORDER BY goes) FILTER (WHERE was IS NOT NULL AND goes <= 20), '[]'), 'removedCount', count(was)) END,
     'kinds', COALESCE(jsonb_agg(DISTINCT COALESCE(says->>'type', '*')), '[]'),
     'base', COALESCE(jsonb_object_agg(key, core), '{}')) FROM n
 $function$
@@ -1664,7 +1666,7 @@ BEGIN
 
   v_has := ckp._types_in(v_comp);
   IF p_was ? 'agreed' THEN
-    v_change := ckp._book_change(NULLIF(p_was->'agreed', 'null'), ckp._book(pgrdf.graph_id(v_detail->>'adopts')));
+    v_change := ckp._book_change(NULLIF(p_was->'agreed', 'null'), ckp._book(pgrdf.graph_id(v_detail->>'adopts')), NULL, v_has);
   ELSE
     v_change := ckp._book_change(p_was->'book', ckp._book(v_comp), ARRAY(SELECT jsonb_array_elements_text(p_was->'had')), v_has);
   END IF;
@@ -2495,7 +2497,11 @@ BEGIN
     DECLARE tid text := p_payload->>'id'; cur jsonb; v_fld text;
     BEGIN
       SELECT body INTO cur FROM ckp.instances WHERE id=tid;
-      IF cur IS NULL THEN res := jsonb_build_object('ok',false,'error','instance not found');
+      -- 0.6.3: with none of these fields nothing was changed, and the answer was ok
+      IF NOT p_payload ?| ARRAY['title','priority','lifecycle_state','part_of_goal','target_kernel'] THEN
+        res := jsonb_build_object('ok', false, 'refused', true, 'error', 'invalid_patch', 'sqlstate', '22023',
+          'hint', 'nothing was changed: the properties to change go into `patch`: {"id": …, "patch": {…}}');
+      ELSIF cur IS NULL THEN res := jsonb_build_object('ok',false,'error','instance not found');
       ELSIF ckp._record_refusal(tid, cur, ckp._me()) IS NOT NULL THEN res := ckp._record_refusal(tid, cur, ckp._me());
       ELSE
         cur := cur - 'participant';
