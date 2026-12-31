@@ -12,8 +12,9 @@ All notable changes to `pgCK` are logged here.
   call without a name keeps its place among all of its login that have none, as before. The name decides about nothing else.
 - A reply that is larger than the broker takes is replaced by a short one, for every verb: `reply_too_large`, with `bytes` and
   `limit`. Nothing arrived before, and the caller waited its full time. It has no `sqlstate`, because what was asked for is done.
-- `instance.snapshot` comes in parts of up to 5000 records (`limit`). While there is more, the reply has `next`: send it as
+- `instance.snapshot {limit}` comes in parts of up to 5000 records. While there is more, the reply has `next`: send it as
   `after`, and `asOf` as it came. Together the parts hold every record that was made over the wire before the first one.
+  Without `limit` it is all of it in one reply, as before, or `reply_too_large`.
 - `"@onlyDeclared": true` in the record of `instance.create`, or beside its `body`: a field the type does not declare is refused
   with `undeclared_key`, and nothing is written. Without it such a field is stored with a warning, as before. `accepts` in
   `authority.mine` says that a door knows the word; an older one stores it as a field.

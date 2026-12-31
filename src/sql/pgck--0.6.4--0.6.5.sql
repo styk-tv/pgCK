@@ -1112,11 +1112,12 @@ BEGIN
   IF v_req IS NULL OR NOT ckp.has_grant(v_req, 'snapshot') THEN
     RETURN jsonb_build_object('ok', false, 'error', 'snapshot_not_granted', 'sqlstate', '42501', 'requester', v_req);
   END IF;
-  -- 0.6.5: in parts of 5000 at most, because the broker takes no message above its limit and nothing arrived of
-  -- a larger one. While there is more, `next` is what to send as `after`. `asOf` goes along unchanged: a record made
+  -- 0.6.5: in parts of 5000 at most for whoever sends `limit` or `after`, because the broker takes no message above
+  -- its limit. Everybody else gets all of it or is told that it is too large, but never a part that they take for
+  -- the whole. While there is more, `next` is what to send as `after`. `asOf` goes along unchanged: a record made
   -- meanwhile can come before `after`, so the later parts keep to what was there with the first. All acts that come
   -- over the wire are done one after the other, so none of an earlier time is still on its way.
-  v_limit := LEAST(GREATEST(COALESCE((p_payload->>'limit')::int, 5000), 1), 5000);
+  v_limit := CASE WHEN p_payload ?| ARRAY['limit', 'after'] THEN LEAST(GREATEST(COALESCE((p_payload->>'limit')::int, 5000), 1), 5000) ELSE 2147483646 END;
   v_as_of := COALESCE((p_payload->>'asOf')::timestamptz, now());
   WITH part AS (
     SELECT i.id, i.body->>'type' AS type, row_number() OVER (ORDER BY i.id) AS n FROM ckp.instances i

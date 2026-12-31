@@ -95,11 +95,14 @@ DO $$
 DECLARE res jsonb; v_as_of jsonb; v_after text; v_ids text[] := '{}'; v_parts int[] := '{}'; v_all text[] := (SELECT array_agg(id ORDER BY id) FROM ckp.instances);
 BEGIN
   PERFORM set_config('ckp.requester', 'alice', true);
+  -- who does not ask for parts gets all of it, and would not know that a part is one
+  res := ckp.dispatch('instance.snapshot', '{}');
+  IF (res->>'count')::int <> array_length(v_all, 1) OR res ? 'next' THEN RAISE EXCEPTION 's31 FAIL: % of % records without a word about it', res->>'count', array_length(v_all, 1); END IF;
   FOR v_limit IN 1..2 LOOP                                  -- 1: as much as there may be, 2: in parts of 2000
     v_after := NULL; v_as_of := NULL; v_ids := '{}'; v_parts := '{}';
     LOOP
       SET LOCAL ROLE ck_participant;
-      res := ckp.dispatch('instance.snapshot', jsonb_strip_nulls(jsonb_build_object('after', v_after, 'asOf', v_as_of, 'limit', CASE v_limit WHEN 2 THEN 2000 END)));
+      res := ckp.dispatch('instance.snapshot', jsonb_strip_nulls(jsonb_build_object('after', v_after, 'asOf', v_as_of, 'limit', CASE v_limit WHEN 2 THEN 2000 ELSE 1000000 END)));
       RESET ROLE;
       IF res->>'ok' IS DISTINCT FROM 'true' OR (res->>'count')::int <> jsonb_array_length(res->'instances') OR res->'asOf' IS NULL
          OR v_as_of IS DISTINCT FROM NULL AND v_as_of <> res->'asOf' THEN RAISE EXCEPTION 's31 FAIL: a part says %', res - 'instances'; END IF;
