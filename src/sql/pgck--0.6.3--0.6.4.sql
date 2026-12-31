@@ -24,21 +24,18 @@ CREATE INDEX IF NOT EXISTS instances_adoptions_idx ON ckp.instances USING hash (
 CREATE INDEX IF NOT EXISTS instances_superseded_idx ON ckp.instances USING hash ((body->>'https://conceptkernel.org/ontology/v3.11/core#supersedes')) WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Supersession';
 CREATE INDEX IF NOT EXISTS instances_votes_idx ON ckp.instances USING hash ((body->>'https://conceptkernel.org/ontology/v3.11/core#about')) WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Vote';
 
-CREATE OR REPLACE FUNCTION ckp._let_in()
- RETURNS integer
+CREATE OR REPLACE PROCEDURE ckp._let_in()
  LANGUAGE plpgsql
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-DECLARE r record; v_n int := 0;
+DECLARE r record;
 BEGIN
   FOR r IN SELECT c.oid::regclass AS name, CASE c.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS what FROM pg_class c
             WHERE c.relnamespace = 'pgrdf'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
               AND NOT COALESCE(aclcontains(c.relacl, makeaclitem('ck_substrate'::regrole, c.relowner,
                     CASE c.relkind WHEN 'S' THEN 'USAGE,SELECT,UPDATE' ELSE 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN' END, false)), false) LOOP
     EXECUTE format('GRANT ALL ON %s %s TO ck_substrate', r.what, r.name);
-    v_n := v_n + 1;
   END LOOP;
-  RETURN v_n;
 END;
 $function$
 ;
@@ -86,7 +83,7 @@ BEGIN
   -- completeness pass states it, now covering the dynamically created tables.
   -- (The lasting fix is a grant at creation inside pgrdf.add_graph — filed
   -- against pgRDF; this covers every graph boot itself creates.)
-  PERFORM ckp._let_in();
+  CALL ckp._let_in();
   -- 0.4.105 (C-14): the law is loaded, so every routed verb can now declare
   -- itself. Runs here rather than at CREATE EXTENSION because the seal's gate
   -- needs the core shapes this procedure just placed — pre-boot the gate is
@@ -116,7 +113,7 @@ BEGIN
   -- Ring repair (#48, same pattern as ckp.boot): the kernel graph's quad table
   -- was just created owned by the CALLING superuser; the first seal's definer
   -- path reads it as ck_substrate. Re-assert the substrate floor over pgrdf.
-  PERFORM ckp._let_in();
+  CALL ckp._let_in();
   -- No ambient board graph. task/goal are retired (see import_module above); the
   -- board is the adopted wave module, which arrives by Adoption, not by import.
 END;
@@ -1083,7 +1080,7 @@ $ttl$, v_base, ckp._ttl_string(v_label), v_pid,
     CASE WHEN v_law_epoch THEN 'ckp:epoch' ELSE 'ckp:germinatedAtEpoch' END);
   PERFORM pgrdf.parse_turtle(v_ttl, v_g, v_iri || '#');
   PERFORM pgrdf.materialize(v_g);
-  PERFORM ckp._let_in();
+  CALL ckp._let_in();
 
   -- 0.4.90 (§2): seed the epoch ledger at germination so the row EXISTS from the
   -- kernel's first moment. Both planes then read a real 0 rather than each

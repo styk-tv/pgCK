@@ -159,6 +159,18 @@ BEGIN
   IF v_shut IS NOT NULL THEN RAISE EXCEPTION 's107 FAIL (what reads the graphs may not read %)', v_shut; END IF;
   RAISE NOTICE 's107 PASS (and its own can be read)';
 END $$;
+-- What an update of the engine leaves with somebody else is let in at the next start, and stops nothing.
+BEGIN;
+CREATE TABLE pgrdf.s107_foreign (a int);
+CREATE SEQUENCE pgrdf.s107_foreign_seq;
+CALL ckp.boot();
+DO $$
+BEGIN
+  IF NOT has_table_privilege('ck_substrate', 'pgrdf.s107_foreign', 'SELECT') OR NOT has_sequence_privilege('ck_substrate', 'pgrdf.s107_foreign_seq', 'USAGE') THEN
+    RAISE EXCEPTION 's107 FAIL (a table of somebody else stays shut after a start)'; END IF;
+  RAISE NOTICE 's107 PASS (a table of somebody else is let in at the next start)';
+END $$;
+ROLLBACK;
 SELECT count(pgrdf.drop_graph(pgrdf.graph_id('urn:s107:g'||n), true)) FROM generate_series(1, 200) n \g /dev/null
 
 -- 0.6.3: the engine keeps a count for each graph. After a write to its table that it did not do itself it trusts none

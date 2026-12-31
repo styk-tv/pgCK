@@ -760,21 +760,20 @@ $function$
 -- What reads the engine's tables runs as ck_substrate, and each graph is a new table. 0.6.4: only the tables that
 -- lack the right get it. A grant on all of them wrote every table of the door into the catalog again for each new
 -- workspace, and every connection then read all of that again: 300 ms at 3,500 graphs.
-CREATE OR REPLACE FUNCTION ckp._let_in()
- RETURNS integer
+-- A procedure, because those keep the rights of whoever calls. At the first start that is the superuser, who may
+-- also grant on a table that an update of the engine left with somebody else.
+CREATE OR REPLACE PROCEDURE ckp._let_in()
  LANGUAGE plpgsql
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-DECLARE r record; v_n int := 0;
+DECLARE r record;
 BEGIN
   FOR r IN SELECT c.oid::regclass AS name, CASE c.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END AS what FROM pg_class c
             WHERE c.relnamespace = 'pgrdf'::regnamespace AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
               AND NOT COALESCE(aclcontains(c.relacl, makeaclitem('ck_substrate'::regrole, c.relowner,
                     CASE c.relkind WHEN 'S' THEN 'USAGE,SELECT,UPDATE' ELSE 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN' END, false)), false) LOOP
     EXECUTE format('GRANT ALL ON %s %s TO ck_substrate', r.what, r.name);
-    v_n := v_n + 1;
   END LOOP;
-  RETURN v_n;
 END;
 $function$
 ;
@@ -822,7 +821,7 @@ BEGIN
   -- completeness pass states it, now covering the dynamically created tables.
   -- (The lasting fix is a grant at creation inside pgrdf.add_graph — filed
   -- against pgRDF; this covers every graph boot itself creates.)
-  PERFORM ckp._let_in();
+  CALL ckp._let_in();
   -- 0.4.105 (C-14): the law is loaded, so every routed verb can now declare
   -- itself. Runs here rather than at CREATE EXTENSION because the seal's gate
   -- needs the core shapes this procedure just placed — pre-boot the gate is
@@ -1067,7 +1066,7 @@ BEGIN
   -- Ring repair (#48, same pattern as ckp.boot): the kernel graph's quad table
   -- was just created owned by the CALLING superuser; the first seal's definer
   -- path reads it as ck_substrate. Re-assert the substrate floor over pgrdf.
-  PERFORM ckp._let_in();
+  CALL ckp._let_in();
   -- No ambient board graph. task/goal are retired (see import_module above); the
   -- board is the adopted wave module, which arrives by Adoption, not by import.
 END;
@@ -7848,7 +7847,7 @@ $ttl$, v_base, ckp._ttl_string(v_label), v_pid,
     CASE WHEN v_law_epoch THEN 'ckp:epoch' ELSE 'ckp:germinatedAtEpoch' END);
   PERFORM pgrdf.parse_turtle(v_ttl, v_g, v_iri || '#');
   PERFORM pgrdf.materialize(v_g);
-  PERFORM ckp._let_in();
+  CALL ckp._let_in();
 
   -- 0.4.90 (§2): seed the epoch ledger at germination so the row EXISTS from the
   -- kernel's first moment. Both planes then read a real 0 rather than each
