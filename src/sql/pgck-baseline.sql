@@ -6207,7 +6207,9 @@ BEGIN
     IF position(':' in v_key) > 0 THEN
       v_keyiri := v_key;                                             -- already a full IRI: pass through
       -- 0.4.113 — an IRI the surface does not declare is still a mint; say so.
-      IF NOT EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
+      -- 0.6.5: but not of rdfs:label. The door itself reads it as the name of any record, whatever its type declares.
+      -- A closed type still refuses it, by its shape.
+      IF v_key <> 'http://www.w3.org/2000/01/rdf-schema#label' AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
         v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_keyiri);
       END IF;
     ELSIF v_propmap ? v_key THEN
@@ -14175,7 +14177,8 @@ BEGIN
       -- The check is by VALUE, because _propmap maps localname -> IRI. On an
       -- UNSHAPED type it is deliberately skipped: there is no declared contract
       -- to check against, and refusing would invent one the surface never made.
-      IF v_shaped AND NOT EXISTS (
+      -- 0.6.5: rdfs:label is the name of any record, see ckp.create_typed.
+      IF v_shaped AND v_key <> 'http://www.w3.org/2000/01/rdf-schema#label' AND NOT EXISTS (
            SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
         RETURN jsonb_build_object('ok', false, 'error', 'undeclared_patch_key', 'sqlstate', '42704',
                                   'key', v_key, 'type', v_type, 'form', 'absolute-iri',
@@ -14484,7 +14487,7 @@ BEGIN
     -- The same band rides instance.create (create_typed), the same rule.
     IF position(':' in v_key) > 0 THEN
       v_kiri := v_key;
-      IF NOT EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
+      IF v_key <> 'http://www.w3.org/2000/01/rdf-schema#label' AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
         v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_kiri);
       END IF;
     ELSIF v_propmap ? v_key THEN v_kiri := v_propmap->>v_key;

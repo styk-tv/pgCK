@@ -18,6 +18,8 @@ All notable changes to `pgCK` are logged here.
 - `"@onlyDeclared": true` in the record of `instance.create`, or beside its `body`: a field the type does not declare is refused
   with `undeclared_key`, and nothing is written. Without it such a field is stored with a warning, as before. `accepts` in
   `authority.mine` says that a door knows the word; an older one stores it as a field.
+- `rdfs:label` is the name of a record, whatever its type declares: the door itself reads it so. It no longer gets a warning,
+  and `instance.update` can add or correct it. A closed type still refuses it.
 - A record that is refused, or taken with a warning, is checked once and no longer twice.
 - When a thousand calls are waiting, the next one is refused with `door_busy`. It got no answer before.
 - The first start and an update on a new computer try a download that breaks off twice more, and then say in one line to run

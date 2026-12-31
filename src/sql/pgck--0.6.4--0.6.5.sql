@@ -106,7 +106,9 @@ BEGIN
     IF position(':' in v_key) > 0 THEN
       v_keyiri := v_key;                                             -- already a full IRI: pass through
       -- 0.4.113 — an IRI the surface does not declare is still a mint; say so.
-      IF NOT EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
+      -- 0.6.5: but not of rdfs:label. The door itself reads it as the name of any record, whatever its type declares.
+      -- A closed type still refuses it, by its shape.
+      IF v_key <> 'http://www.w3.org/2000/01/rdf-schema#label' AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
         v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_keyiri);
       END IF;
     ELSIF v_propmap ? v_key THEN
@@ -1127,6 +1129,305 @@ BEGIN
     INTO v_rows, v_next FROM part p;
   RETURN jsonb_build_object('ok', true, 'requester', v_req, 'asOf', v_as_of, 'count', jsonb_array_length(v_rows), 'instances', v_rows)
          || CASE WHEN v_next IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('next', v_next) END;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.update_typed(p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_told    text;
+  v_id      text := p_payload->>'id';
+  v_patch   jsonb := p_payload->'patch';
+  v_proj    text := ckp._project();
+  v_cur     jsonb;
+  v_type    text;
+  v_ns      text;
+  v_propmap jsonb;
+  v_shaped  boolean;
+  v_key     text;
+  v_val     jsonb;
+  v_keyiri  text;
+BEGIN
+  IF v_id IS NULL OR btrim(v_id) = '' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'id_required', 'sqlstate', '22004'); END IF;
+  IF v_patch IS NULL OR jsonb_typeof(v_patch) <> 'object' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'invalid_patch', 'sqlstate', '22023', 'hint', 'instance.update generic form needs a {patch:{…}} object'); END IF;
+  -- 0.4.102 (E-5) — ONE ID VOCABULARY, READ AND WRITE ALIKE. instance.get has
+  -- resolved bare, ckp://Type#id and urn:ckp:instance:<id> forms since 0.4.90;
+  -- this verb kept looking up ckp.instances.id directly, so a caller could READ
+  -- a fact by the @id a create reply stamped and could not PATCH it with the
+  -- same string — and the refusal said unknown_instance, which points at
+  -- existence when the defect was spelling. Same resolver, second caller: a
+  -- verb that re-implements the resolver forks the id vocabulary, exactly as a
+  -- probe that re-implements the gate tests the probe.
+  v_id := ckp._resolve_id(v_id);
+  SELECT body INTO v_cur FROM ckp.instances WHERE id = v_id;
+  IF v_cur IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'unknown_instance', 'sqlstate', '42704', 'id', v_id,
+      'hint', 'accepted id forms: the bare instance id, the stamped @id (ckp://Type#id), and urn:ckp:instance:<id>'); END IF;
+
+  v_type := v_cur->>'type';
+  v_ns   := left(v_type, length(v_type) - length(ckp._local_name(v_type)));
+
+  -- declared property map for the instance's type (same read as create_typed).
+  -- 0.4.51: composed-aware, because a patch is a WRITE and must resolve keys the
+  -- same way the gate will judge them. Refusing an undeclared patch key earlier,
+  -- with the declared set named, is strictly better than sealing it under the
+  -- type's namespace and letting the gate refuse the whole body.
+  IF ckp._record_refusal(v_id, v_cur, ckp._me()) IS NOT NULL THEN
+    RETURN ckp._record_refusal(v_id, v_cur, ckp._me()); END IF;
+  -- the kernel the record belongs to says which keys it has
+  v_proj := COALESCE(ckp._record_kernel(v_cur), v_proj);
+  v_propmap := ckp._propmap(v_type, v_proj);
+  v_shaped := (v_propmap <> '{}'::jsonb);
+
+  v_cur := v_cur - 'participant';   -- re-resolved by ckp.seal from any supplied claims
+
+  FOR v_key, v_val IN SELECT key, value FROM jsonb_each(v_patch)
+  LOOP
+    CONTINUE WHEN v_key IN ('id', 'type', '@id');   -- not patchable via this path
+    IF position(':' in v_key) > 0 THEN
+      -- 0.4.96 (E-3) — BEING AN IRI IS NOT BEING DECLARED.
+      -- This branch passed any key containing ':' straight through on the
+      -- strength of its FORM. The bare form was checked against the declared
+      -- set and refused; the SAME property spelled as a full IRI was accepted.
+      -- Measured: patch {'weightNonsense': …} refuses undeclared_patch_key,
+      -- patch {'https://…core#weightNonsense': …} lands on the sealed instance.
+      -- Nothing downstream catches it either — no shape targets a property that
+      -- does not exist, so it conforms VACUOUSLY. That is the exact trap this
+      -- composed-aware path was built to close, surviving inside it, and it was
+      -- found only because a control that had been passing for the wrong reason
+      -- was made to assert the reason.
+      --
+      -- The check is by VALUE, because _propmap maps localname -> IRI. On an
+      -- UNSHAPED type it is deliberately skipped: there is no declared contract
+      -- to check against, and refusing would invent one the surface never made.
+      -- 0.6.5: rdfs:label is the name of any record, see ckp.create_typed.
+      IF v_shaped AND v_key <> 'http://www.w3.org/2000/01/rdf-schema#label' AND NOT EXISTS (
+           SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
+        RETURN jsonb_build_object('ok', false, 'error', 'undeclared_patch_key', 'sqlstate', '42704',
+                                  'key', v_key, 'type', v_type, 'form', 'absolute-iri',
+                                  'hint', 'spelling the namespace out does not declare a property',
+                                  'declared', (SELECT jsonb_agg(m.value ORDER BY m.value)
+                                                 FROM jsonb_each_text(v_propmap) m));
+      END IF;
+      v_keyiri := v_key;                                    -- declared, in IRI form
+    ELSIF v_shaped THEN
+      IF v_propmap ? v_key THEN
+        v_keyiri := v_propmap->>v_key;                      -- declared localname -> IRI
+      ELSE
+        RETURN jsonb_build_object('ok', false, 'error', 'undeclared_patch_key', 'sqlstate', '42704',
+                                  'key', v_key, 'type', v_type,
+                                  'declared', (SELECT jsonb_agg(k) FROM jsonb_object_keys(v_propmap) k));
+      END IF;
+    ELSE
+      v_keyiri := v_ns || v_key;                            -- unshaped: namespace under the type's NS
+    END IF;
+    -- 0.4.102 (E-4) — "THE TRIPLE A CLIENT CANNOT WRITE", MADE TRUE. The
+    -- germinate guard (0.4.89) says who may re-germinate by reading ownedBy;
+    -- the apply gate (0.4.99) says who may enact by reading ownedBy. But
+    -- ownedBy itself was an ordinary declared property, so ANY party could
+    -- rewrite it through this verb and void both gates in one step — measured
+    -- on a virgin 0.4.101: a non-owner moved a Project from tdd-e4-owner to
+    -- tdd-e4-attacker with a plain instance.update. Ownership is server-derived
+    -- at germination and moves only by ckp._set_owner (0.5.5). The guard sits AFTER key resolution so
+    -- every spelling — bare, CURIE, full IRI — meets it (the E-3 lesson).
+    IF v_keyiri = 'https://conceptkernel.org/ontology/v3.11/core#ownedBy' THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
+        'error', 'ownership_not_patchable', 'key', v_keyiri, 'id', v_id,
+        'hint', 'who owns a kernel decides who may change it, so no plain update writes it. Its owner hands it on with '
+                'kernel.propose_change {op: set_kernel_policy, detail: {field: owner, value: urn:ckp:participant:<id>}}');
+    END IF;
+    -- The kind of a project from before the rules still says who has to agree, so writing it
+    -- would loosen the rule without anyone agreeing.
+    IF v_keyiri = 'https://conceptkernel.org/ontology/v3.11/core#projectKind' THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501',
+        'error', 'kind_not_patchable', 'key', v_keyiri, 'id', v_id,
+        'hint', 'who has to agree to a change is said by the kernel''s rule. Change it with '
+                'kernel.propose_change {op: set_kernel_policy, detail: {field: agreement, value: bot | bot+bot | bot+human | human}}');
+    END IF;
+    v_cur := v_cur || jsonb_build_object(v_keyiri, v_val);  -- `->` value: preserves number/bool/object
+  END LOOP;
+
+  -- re-seal: the required-props gate re-validates the patched body.
+  PERFORM ckp.seal(v_id, v_cur);
+  RETURN jsonb_build_object('ok', true, 'id', v_id, 'verified', ckp.verify(v_id),
+    'proof_digest', (SELECT digest FROM ckp.proof WHERE about = v_id ORDER BY id DESC LIMIT 1))
+    || ckp._stamped(v_id)
+    || CASE WHEN NULLIF(current_setting('ckp.last_warnings', true), '') IS NOT NULL
+            THEN jsonb_build_object('warnings', current_setting('ckp.last_warnings', true)::jsonb)
+            ELSE '{}'::jsonb END;
+EXCEPTION WHEN OTHERS THEN
+  GET STACKED DIAGNOSTICS v_told = PG_EXCEPTION_DETAIL;
+  RETURN jsonb_build_object('ok', false, 'error', SQLERRM, 'sqlstate', SQLSTATE) || ckp._told(v_told);
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.validate_instance(p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_body    jsonb := COALESCE(p_payload->'body', p_payload);
+  v_type    text := v_body->>'type';
+  v_proj    text := ckp._project();
+  v_subj    text := 'urn:ckp:validate:'||pg_backend_pid();
+  v_ns      text;
+  v_propmap jsonb;
+  v_resolved jsonb;
+  v_key text; v_val jsonb; v_kiri text;
+  v_scratch bigint;
+  v_comp    int;
+  v_ttl     text;
+  v_report  jsonb;
+  v_undecl  jsonb := '[]'::jsonb;   -- 0.4.113: keys the surface does not declare, and where they would be minted
+BEGIN
+  IF v_type IS NULL THEN
+    -- 0.4.51 — the payload IS read as COALESCE(p_payload->'body', p_payload), so
+    -- flat {type, …} and nested {body:{type, …}} both work and
+    -- {type, body:{…}} is the ONE shape that cannot: the type sits outside the
+    -- body this descends into. Saying "type_required" there names the single
+    -- field the caller DID supply, and the caller re-sends it. Distinguish.
+    IF p_payload ? '@type' OR p_payload ? 'type'
+       OR (jsonb_typeof(p_payload->'body') = 'object' AND ((p_payload->'body') ? '@type')) THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'type_not_readable_here', 'sqlstate', '42704',
+        'hint', 'a type WAS supplied, in a position this verb does not read. Accepted: FLAT {"type": "<class IRI>", "<prop>": …}, or nested {"body": {"type": …, "<prop>": …}}. NOT accepted: @type (never read), or {"type": …, "body": {…}} — that puts the type outside the body this verb descends into.');
+    END IF;
+    RETURN jsonb_build_object('ok', false, 'error', 'type_required', 'sqlstate', '22004',
+      'hint', 'the payload is flat: {"type": "<class IRI>", "<prop>": …}');
+  END IF;
+
+  -- a plain word is told below that it is not admitted
+  IF position(':' in v_type) > 0 AND ckp._type_name_refusal(v_type) IS NOT NULL THEN RETURN ckp._type_name_refusal(v_type); END IF;
+
+  -- P0-D mechanism 2 parity (pgCK#27): validate PREDICTS seal. seal refuses an
+  -- undeclared type before the SHACL gate; validate must report the same, or
+  -- validate <=> seal is a slogan. An undeclared type reports conforms=false
+  -- with a violation naming it — never the vacuous conforms=true that let
+  -- invented types look valid.
+  v_comp := ckp._composed_shapes(v_proj);
+  BEGIN
+    IF NOT ckp._type_admitted(v_type, v_proj, v_comp) THEN
+      RETURN jsonb_build_object('ok', true, 'type', v_type, 'conforms', false,
+        'violations', jsonb_build_array(jsonb_build_object(
+          'focusNode', v_type, 'resultMessage', 'type is not admitted — no shape targets it and it is declared by no class',
+          'sourceConstraintComponent', 'ckp:AdmittedTypeConstraint')),
+        'report', jsonb_build_object('conforms', false));
+    END IF;
+  END;
+
+  -- Resolve the body's short keys to declared property IRIs (mirror ckp.create_typed) so validate
+  -- accepts the same {type, …fields} shape as instance.create. Already-IRI keys pass through.
+  v_ns := left(v_type, length(v_type) - length(ckp._local_name(v_type)));
+  -- 0.4.51: the SAME map create_typed uses. This read composed while create read
+  -- the kernel graph — validate ⟺ seal broken one layer below the gate.
+  v_propmap := ckp._propmap(v_type, v_proj);
+  v_resolved := jsonb_build_object('type', v_type);
+  FOR v_key, v_val IN SELECT key, value FROM jsonb_each(v_body) LOOP
+    CONTINUE WHEN v_key IN ('type', '@id', 'sub');
+    CONTINUE WHEN ckp._is_envelope(v_body, v_key) AND NOT v_propmap ? v_key;
+    -- 0.4.113 — AN UNDECLARED KEY IS REPORTED.
+    -- A key the composed surface does not declare was minted under the type's
+    -- namespace and the dry-run said conforms:true with no word about it — an
+    -- open shape does not refuse an extra predicate — so a caller could believe a
+    -- parameter had been judged when nothing had looked at it. It still mints
+    -- (B4: report, never gate; the seal mints it too, and validate must predict
+    -- seal), but the reply now says so: {code: undeclared_key, key, mintedAs}.
+    -- The same band rides instance.create (create_typed), the same rule.
+    IF position(':' in v_key) > 0 THEN
+      v_kiri := v_key;
+      IF v_key <> 'http://www.w3.org/2000/01/rdf-schema#label' AND NOT EXISTS (SELECT 1 FROM jsonb_each_text(v_propmap) m WHERE m.value = v_key) THEN
+        v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_kiri);
+      END IF;
+    ELSIF v_propmap ? v_key THEN v_kiri := v_propmap->>v_key;
+    ELSE
+      v_kiri := v_ns || v_key;
+      v_undecl := v_undecl || jsonb_build_object('code', 'undeclared_key', 'key', v_key, 'mintedAs', v_kiri);
+    END IF;
+    v_resolved := v_resolved || jsonb_build_object(v_kiri, v_val);
+  END LOOP;
+
+  -- project the resolved candidate body to RDF in a scratch graph.
+  -- 0.4.62 — THE DRY-RUN CANDIDATE IS THE SEAL'S CANDIDATE, all three parts.
+  -- This serialized the body alone, so every requirement arriving by PARENT
+  -- CLOSURE was invisible: wave:Pass receives EpochShape via wave:Pass ⊑
+  -- ckp:Epoch, so epoch and surfaceDigest are demanded at seal — and this
+  -- dry-run said conforms:true to a body missing both (reproduced on 0.4.61
+  -- before fixing).
+  -- Same root as the 0.4.60 propmap fix, one layer over: ancestors resolved in
+  -- the property MAP but never STAMPED on the dry-run candidate. The derived
+  -- stamps join too, exactly as seal composes them, so InstanceShape's
+  -- requirements are previewed rather than falsely refused.
+  v_ttl := ckp._body_to_ttl(v_resolved, v_subj, v_comp)
+        || ckp._parent_closure_ttl(v_type, v_subj, v_comp)
+        || ckp._stamps_to_ttl(v_subj, ckp._derived_stamps(v_subj, v_type, v_proj,
+             NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), ''), v_comp));
+  v_scratch := pgrdf.add_graph('urn:ckp:validate-scratch:'||pg_backend_pid());
+  PERFORM ckp._clear(v_scratch);
+  BEGIN
+    PERFORM pgrdf.parse_turtle(v_ttl, v_scratch, 'urn:ckp:validate#');
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM ckp._clear(v_scratch);
+    RETURN jsonb_build_object('ok', false, 'error', 'project_error', 'sqlstate', '42704', 'detail', SQLERRM);
+  END;
+
+  -- Full native W3C SHACL Core report against the COMPOSED SURFACE -- the graph
+  -- ckp.seal actually gates on. This validated against <urn:ckp:%s/kernel/ck>,
+  -- which holds a Kernel and three organs and NO shapes: measured on the bench,
+  -- 30 triples and 0 sh:targetClass, versus a composed surface of 1258 triples
+  -- and 27 targets. Nothing could ever be selected, and the only thing standing
+  -- between that and a vacuous conforms:true is the no-target guard.
+  -- "validate PREDICTS seal" (pgCK#27) was a slogan on all three axes -- shapes
+  -- graph, property map, serializer overload. All three now match seal.
+  v_report := ckp._validate(v_scratch::int, v_comp);
+  PERFORM ckp._clear(v_scratch);
+
+  -- 0.4.72 — SEVERITY PARITY (validate ⟺ seal, fourth axis). The seal now
+  -- refuses on Violations only and surfaces Warnings; a dry-run that reported
+  -- conforms=false for a warnings-only body would predict a refusal the seal
+  -- does not make — the exact split class this function exists to prevent.
+  -- Partition identically: `conforms` reflects Violations; `warnings` carries
+  -- the guidance band.
+  DECLARE v_viol jsonb; v_warn jsonb; v_ref jsonb; v_no jsonb;
+  BEGIN
+    SELECT COALESCE(jsonb_agg(r) FILTER (WHERE r->>'resultSeverity' IS DISTINCT FROM 'sh:Warning'
+                                           AND r->>'resultSeverity' IS DISTINCT FROM 'sh:Info'), '[]'::jsonb),
+           COALESCE(jsonb_agg(r) FILTER (WHERE r->>'resultSeverity' IN ('sh:Warning','sh:Info')), '[]'::jsonb)
+      INTO v_viol, v_warn
+      FROM jsonb_array_elements(COALESCE(v_report->'results', '[]'::jsonb)) r;
+    -- 0.4.112 — PRE: the dry-run answers the REFERENCE questions too, for the
+    -- one type whose failures were previously discoverable only downstream.
+    -- Same checks the seal reply now carries (AT), so validate PREDICTS seal
+    -- holds on the new axis exactly as it holds on shapes. conforms stays
+    -- SHAPE-only: the seal does not refuse on reference either (B4), and a
+    -- dry-run that predicted a refusal the seal does not make would be the
+    -- split class this function exists to prevent.
+    IF v_type = 'https://conceptkernel.org/ontology/v3.11/core#Adoption' THEN
+      v_ref := ckp._adoption_reference(v_resolved);
+      v_warn := v_warn || COALESCE(v_ref->'warnings', '[]'::jsonb);
+    END IF;
+    -- 0.6.1 — and whether this caller may make it at all. That is no matter of its shape either.
+    IF v_type IN ('https://conceptkernel.org/ontology/v3.11/core#Adoption', 'https://conceptkernel.org/ontology/v3.11/core#Supersession') THEN
+      v_no := ckp._adoption_refusal(v_resolved, ckp._me());
+      IF v_no IS NOT NULL THEN
+        v_ref := COALESCE(v_ref, '{}') || jsonb_build_object('refusal', (v_no - ARRAY['ok', 'refused', 'error']) || jsonb_build_object('code', v_no->'error')); END IF;
+    END IF;
+    RETURN jsonb_build_object('ok', true, 'type', v_type,
+      'conforms',   (jsonb_array_length(v_viol) = 0),
+      'violations', v_viol,
+      'warnings',   v_warn || v_undecl,
+      'report',     v_report)
+      || CASE WHEN v_ref IS NOT NULL THEN jsonb_build_object('reference', v_ref - 'warnings')
+              ELSE '{}'::jsonb END;
+  END;
 END;
 $function$
 ;

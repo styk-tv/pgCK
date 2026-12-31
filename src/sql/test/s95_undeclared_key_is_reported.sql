@@ -100,6 +100,32 @@ BEGIN
   IF r->'accepts'->'instance.create' IS DISTINCT FROM '["@onlyDeclared"]' THEN RAISE EXCEPTION 's95 (e) FAIL — a client is not told: %', r->'accepts'; END IF;
   RAISE NOTICE 's95 (e) PASS — the word is no field, and authority.mine says that it is understood';
 END $$;
+
+-- (f) 0.6.5 — A RECORD CAN HAVE A NAME. The door reads rdfs:label of any record, so that is no invented field. A type
+-- that is closed refuses it by its shape, and a word that only looks like it is refused as before.
+SELECT pgrdf.parse_turtle('@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix owl: <http://www.w3.org/2002/07/owl#> . @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> . @prefix : <urn:s95/> .
+  :Open a owl:Class . :O a sh:NodeShape ; sh:targetClass :Open ; sh:property [ sh:path :size ; sh:maxCount 1 ] .
+  :Shut a owl:Class . :S a sh:NodeShape ; sh:targetClass :Shut ; sh:closed true ; sh:ignoredProperties ( rdf:type ) ; sh:property [ sh:path :size ; sh:maxCount 1 ] .',
+  pgrdf.add_graph('urn:ckp:s95k/kernel/ck')) \g /dev/null
+DO $$
+DECLARE
+  L text := 'http://www.w3.org/2000/01/rdf-schema#label'; r jsonb; v jsonb; v_strict jsonb;
+BEGIN
+  PERFORM set_config('ckp.requester', 'svc:s95', true), set_config('ckp.project', 's95k', true);
+  FOREACH v_strict IN ARRAY ARRAY['{}', '{"@onlyDeclared": true}']::jsonb[] LOOP
+    v := ckp.dispatch('instance.validate', jsonb_build_object('type', 'urn:s95/Open', 'size', '3', L, 'Mug'));
+    r := ckp.dispatch('instance.create', jsonb_build_object('type', 'urn:s95/Open', 'size', '3', L, 'Mug') || v_strict);
+    IF r->>'ok' IS DISTINCT FROM 'true' OR r ? 'warnings' OR v->'warnings' <> '[]' OR (SELECT i.body->>L FROM ckp.instances i WHERE i.id = r->>'id') IS DISTINCT FROM 'Mug' THEN
+      RAISE EXCEPTION 's95 (f) FAIL — a name with %: % / %', v_strict, r, v->'warnings'; END IF;
+  END LOOP;
+  r := ckp.dispatch('instance.update', jsonb_build_object('id', r->>'id', 'patch', jsonb_build_object(L, 'Cup')));
+  IF r->>'ok' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's95 (f) FAIL — a name cannot be corrected: %', r; END IF;
+  r := ckp.dispatch('instance.create', jsonb_build_object('type', 'urn:s95/Open', L||'s', 'Mug', '@onlyDeclared', true));
+  IF r->>'error' IS DISTINCT FROM 'undeclared_key' THEN RAISE EXCEPTION 's95 (f) FAIL — a word that looks like it: %', r; END IF;
+  r := ckp.dispatch('instance.create', jsonb_build_object('type', 'urn:s95/Shut', L, 'Mug', '@onlyDeclared', true));
+  IF r->>'ok' IS DISTINCT FROM 'false' OR r::text NOT LIKE '%Closed%' THEN RAISE EXCEPTION 's95 (f) FAIL — a closed type: %', r; END IF;
+  RAISE NOTICE 's95 (f) PASS — a record can have a name, and a closed type still says no';
+END $$;
 ROLLBACK;
 
 \echo 's95 PASS — an undeclared key is reported on the dry-run and at the act; declared keys are not'
