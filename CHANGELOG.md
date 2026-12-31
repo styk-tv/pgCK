@@ -20,6 +20,9 @@ All notable changes to `pgCK` are logged here.
   Rules of types that come or go with the change are marked `comes` and `goes` and stand last, so with many of them what
   changes for the types that stay is still seen. `shared: true` marks a type whose records everybody may change afterwards.
   `law: true` stands only at a type the law declares, and types and fields of the law keep the names it gives them.
+  Known: when a module that is adopted already is adopted once more in a newer form, its new types are not marked with `comes`
+  and do not stand last. With more than 20 new rules, one that changes for a type that stays can be missing from the list.
+  `addedCount` has the full number, and `detail.module.changes` names the new types.
 - A change that waits is tried out by the steps that will carry it out, and undone. One that can't take effect is refused
   before anybody is asked, and so is a `pattern` that is no pattern.
 - A module with which a rule would be about two fields is refused with `module_apply_refused`, also when the other field comes
