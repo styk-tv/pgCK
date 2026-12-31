@@ -168,6 +168,12 @@ SELECT pg_temp.ok('the one that is named', r->>'ok' = 'true' AND jsonb_array_len
                   AND r->'modules'->0->>'exists' = 'true' AND r->>'drifted' = 'false', r::text)
   FROM (SELECT pg_temp.act('adoption.check', '{"adopts":"urn:ckp:module:s111-b","action":"adoption.check","timestamp":"2026-12-29T00:00:00Z","req":"1"}') r) x;
 SELECT pg_temp.ok('one that is not adopted is no error', r->>'ok' = 'true' AND r->'modules' = '[]', r::text) FROM (SELECT pg_temp.act('adoption.check', '{"adopts":"urn:ckp:module:s111-c"}') r) x;
+-- 0.6.4: and what an adoption of it needs, without a check of everything and a dry run
+SELECT pg_temp.ok('what it is here', r->'available'->>'sourceDigest' = (SELECT source_sha256 FROM pgrdf._pgrdf_graphs WHERE iri = 'urn:ckp:module:s111-c') AND r->'available' ? 'structuralDigest', r::text) FROM (SELECT pg_temp.act('adoption.check', '{"adopts":"urn:ckp:module:s111-c"}') r) x;
+SELECT pg_temp.ok('null when it is not here, and nothing is made by asking', r->'available' = 'null' AND pgrdf.graph_id('urn:ckp:module:s111-none') IS NULL, r::text) FROM (SELECT pg_temp.act('adoption.check', '{"adopts":"urn:ckp:module:s111-none"}') r) x;
+SELECT pg_temp.ok('not said of one that is adopted, or of all', NOT pg_temp.act('adoption.check', '{"adopts":"urn:ckp:module:s111-b"}') ? 'available' AND NOT pg_temp.act('adoption.check', '{}') ? 'available');
+SELECT pg_temp.ok('the epoch is the same everywhere', a->'epoch' = s->'epoch' AND m->'epoch' = s->'epoch' AND jsonb_typeof(s->'epoch') = 'number', concat_ws(' ', a->'epoch', m->'epoch', s->'epoch'))
+  FROM (SELECT pg_temp.act('adoption.check', '{}') a, pg_temp.act('authority.mine', '{}') m, pg_temp.act('surface.check', '{}') s) x;
 SELECT pg_temp.ok('a field it does not know: '||w, r->>'ok' = 'false' AND r->>'error' = want AND r->>'hint' ~ f, r::text) FROM (VALUES
   ('module',      'invalid_param', 'module', pg_temp.act('adoption.check', '{"module":"urn:ckp:module:s111-b"}')),
   ('a number',    'invalid_param', 'adopts', pg_temp.act('adoption.check', '{"adopts":7}')),

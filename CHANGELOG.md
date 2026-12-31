@@ -10,6 +10,11 @@ All notable changes to `pgCK` are logged here.
 - A record is checked against the rules that can be about it, and no longer against every rule of the kernel. The findings are
   the same. What a rule is about, a type or whoever has a property, is sorted once for each state of the rules, and that first
   check reads all of them: a rule that can't be read still stops every check, whatever it is about.
+- With many kernels on a door, joining the rules of one no longer opens the graphs of all others or reads every adoption there is.
+- `epoch` in the replies of `authority.mine` and `adoption.check`, the same number as in `surface.check`. `adoption.check
+  {adopts}` says of a module that is here and not adopted what it is: `available: {sourceDigest, structuralDigest}`. Whoever
+  writes an adoption needed `surface.check` and a dry run for these.
+- What a connection to the database leaves behind when it ends is removed by the next one, whatever it was used for.
 
 ## 0.6.3 — 2026-12-31
 

@@ -1308,12 +1308,13 @@ CREATE OR REPLACE FUNCTION ckp._body_to_ttl(p_body jsonb, p_subj text, p_shapes_
  LANGUAGE sql
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
-AS $function$ SELECT ckp._body_to_ttl(p_body, p_subj, p_shapes_graph, ckp._datatypes_of(ckp._datatypes(p_shapes_graph), p_body->>'type', p_shapes_graph)) $function$
+AS $function$ SELECT ckp._body_to_ttl(p_body, p_subj, p_shapes_graph, ckp._datatypes_of(ckp._datatypes(p_shapes_graph, ARRAY(SELECT k FROM jsonb_object_keys(p_body) k WHERE position(':' in k) > 0)), p_body->>'type', p_shapes_graph)) $function$
 ;
 
 -- The datatype these rules declare for each field: {of: {field: datatype}, two: [field]}. Two of them may
 -- disagree about a field, or one says nothing where another has a datatype. These fields are in `two`.
-CREATE OR REPLACE FUNCTION ckp._datatypes(p_shapes_graph integer)
+-- 0.6.4: for these fields only, and with NULL for all.
+CREATE OR REPLACE FUNCTION ckp._datatypes(p_shapes_graph integer, p_fields text[])
  RETURNS jsonb
  LANGUAGE sql
  STABLE SECURITY DEFINER
@@ -1324,8 +1325,10 @@ AS $function$
     FROM (SELECT x.path, max(x.dt) AS dt, count(DISTINCT COALESCE(x.dt, '')) AS n
             FROM (SELECT max(o.lexical_value) FILTER (WHERE p.lexical_value = 'http://www.w3.org/ns/shacl#path' AND o.term_type = 1) AS path, max(o.lexical_value) FILTER (WHERE p.lexical_value = 'http://www.w3.org/ns/shacl#datatype') AS dt
                     FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
-                   WHERE q.graph_id = COALESCE(p_shapes_graph, -1) AND p.lexical_value IN ('http://www.w3.org/ns/shacl#path', 'http://www.w3.org/ns/shacl#datatype') GROUP BY q.subject_id) x
-           WHERE x.path IS NOT NULL GROUP BY x.path) f
+                   WHERE q.graph_id = COALESCE(p_shapes_graph, -1) AND p.lexical_value IN ('http://www.w3.org/ns/shacl#path', 'http://www.w3.org/ns/shacl#datatype')
+                     AND (p_fields IS NULL OR q.subject_id = ANY (ARRAY(SELECT f.subject_id FROM pgrdf._pgrdf_quads f WHERE f.graph_id = COALESCE(p_shapes_graph, -1)
+                           AND f.object_id = ANY (ARRAY(SELECT d.id FROM pgrdf._pgrdf_dictionary d WHERE d.lexical_value = ANY (p_fields) AND d.term_type = 1))))) GROUP BY q.subject_id) x
+           WHERE x.path IS NOT NULL AND (p_fields IS NULL OR x.path = ANY (p_fields)) GROUP BY x.path) f
 $function$
 ;
 
@@ -1450,6 +1453,11 @@ AS $function$
   SELECT COALESCE(substring(p_into from '^urn:ckp:project[:/]([^/:]+)$'), substring(p_into from '^urn:ckp:([^/:]+)(?:/kernel/ck)?$'))
 $function$
 ;
+
+-- 0.6.4 — the adoptions of one kernel, and the answers to one question, without reading those of all others.
+CREATE INDEX IF NOT EXISTS instances_adoptions_idx ON ckp.instances (ckp._project_of(body->>'https://conceptkernel.org/ontology/v3.11/core#intoProject')) WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Adoption';
+CREATE INDEX IF NOT EXISTS instances_superseded_idx ON ckp.instances ((body->>'https://conceptkernel.org/ontology/v3.11/core#supersedes')) WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Supersession';
+CREATE INDEX IF NOT EXISTS instances_votes_idx ON ckp.instances ((body->>'https://conceptkernel.org/ontology/v3.11/core#about')) WHERE body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Vote';
 
 -- 0.6.1 — the adoptions that are in force for a kernel, in the order they were made. A record is
 -- replaced under either of its two names, the @id and urn:ckp:instance:<id>.
@@ -1647,10 +1655,16 @@ CREATE OR REPLACE FUNCTION ckp._redefining(p_graph bigint, p_law bigint)
  SET join_collapse_limit TO 8
  SET from_collapse_limit TO 8
 AS $function$
+  -- 0.6.4: what the law says itself goes first, that is nearly all of it. With the names looked up before, PostgreSQL
+  -- read the whole dictionary of a full door for it.
+  WITH q AS MATERIALIZED (
+    SELECT q.subject_id, q.predicate_id, q.object_id FROM pgrdf._pgrdf_quads q
+     WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
+       AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1) AND l.subject_id = q.subject_id AND l.predicate_id = q.predicate_id AND l.object_id = q.object_id))
   SELECT q.subject_id, q.predicate_id, q.object_id
-    FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
-   WHERE q.graph_id = COALESCE(p_graph, -1) AND NOT q.is_inferred
-     AND CASE
+    FROM q CROSS JOIN LATERAL (SELECT d.term_type, d.lexical_value FROM pgrdf._pgrdf_dictionary d WHERE d.id = q.subject_id OFFSET 0) s CROSS JOIN LATERAL (SELECT d.lexical_value FROM pgrdf._pgrdf_dictionary d WHERE d.id = q.predicate_id OFFSET 0) p
+         CROSS JOIN LATERAL (SELECT d.term_type, d.lexical_value FROM pgrdf._pgrdf_dictionary d WHERE d.id = q.object_id OFFSET 0) o
+   WHERE CASE
        WHEN s.term_type = 2 AND q.subject_id IN (SELECT l.subject_id FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1)) THEN true
        WHEN s.term_type = 1 AND s.lexical_value ~ '^http://www[.]w3[.]org/(ns/shacl|1999/02/22-rdf-syntax-ns|2000/01/rdf-schema|2002/07/owl)#.'
          THEN p.lexical_value NOT IN ('http://www.w3.org/2000/01/rdf-schema#label', 'http://www.w3.org/2000/01/rdf-schema#comment', 'http://www.w3.org/2000/01/rdf-schema#seeAlso', 'http://www.w3.org/2000/01/rdf-schema#isDefinedBy')
@@ -1663,7 +1677,6 @@ AS $function$
        WHEN p.lexical_value = 'http://www.w3.org/2002/07/owl#sameAs'
          THEN EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1) AND l.subject_id IN (q.subject_id, q.object_id))
        ELSE false END
-     AND NOT EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads l WHERE l.graph_id = COALESCE(p_law, -1) AND l.subject_id = q.subject_id AND l.predicate_id = q.predicate_id AND l.object_id = q.object_id)
 $function$
 ;
 
@@ -1706,8 +1719,11 @@ BEGIN
   END LOOP;
   -- What makes a rule is said, never concluded. With a property of its own a module could make two values the same,
   -- and then the one of the module stood in the lists of the law.
+  -- 0.6.4: asked only then. With `p_concluded AND …` in the question PostgreSQL had nothing left but false, no longer
+  -- knew which graph was meant, and opened all of them: 80 ms on a full door.
+  IF NOT p_concluded THEN RETURN; END IF;
   FOR r IN SELECT DISTINCT q.predicate_id AS id FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id
-            WHERE p_concluded AND q.graph_id = p_graph AND q.is_inferred
+            WHERE q.graph_id = COALESCE(p_graph, -1) AND q.is_inferred
               AND (p.lexical_value LIKE 'http://www.w3.org/ns/shacl#%' OR p.lexical_value IN ('http://www.w3.org/1999/02/22-rdf-syntax-ns#first', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#rest')) LOOP
     PERFORM ckp._keep_said(p_graph, r.id);
   END LOOP;
@@ -1869,7 +1885,7 @@ BEGIN
   IF FOUND THEN RETURN v_comp; END IF;
   v_core   := pgrdf.add_graph('urn:ckp:core');
   v_comp   := pgrdf.add_graph(v_self);
-  PERFORM pgrdf.clear_graph(v_comp);
+  PERFORM ckp._clear(v_comp);
   PERFORM pgrdf.copy_graph(v_core,   v_comp);
   IF v_kernel IS NOT NULL THEN PERFORM pgrdf.copy_graph(v_kernel, v_comp); END IF;
   -- A2: every graph a sealed unsuperseded Adoption names joins the surface.
@@ -2630,6 +2646,15 @@ END;
 $function$
 ;
 
+-- How often the rules of a kernel changed by agreement; 0 before the first time.
+CREATE OR REPLACE FUNCTION ckp._epoch_of(p_project text)
+ RETURNS int
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT COALESCE((SELECT e.epoch FROM ckp.kernel_epoch e WHERE e.kernel = p_project), 0) $function$
+;
+
 -- 0.4.61 — adoption.check: is any adopted module still what it was at first
 -- sight, and is the sealed pin verifiable at all? Answers a
 -- defect (a sourceDigest of 64 zeros composes) the
@@ -2721,13 +2746,16 @@ BEGIN
         THEN 'this ENGINE records loader-side digests (pgRDF#118), but THIS graph has no record — loaded before recording existed, or via an unrecorded path (staged/bulk/nquads, the pgRDF#120 coverage boundary). A re-load through the turtle funnel would record. The null is the row''s history, not the engine''s capability.'
         ELSE 'sourceDigest is a FILE-BYTE sha256; a graph cannot recompute file bytes, and this engine does not record loader-side digests (pgRDF#118 lands at 0.6.31). The substrate''s halves: the COPY pin detects in-store drift; the STRUCTURAL pin survives reload. Equal structural digests are evidence, not proof; unequal ARE proof of difference.' END);
   END LOOP;
-  RETURN jsonb_build_object('ok', true, 'kernel', v_proj,
+  -- 0.6.4: whoever is about to write an adoption needs the epoch, and what the module is here. Both cost a client a
+  -- whole surface.check and a dry run before. `available` is there for a module that is asked about and not adopted.
+  RETURN jsonb_build_object('ok', true, 'kernel', v_proj, 'epoch', ckp._epoch_of(v_proj),
     'modules', v_rows, 'drifted', v_drift,
     'completeness', jsonb_build_object(
       'verdict', CASE WHEN v_has_src THEN 'complete for recorded loads'
                       ELSE 'UNKNOWN — engine predates loader-side recording' END,
       'counters', ckp._engine_counters()),
-    'note', 'drifted:true means an adopted module''s graph no longer matches its first-composition pin — the module was swapped, edited or removed under an unsuperseded Adoption. null means nothing was there to compare. kernel.propose_change {op: adopt_module} agrees to the module as it is now, and re-pins.');
+    'note', 'drifted:true means an adopted module''s graph no longer matches its first-composition pin — the module was swapped, edited or removed under an unsuperseded Adoption. null means nothing was there to compare. kernel.propose_change {op: adopt_module} agrees to the module as it is now, and re-pins.')
+    || CASE WHEN p_payload ? 'adopts' AND v_rows = '[]' THEN jsonb_build_object('available', ckp._module_now(p_payload->>'adopts')) ELSE '{}' END;
 END;
 $function$
 ;
@@ -4142,7 +4170,7 @@ BEGIN
   v_rules := pgrdf.add_graph('urn:ckp:validate-scratch:'||pg_backend_pid()||CASE WHEN p_shapes = pgrdf.graph_id('urn:ckp:core') THEN ':law' ELSE ':rules' END);
   v_what  := concat_ws(' ', p_shapes, p_state, md5(array_to_string(v_nodes, ' ')));
   IF EXISTS (SELECT 1 FROM ckp.rules_loaded l WHERE l.graph_id = v_rules AND l.what = v_what) THEN RETURN v_rules; END IF;
-  PERFORM pgrdf.clear_graph(v_rules);
+  PERFORM ckp._clear(v_rules);
   -- The engine refuses rules that are about nothing at all, for they would let everything pass. These were
   -- read whole before, so the first line is about a type that nobody has.
   PERFORM pgrdf.parse_turtle(concat_ws(E'\n', '<urn:ckp:rules> a <http://www.w3.org/ns/shacl#NodeShape> ; <http://www.w3.org/ns/shacl#targetClass> <urn:ckp:rules:nobody> .', (
@@ -5088,7 +5116,7 @@ DECLARE
   r       record;
 BEGIN
   IF COALESCE(cardinality(p_ids), 0) = 0 THEN RETURN '{}'; END IF;
-  v_dt := ckp._datatypes(p_shapes);
+  v_dt := ckp._datatypes(p_shapes, NULL);
   FOR r IN SELECT i.id, i.body, i.body->>'type' AS kind, 'urn:ckp:try:'||x.n AS name FROM unnest(p_ids) WITH ORDINALITY x(id, n) JOIN ckp.instances i ON i.id = x.id ORDER BY x.n LOOP
     IF NOT v_above ? r.kind THEN
       v_above := v_above || jsonb_build_object(r.kind, CASE WHEN ckp._type_admitted(r.kind, p_project, p_shapes) THEN ckp._parent_closure_ttl(r.kind, '@', p_shapes) END);
@@ -5830,11 +5858,11 @@ DECLARE
   v_forbidden   jsonb;
 BEGIN
   v_scratch := pgrdf.add_graph(v_scratch_iri);
-  PERFORM pgrdf.clear_graph(v_scratch);
+  PERFORM ckp._clear(v_scratch);
   BEGIN
     PERFORM pgrdf.parse_turtle(p_ttl, v_scratch, 'urn:ckp:apply#');
   EXCEPTION WHEN OTHERS THEN
-    PERFORM pgrdf.clear_graph(v_scratch);
+    PERFORM ckp._clear(v_scratch);
     RETURN jsonb_build_object('ok', false, 'error', 'parse_error', 'sqlstate', '42601', 'detail', SQLERRM);
   END;
 
@@ -5856,7 +5884,7 @@ BEGIN
            && STR(?p) != "%ssharedRecords" ) }
   $q$, v_scratch_iri, C, C, C, C)) j;
   IF v_forbidden IS NOT NULL THEN
-    PERFORM pgrdf.clear_graph(v_scratch);
+    PERFORM ckp._clear(v_scratch);
     RETURN jsonb_build_object('ok', false, 'error', 'fence_violation', 'sqlstate', '42501', 'forbidden_predicates', v_forbidden);
   END IF;
 
@@ -5868,7 +5896,7 @@ BEGIN
                         AND k.subject_id = q.subject_id AND k.predicate_id = q.predicate_id AND k.object_id = q.object_id);
   PERFORM ckp._graph_apply(v_scratch, v_kernel);
   PERFORM pgrdf.materialize(v_kernel);
-  PERFORM pgrdf.clear_graph(v_scratch);
+  PERFORM ckp._clear(v_scratch);
   RETURN jsonb_build_object('ok', true, 'applied_quads', v_quads, 'kernel_graph', v_kernel);
 END;
 $function$
@@ -8033,7 +8061,7 @@ BEGIN
   WHEN 'authority.mine' THEN
     PERFORM ckp._note_chat(p_payload->>'threadName', p_payload->>'tool', p_payload->>'was');
     res := ckp.authority_of(NULL) || ckp._arrival_report(v_proj)
-           || jsonb_build_object('memory', ckp._memory(v_proj), 'proposals', ckp._proposals_waiting(v_proj), 'changedModules', ckp._changed_modules(v_proj)) || ckp._my_wave();
+           || jsonb_build_object('epoch', ckp._epoch_of(v_proj), 'memory', ckp._memory(v_proj), 'proposals', ckp._proposals_waiting(v_proj), 'changedModules', ckp._changed_modules(v_proj)) || ckp._my_wave();
 
   -- 0.4.51 — THE CHECKER SURFACE. Every one of these answered a question this
   -- kernel had to answer with a hand-written psql probe in PASS-30, which is a
@@ -9149,7 +9177,7 @@ BEGIN
   v_board_g     := pgrdf.add_graph(v_board_iri);
   v_scratch_iri := format('urn:ckp:%s/seal-scratch/%s', p_project, p_instance_id);
   v_scratch_g   := pgrdf.add_graph(v_scratch_iri);
-  PERFORM pgrdf.clear_graph(v_scratch_g);
+  PERFORM ckp._clear(v_scratch_g);
   PERFORM pgrdf.parse_turtle(v_ttl, v_scratch_g, 'urn:ckp:projection#');
 
   -- SHACL gate — against the COMPOSED SURFACE, the same law ckp.seal reads.
@@ -13668,9 +13696,11 @@ BEGIN
     v_says := v_says || ((v_proof->>'says')||' fails ckp:ProofShape');
   END LOOP;
 
-  IF NOT ckp.validate(array_to_string(v_ops, E'\n'), v_core) THEN
+  -- 0.6.4: these texts name every type they have, and no rule about types, so nothing follows from them that
+  -- would have to be concluded before.
+  IF NOT (ckp.validate_report(array_to_string(v_ops, E'\n'), v_core)->>'conforms')::boolean THEN
     FOR i IN 1..cardinality(v_ops) LOOP
-      IF NOT ckp.validate(v_ops[i], v_core) THEN
+      IF NOT (ckp.validate_report(v_ops[i], v_core)->>'conforms')::boolean THEN
         RAISE EXCEPTION 'ckp.seal: % (core governance)', v_says[i];
       END IF;
     END LOOP;
@@ -13808,11 +13838,11 @@ BEGIN
   -- 1. STAGE — parse the caller's TTL via the engine into a scratch graph. Never concatenated
   --    into SQL; a malformed payload fails in the parser, not in our code.
   v_scratch := pgrdf.add_graph(v_iri);   -- get-or-create BY IRI (stable id; no fixed-id collision)
-  PERFORM pgrdf.clear_graph(v_scratch);
+  PERFORM ckp._clear(v_scratch);
   BEGIN
     v_quads := pgrdf.parse_turtle(p_ttl, v_scratch, 'urn:ckp:stage#');
   EXCEPTION WHEN OTHERS THEN
-    PERFORM pgrdf.clear_graph(v_scratch);
+    PERFORM ckp._clear(v_scratch);
     RETURN jsonb_build_object('ok', false, 'error', 'parse_error', 'sqlstate', '42601', 'detail', SQLERRM);
   END;
 
@@ -13828,7 +13858,7 @@ BEGIN
            && !STRSTARTS(STR(?p), "http://www.w3.org/ns/shacl#") ) }
   $q$, v_iri)) j;
 
-  PERFORM pgrdf.clear_graph(v_scratch);
+  PERFORM ckp._clear(v_scratch);
 
   IF v_forbidden IS NOT NULL THEN
     RETURN jsonb_build_object('ok', false, 'error', 'fence_violation', 'sqlstate', '42501',
@@ -14070,26 +14100,15 @@ AS $function$
 $function$
 ;
 
-CREATE OR REPLACE FUNCTION ckp.validate(ttl text, shapes_graph_id integer)
- RETURNS boolean
+-- Drops what connections that are gone left behind.
+CREATE OR REPLACE FUNCTION ckp._reap()
+ RETURNS void
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
- SET pgrdf.auto_analyze TO 'off'
+ SET plan_cache_mode TO 'force_custom_plan'
 AS $function$
 DECLARE
-  -- The scratch graph is allocated BY IRI, never computed as
-  -- 1000000000 + pg_backend_pid(). That arithmetic lands inside the very band
-  -- pgrdf allocates data graphs from: on the bench 59 live graphs sat at
-  -- offsets 112..1637 -- ordinary container pids -- with the core ontology
-  -- itself at 1000000221. A backend that drew a colliding pid aimed
-  -- clear_graph at real data, and every seal in that session refused with a
-  -- shape error that had nothing to do with the payload. Only pgrdf's
-  -- "bound to a different IRI" check stood between this and deleting core.
-  -- add_graph(iri) is idempotent and returns the id, so the scratch stays
-  -- one-per-backend and can never alias a data graph.
-  scratch_id BIGINT := pgrdf.add_graph('urn:ckp:validate-scratch:'||pg_backend_pid());
-  report jsonb;
   reaped int := 0;
   dead_ids bigint[];
   one_id bigint;
@@ -14124,7 +14143,7 @@ BEGIN
   --
   -- Three conditions, all required, because a scratch graph belonging to a LIVE
   -- backend is in use by definition and dropping it would break that session:
-  --   named validate-scratch  ·  EMPTY  ·  its pid is not an active backend.
+  --   named as one  ·  EMPTY  ·  its pid is not an active backend.
   -- ⚠ TWO PHASES, AND THE SECOND ONE IS WHY. The first draft did the SELECT and
   -- the DROP in one statement, and PostgreSQL refused every time:
   --   cannot DROP TABLE "_pgrdf_quads_gNNN" because it is being used by active
@@ -14141,17 +14160,17 @@ BEGIN
   --
   -- 0.6.0: by name first, and whether one is empty is asked for that one alone. In a single
   -- query the planner asked it of every graph of the door, 34 ms for each record on a full one.
+  -- 0.6.4: all names a connection keeps something under, and the rules it had loaded to check against, which
+  -- are only a copy.
   IF to_regprocedure('pgrdf.drop_graph(bigint,boolean)') IS NOT NULL THEN
     SELECT COALESCE(array_agg(g.graph_id), ARRAY[]::bigint[]) INTO dead_ids
-      FROM pgrdf._pgrdf_graphs g
-     WHERE g.iri ~ '^urn:ckp:validate-scratch:[0-9]+(:law|:rules)?$'
-       AND split_part(g.iri, ':', 4)::int <> pg_backend_pid()
-       AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.pid = split_part(g.iri, ':', 4)::int);
+      FROM (SELECT x.graph_id, substring(x.iri from '^urn:ckp:(?:validate-scratch|vreport-scratch|validate|apply):([0-9]{1,9})(?::law|:rules)?$')::int AS pid FROM pgrdf._pgrdf_graphs x WHERE x.iri LIKE 'urn:ckp:%') g
+     WHERE g.pid <> pg_backend_pid()
+       AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.pid = g.pid);
 
     FOREACH one_id IN ARRAY dead_ids LOOP
       EXIT WHEN reaped >= 25;
       BEGIN
-        -- 0.6.4: rules that were loaded to check against are only a copy, and go with their connection
         DELETE FROM ckp.rules_loaded WHERE graph_id = one_id;
         CONTINUE WHEN NOT FOUND AND EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = one_id);
         PERFORM pgrdf.drop_graph(one_id, true);
@@ -14164,16 +14183,81 @@ BEGIN
       END;
     END LOOP;
   END IF;
+END;
+$function$
+;
+
+-- 0.6.4 — a graph is cleared only when something is in it. Clearing an empty one takes the engine as long, and
+-- it writes that down each time.
+CREATE OR REPLACE FUNCTION ckp._clear(p_graph bigint)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = COALESCE(p_graph, -1)) THEN PERFORM pgrdf.clear_graph(p_graph); END IF;
+END;
+$function$
+;
+
+-- The report about a text. One place of this connection for all of them, emptied again afterwards; a new
+-- connection first drops what others left.
+CREATE OR REPLACE FUNCTION ckp._judge(p_ttl text, p_shapes integer, p_base text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET pgrdf.auto_analyze TO 'off'
+AS $function$
+DECLARE
+  -- The scratch graph is allocated BY IRI, never computed as
+  -- 1000000000 + pg_backend_pid(). That arithmetic lands inside the very band
+  -- pgrdf allocates data graphs from: on the bench 59 live graphs sat at
+  -- offsets 112..1637 -- ordinary container pids -- with the core ontology
+  -- itself at 1000000221. A backend that drew a colliding pid aimed
+  -- clear_graph at real data, and every seal in that session refused with a
+  -- shape error that had nothing to do with the payload. Only pgrdf's
+  -- "bound to a different IRI" check stood between this and deleting core.
+  -- add_graph(iri) is idempotent and returns the id, so the scratch stays
+  -- one-per-backend and can never alias a data graph.
+  v_iri    text := 'urn:ckp:validate-scratch:'||pg_backend_pid();
+  v_graph  bigint := pgrdf.graph_id(v_iri);
+  v_report jsonb;
+BEGIN
+  IF v_graph IS NULL THEN PERFORM ckp._reap(); v_graph := pgrdf.add_graph(v_iri); END IF;
+  PERFORM ckp._clear(v_graph);
+  PERFORM pgrdf.parse_turtle(p_ttl, v_graph, p_base);
+  v_report := ckp._validate(v_graph::int, p_shapes);
+  PERFORM ckp._clear(v_graph);
+  RETURN v_report;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.validate(ttl text, shapes_graph_id integer)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET pgrdf.auto_analyze TO 'off'
+AS $function$
+DECLARE
+  scratch_id BIGINT := pgrdf.add_graph('urn:ckp:validate-scratch:'||pg_backend_pid());   -- by its name, see ckp._judge
+  report jsonb;
+BEGIN
+  PERFORM ckp._reap();
   -- Bench-proven form (2026-08-08): the graph
   -- is materialized BEFORE validation. pgrdf.validate does not entail and
   -- entailment is per-graph, so without this the candidate's rdf:type closure
   -- is invisible to targetClass resolution and a malformed entry can conform
   -- vacuously — the PASS-10/PASS-17 failure shape, at the innermost gate.
-  PERFORM pgrdf.clear_graph(scratch_id);
+  PERFORM ckp._clear(scratch_id);
   PERFORM pgrdf.parse_turtle(ttl, scratch_id, 'urn:ckp:scratch#');
   PERFORM pgrdf.materialize(scratch_id);
   report := ckp._validate(scratch_id::int, shapes_graph_id);
-  PERFORM pgrdf.clear_graph(scratch_id);
+  PERFORM ckp._clear(scratch_id);
   RETURN COALESCE((report->>'conforms')::boolean, false);
 END;
 $function$
@@ -14280,12 +14364,12 @@ BEGIN
         || ckp._parent_closure_ttl(v_type, v_subj, v_comp)
         || ckp._stamps_to_ttl(v_subj, ckp._derived_stamps(v_subj, v_type, v_proj,
              NULLIF(trim(COALESCE(current_setting('ckp.requester', true), '')), ''), v_comp));
-  v_scratch := pgrdf.add_graph('urn:ckp:validate:'||pg_backend_pid());
-  PERFORM pgrdf.clear_graph(v_scratch);
+  v_scratch := pgrdf.add_graph('urn:ckp:validate-scratch:'||pg_backend_pid());
+  PERFORM ckp._clear(v_scratch);
   BEGIN
     PERFORM pgrdf.parse_turtle(v_ttl, v_scratch, 'urn:ckp:validate#');
   EXCEPTION WHEN OTHERS THEN
-    PERFORM pgrdf.clear_graph(v_scratch);
+    PERFORM ckp._clear(v_scratch);
     RETURN jsonb_build_object('ok', false, 'error', 'project_error', 'sqlstate', '42704', 'detail', SQLERRM);
   END;
 
@@ -14298,7 +14382,7 @@ BEGIN
   -- "validate PREDICTS seal" (pgCK#27) was a slogan on all three axes -- shapes
   -- graph, property map, serializer overload. All three now match seal.
   v_report := ckp._validate(v_scratch::int, v_comp);
-  PERFORM pgrdf.clear_graph(v_scratch);
+  PERFORM ckp._clear(v_scratch);
 
   -- 0.4.72 — SEVERITY PARITY (validate ⟺ seal, fourth axis). The seal now
   -- refuses on Violations only and surfaces Warnings; a dry-run that reported
@@ -14350,15 +14434,8 @@ CREATE OR REPLACE FUNCTION ckp.validate_report(p_ttl text, p_shapes_graph intege
  SET pgrdf.auto_analyze TO 'off'
 AS $function$
 DECLARE
-  v_iri     text := 'urn:ckp:vreport-scratch:'||pg_backend_pid();
-  v_scratch integer;
-  v_report  jsonb;
+  v_report  jsonb := ckp._judge(p_ttl, p_shapes_graph, 'urn:ckp:vreport#');   -- Ring-1: full sh:ValidationReport
 BEGIN
-  v_scratch := pgrdf.add_graph(v_iri);   -- get-or-create BY IRI (the stage_ttl fix, applied here)
-  PERFORM pgrdf.clear_graph(v_scratch);
-  PERFORM pgrdf.parse_turtle(p_ttl, v_scratch, 'urn:ckp:vreport#');
-  v_report := ckp._validate(v_scratch, p_shapes_graph);   -- Ring-1: full sh:ValidationReport
-  PERFORM pgrdf.clear_graph(v_scratch);
   RETURN jsonb_build_object(
     'conforms',   COALESCE((v_report->>'conforms')::boolean, false),
     'violations', COALESCE(v_report->'results', '[]'::jsonb));

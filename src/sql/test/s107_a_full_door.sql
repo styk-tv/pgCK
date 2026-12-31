@@ -82,11 +82,14 @@ CALL pg_temp.count_opened('what is not here', $q$jsonb_build_object('card', ckp.
 -- 0.6.3: what a change does is read from the rules, before and after it
 CALL pg_temp.count_opened('what a change does', $q$jsonb_build_object('book', ckp._book(NULL), 'here', ckp._book(pgrdf.graph_id('urn:ckp:s107-one/shapes/composed')), 'speaks', ckp._speaks_of(NULL, ARRAY['urn:ckp:core', 'urn:s107:none']),
   'below', ckp._and_below(ARRAY['urn:s107:A'], NULL), 'called', ckp._called('urn:s107:A', NULL), 'states', ckp._state_map('urn:s107:A', NULL), 'closed', ckp._own_closed('urn:s107:A', NULL), 'said', ckp._said_in(NULL),
-  'types', ckp._datatypes(NULL), 'gone', ckp._gone_modules('s107-one'), 'weak', ckp._weakens_law('urn:s107:none'), 'weak2', ckp._weakens_law('urn:ckp:module:s107'), 'cards', ckp._type_cards(ARRAY['urn:s107:A'], NULL), 'two', ckp._two_paths('urn:ckp:module:s107', 's107-one', 'urn:s107:none'), 'ahead', ckp._speaks_ahead('urn:ckp:module:s107', 's107-one'), 'used', ckp._used_by('s107-one', ARRAY['urn:s107:A']))$q$);
+  'types', ckp._datatypes(NULL, NULL), 'types2', ckp._datatypes(NULL, ARRAY['urn:s107:x']), 'types3', ckp._datatypes(pgrdf.graph_id('urn:ckp:s107-one/shapes/composed')::int, ARRAY['https://conceptkernel.org/ontology/v3.11/core#about']), 'gone', ckp._gone_modules('s107-one'), 'weak', ckp._weakens_law('urn:s107:none'), 'weak2', ckp._weakens_law('urn:ckp:module:s107'), 'cards', ckp._type_cards(ARRAY['urn:s107:A'], NULL), 'two', ckp._two_paths('urn:ckp:module:s107', 's107-one', 'urn:s107:none'), 'ahead', ckp._speaks_ahead('urn:ckp:module:s107', 's107-one'), 'used', ckp._used_by('s107-one', ARRAY['urn:s107:A']))$q$);
 RESET plan_cache_mode;
 
 -- Calls that judge a record go through pgrdf.validate.
 SELECT pgrdf.graph_id('urn:s107:g1') AS g1, pgrdf.graph_id('urn:s107:g2') AS g2 \gset
+-- 0.6.4: which rules are about it, asked in every check, and what goes before it
+CALL pg_temp.count_opened('the rules about it', $q$jsonb_build_object('read', ckp._sort_rules(pgrdf.graph_id('urn:ckp:core'), 's107'), 'for', ckp._rules_for(pgrdf.graph_id('urn:s107:g3'), pgrdf.graph_id('urn:ckp:core'), 's107'),
+  'none', ckp._rules_for(NULL, pgrdf.graph_id('urn:ckp:core'), 's107'), 'clear', ckp._clear(NULL), 'law', ckp._law_stays_on(pgrdf.graph_id('urn:s107:g3'), pgrdf.graph_id('urn:ckp:core'), NULL, false), 'law2', ckp._law_stays_on(pgrdf.graph_id('urn:s107:g3'), pgrdf.graph_id('urn:ckp:core'), NULL, true), 'clear2', ckp._clear(pgrdf.graph_id('urn:ckp:validate-scratch:'||pg_backend_pid()||':law')), 'mine', ckp._adoptions('s107-one'), 'said', (SELECT count(*) FROM ckp._said('ckp://Proposal#none')))$q$, true);
 CALL pg_temp.count_opened('pgrdf.validate',    format('pgrdf.validate(%s, %s, strict => false)', :g1, :g2));
 CALL pg_temp.count_opened('decision.record',   $q$ckp._dispatch_safe('decision.record', '{"topic":"t@n","decision":"d","reason":"r"}')$q$, true);
 CALL pg_temp.count_opened('instance.validate', $q$ckp._dispatch_safe('instance.validate', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}')$q$, true);
