@@ -63,10 +63,24 @@ DECLARE res jsonb;
 BEGIN
   INSERT INTO ckp.grants(grantee, permission) VALUES ('alice','snapshot') ON CONFLICT DO NOTHING;
   SET LOCAL ROLE ck_participant;
-  res := ckp.dispatch('instance.snapshot', '{"requester":"alice"}'::jsonb);
+  PERFORM set_config('ckp.requester', 'alice', true);
+  res := ckp.dispatch('instance.snapshot', '{}'::jsonb);
   RESET ROLE;
   IF (res->>'ok') IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's31 FAIL: granted snapshot not ok: %', res; END IF;
   IF (res->>'count')::int < 1 THEN RAISE EXCEPTION 's31 FAIL: snapshot empty: %', res; END IF;
+END $$;
+
+-- (d2) 0.6.4: whose permission it is, is said by the login and never by the message.
+DO $$
+DECLARE res jsonb; who text;
+BEGIN
+  SET LOCAL ROLE ck_participant;
+  FOREACH who IN ARRAY ARRAY['mallory', ''] LOOP
+    PERFORM set_config('ckp.requester', who, true);
+    res := ckp.dispatch('instance.snapshot', '{"requester":"alice"}'::jsonb);
+    IF res->>'error' IS DISTINCT FROM 'snapshot_not_granted' OR res ? 'instances' THEN RAISE EXCEPTION 's31 FAIL: % takes a snapshot by naming alice: %', who, left(res::text, 200); END IF;
+  END LOOP;
+  RESET ROLE;
 END $$;
 
 -- (e) the legacy snapshot.board still works (alias window — no grant required).

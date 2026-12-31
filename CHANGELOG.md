@@ -22,6 +22,8 @@ All notable changes to `pgCK` are logged here.
   {adopts}` says of a module that is here and not adopted what it is: `available: {sourceDigest, structuralDigest}`. Whoever
   writes an adoption needed `surface.check` and a dry run for these.
 - What a connection to the database leaves behind when it ends is removed by the next one, whatever it was used for.
+- `instance.snapshot` and `instance.provenance` are answered before the writes that others have waiting, like everything else
+  that only looks. A page that began with a snapshot waited behind all of them.
 
 **What a change does, more of it**
 
@@ -32,6 +34,12 @@ All notable changes to `pgCK` are logged here.
   these, or whoever agrees does not see the limit.
 - When an adopted module is adopted once more in a newer form, its new types are marked with `comes` and stand last, as with
   one that is adopted for the first time.
+
+**Who may take a full copy**
+
+- `instance.snapshot` goes by the login that asks. It took the name from the message, so a caller who knew a name with the
+  `snapshot` permission got what that permission gives: the id and the type of every record. No door has such a permission unless
+  its operator gave it. Whoever has it no longer needs to name themselves.
 
 ## 0.6.3 — 2026-12-31
 

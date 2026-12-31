@@ -1682,6 +1682,21 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp._only_looks(p_verb text)
+ RETURNS boolean
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT COALESCE(p_verb = ANY (ARRAY[
+    'adoption.check', 'affordances', 'authority.mine', 'concept.match', 'decision.recall', 'fleet.adoptions', 'instance.explain', 'instance.get',
+    'instance.provenance', 'instance.query', 'instance.reach', 'instance.snapshot', 'instance.verify', 'instances.count', 'instances.last',
+    'instances.list', 'kernels.list', 'project.resolve', 'proposal.recall', 'provenance', 'snapshot.board',
+    'surface.check', 'surface.declared', 'surface.explain', 'surface.grounding', 'surface.refusals',
+    'surface.typecheck', 'surface.unshaped', 'wave.signals', 'wave.status']), false);
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.project_links(p_project text, p_instance_id text, p_body jsonb)
  RETURNS integer
  LANGUAGE plpgsql
@@ -2572,6 +2587,27 @@ BEGIN
   END IF;
 
   RETURN v_entry->>'sha';
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.snapshot(p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE v_req text := NULLIF(current_setting('ckp.requester', true), ''); v_rows jsonb;
+BEGIN
+  -- F-E: a bulk replay requires an explicit grant on the requester. 0.6.4: who that is, the login says. A name
+  -- in the message was believed before.
+  IF v_req IS NULL OR NOT ckp.has_grant(v_req, 'snapshot') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'snapshot_not_granted', 'sqlstate', '42501', 'requester', v_req);
+  END IF;
+  SELECT jsonb_agg(jsonb_build_object('id', id, 'type', body->>'type') ORDER BY id) INTO v_rows FROM ckp.instances;
+  RETURN jsonb_build_object('ok', true, 'requester', v_req,
+                            'count', COALESCE(jsonb_array_length(v_rows), 0),
+                            'instances', COALESCE(v_rows, '[]'::jsonb));
 END;
 $function$
 ;

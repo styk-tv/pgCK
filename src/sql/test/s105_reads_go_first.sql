@@ -27,6 +27,7 @@ BEGIN
     'https://conceptkernel.org/ontology/v3.11/core#intoEpoch', 0));
   IF NOT (r->>'ok')::boolean THEN RAISE EXCEPTION 's105 FAIL (adoption): %', r; END IF;
 END $$;
+INSERT INTO ckp.grants VALUES ('local-kay-s105-one', 'snapshot') ON CONFLICT DO NOTHING;
 -- The exception: every chat begins with authority.mine, and it notes when the chat was last seen.
 SELECT pg_stat_force_next_flush() \g /dev/null
 DO $$
@@ -77,8 +78,10 @@ BEGIN
     ('fleet.adoptions',   '{}'),
     ('instance.explain',  jsonb_build_object('id', v_id)),
     ('instance.get',      jsonb_build_object('id', v_id)),
+    ('instance.provenance', jsonb_build_object('id', v_id)),
     ('instance.query',    jsonb_build_object('type', C||'Decision')),
     ('instance.reach',    jsonb_build_object('from', 'urn:ckp:s105-one/kernel', 'via', C||'inProject')),
+    ('instance.snapshot', '{}'),
     ('instance.verify',   jsonb_build_object('id', v_id)),
     ('instances.count',   '{}'),
     ('instances.last',    '{}'),

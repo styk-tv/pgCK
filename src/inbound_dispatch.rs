@@ -58,6 +58,8 @@ const MAX_QUEUE: usize = 1000;
 /// anybody a wrong answer.
 /// `authority.mine` notes when the chat was last seen and is here all the same, because every
 /// chat begins with it. The database has the same list in `ckp._only_looks`.
+/// `instance.validate` and `integrity.check` are not here: the first loads the record into the
+/// store to have it checked, the second may join the rules of a kernel anew.
 const READS: &[&str] = &[
     "adoption.check",
     "affordances",
@@ -67,8 +69,10 @@ const READS: &[&str] = &[
     "fleet.adoptions",
     "instance.explain",
     "instance.get",
+    "instance.provenance",
     "instance.query",
     "instance.reach",
+    "instance.snapshot",
     "instance.verify",
     "instances.count",
     "instances.last",
