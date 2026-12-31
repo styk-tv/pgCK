@@ -3,6 +3,14 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.6.4 — in progress
+
+**A door that is full, or that several chats write to at once, stays quick**
+
+- A record is checked against the rules that can be about it, and no longer against every rule of the kernel. The findings are
+  the same. What a rule is about, a type or whoever has a property, is sorted once for each state of the rules, and that first
+  check reads all of them: a rule that can't be read still stops every check, whatever it is about.
+
 ## 0.6.3 — 2026-12-31
 
 **Whoever has to agree to a change sees what it does**

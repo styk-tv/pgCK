@@ -120,6 +120,7 @@ SUITE=(
   s112_a_module_that_was_updated.sql
   s113_a_module_by_agreement.sql
   s114_what_a_change_does.sql
+  s115_only_the_rules_about_it.sql
 )
 
 fail() { echo "s4 FAIL: $*" >&2; exit 1; }

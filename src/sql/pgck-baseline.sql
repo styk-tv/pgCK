@@ -347,6 +347,21 @@ CREATE TABLE IF NOT EXISTS ckp.composed (
   project text PRIMARY KEY,
   made_of text NOT NULL
 );
+-- 0.6.4 — the rules of a graph, by what they are about: which of its nodes belong to the rules for a type,
+-- for whoever has a property, or for whoever is named with it. `state` is what the graph said then.
+CREATE TABLE IF NOT EXISTS ckp.rule_parts (
+  graph_id bigint NOT NULL,
+  state    text NOT NULL,
+  about    text NOT NULL,
+  term     bigint NOT NULL,
+  nodes    bigint[] NOT NULL,
+  PRIMARY KEY (graph_id, about, term)
+);
+-- 0.6.4 — which of them a connection has loaded to check against.
+CREATE TABLE IF NOT EXISTS ckp.rules_loaded (
+  graph_id bigint PRIMARY KEY,
+  what     text NOT NULL
+);
 -- 0.6.3 — what a change was shown to do, for whoever has to agree to it.
 CREATE TABLE IF NOT EXISTS ckp.shown (
   proposal text PRIMARY KEY,
@@ -4037,14 +4052,136 @@ END;
 $function$
 ;
 
+-- A term as N-Triples writes it. A thing without a name keeps the one the store gave it.
+CREATE OR REPLACE FUNCTION ckp._nt(p_term smallint, p_value text, p_datatype text, p_language text)
+ RETURNS text
+ LANGUAGE sql
+ IMMUTABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE p_term WHEN 1 THEN '<'||p_value||'>' WHEN 2 THEN '_:'||p_value
+              ELSE ckp._ttl_string(p_value)||CASE WHEN p_language IS NOT NULL THEN '@'||p_language WHEN p_datatype IS NOT NULL THEN '^^<'||p_datatype||'>' ELSE '' END END
+$function$
+;
+
+-- 0.6.4 — EACH RECORD IS CHECKED AGAINST THE RULES THAT CAN BE ABOUT IT. The engine reads and compiles every
+-- rule of the graph for each check, some 2,000 statements, and hardly any of them is about the record in hand.
+-- A rule says what it is about: a type, whoever has a property, whoever is named with one. Here that is
+-- sorted once for each state of the graph, with everything the rule leads to.
+CREATE OR REPLACE FUNCTION ckp._sort_rules(p_shapes bigint, p_state text)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE
+  v_sh bigint[]; v_type bigint[]; v_subject bigint[]; v_object bigint[]; v_always bigint[]; v_leads bigint[];
+  v_whole boolean;
+BEGIN
+  DELETE FROM ckp.rule_parts WHERE graph_id = p_shapes;
+  SELECT COALESCE(array_agg(x.id) FILTER (WHERE x.sh), '{}'),
+         COALESCE(array_agg(x.id) FILTER (WHERE x.sh AND x.n = 'targetClass'), '{}'),
+         COALESCE(array_agg(x.id) FILTER (WHERE x.sh AND x.n = 'targetSubjectsOf'), '{}'),
+         COALESCE(array_agg(x.id) FILTER (WHERE x.sh AND x.n = 'targetObjectsOf'), '{}'),
+         -- a single thing, a question, or a way of saying it that is not known here
+         COALESCE(array_agg(x.id) FILTER (WHERE x.sh AND x.n LIKE 'target%' AND x.n NOT IN ('targetClass', 'targetSubjectsOf', 'targetObjectsOf')), '{}'),
+         -- the others name a type, a property or a value, and no further rule
+         COALESCE(array_agg(x.id) FILTER (WHERE x.n IN ('http://www.w3.org/1999/02/22-rdf-syntax-ns#first', 'http://www.w3.org/1999/02/22-rdf-syntax-ns#rest')
+           OR x.sh AND x.n NOT IN ('targetClass', 'targetSubjectsOf', 'targetObjectsOf', 'targetNode', 'path', 'class', 'datatype', 'nodeKind', 'severity', 'equals', 'disjoint', 'lessThan', 'lessThanOrEquals')), '{}'),
+         -- what one rule says here depends on others beside it: then all of them are read, as before
+         COALESCE(bool_or(x.sh AND x.n IN ('qualifiedValueShapesDisjoint', 'parameter', 'validator', 'nodeValidator', 'propertyValidator', 'entailment')), true)
+    INTO v_sh, v_type, v_subject, v_object, v_always, v_leads, v_whole
+    FROM (SELECT p.id, starts_with(d.lexical_value, 'http://www.w3.org/ns/shacl#') AS sh, regexp_replace(d.lexical_value, '^http://www\.w3\.org/ns/shacl#', '') AS n
+            FROM (SELECT DISTINCT q.predicate_id AS id FROM pgrdf._pgrdf_quads q WHERE q.graph_id = p_shapes) p JOIN pgrdf._pgrdf_dictionary d ON d.id = p.id) x;
+  IF NOT v_whole THEN
+    INSERT INTO ckp.rule_parts (graph_id, state, about, term, nodes)
+    WITH RECURSIVE said AS MATERIALIZED (
+      SELECT q.subject_id AS s, q.predicate_id AS p, q.object_id AS o, d.term_type AS kind FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary d ON d.id = q.object_id WHERE q.graph_id = p_shapes),
+    starts(about, term, node) AS (
+      SELECT 'type', o, s FROM said WHERE p = ANY (v_type)
+      UNION SELECT 'type', s, s FROM said WHERE p = ANY (v_sh)          -- a rule that is a type itself is about whatever is of it
+      UNION SELECT 'subject', o, s FROM said WHERE p = ANY (v_subject)
+      UNION SELECT 'object', o, s FROM said WHERE p = ANY (v_object)
+      UNION SELECT 'always', 0, s FROM said WHERE p = ANY (v_always)),
+    leads AS MATERIALIZED (SELECT DISTINCT s, o FROM said WHERE kind = 2 OR (kind = 1 AND p = ANY (v_leads))),
+    reach(start, node) AS (
+      SELECT node, node FROM starts UNION SELECT r.start, l.o FROM reach r JOIN leads l ON l.s = r.node)
+    SELECT p_shapes, p_state, s.about, s.term, array_agg(DISTINCT r.node) FROM starts s JOIN reach r ON r.start = s.node GROUP BY s.about, s.term;
+    IF FOUND THEN RETURN; END IF;
+  END IF;
+  INSERT INTO ckp.rule_parts (graph_id, state, about, term, nodes) VALUES (p_shapes, p_state, 'whole', 0, '{}');
+END;
+$function$
+;
+
+-- The graph to check this one against: the rules that can be about something in it, in a place of this
+-- connection. Where they can't be taken apart, the rules as they are.
+CREATE OR REPLACE FUNCTION ckp._rules_for(p_data bigint, p_shapes bigint, p_state text)
+ RETURNS bigint
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET plan_cache_mode TO 'force_custom_plan'
+AS $function$
+DECLARE
+  v_is     bigint[] := ARRAY(SELECT d.id FROM pgrdf._pgrdf_dictionary d WHERE d.lexical_value IN ('http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'http://www.w3.org/2000/01/rdf-schema#subClassOf') AND d.term_type = 1);
+  v_types  bigint[];
+  v_props  bigint[];
+  v_nodes  bigint[];
+  v_rules  bigint;
+  v_what   text;
+BEGIN
+  IF EXISTS (SELECT 1 FROM ckp.rule_parts r WHERE r.graph_id = p_shapes AND r.about = 'whole') THEN RETURN p_shapes; END IF;
+  SELECT array_agg(DISTINCT q.object_id) FILTER (WHERE q.predicate_id = ANY (v_is)), array_agg(DISTINCT q.predicate_id) INTO v_types, v_props
+    FROM pgrdf._pgrdf_quads q WHERE q.graph_id = COALESCE(p_data, -1);
+  SELECT COALESCE(array_agg(DISTINCT n ORDER BY n), '{}') INTO v_nodes FROM ckp.rule_parts r CROSS JOIN LATERAL unnest(r.nodes) n
+   WHERE r.graph_id = p_shapes AND r.state = p_state
+     AND (r.about = 'type' AND r.term = ANY (v_types) OR r.about IN ('subject', 'object') AND r.term = ANY (v_props) OR r.about = 'always');
+  -- The law judges what the door writes itself, the same few types with every record: they stay loaded.
+  v_rules := pgrdf.add_graph('urn:ckp:validate-scratch:'||pg_backend_pid()||CASE WHEN p_shapes = pgrdf.graph_id('urn:ckp:core') THEN ':law' ELSE ':rules' END);
+  v_what  := concat_ws(' ', p_shapes, p_state, md5(array_to_string(v_nodes, ' ')));
+  IF EXISTS (SELECT 1 FROM ckp.rules_loaded l WHERE l.graph_id = v_rules AND l.what = v_what) THEN RETURN v_rules; END IF;
+  PERFORM pgrdf.clear_graph(v_rules);
+  -- The engine refuses rules that are about nothing at all, for they would let everything pass. These were
+  -- read whole before, so the first line is about a type that nobody has.
+  PERFORM pgrdf.parse_turtle(concat_ws(E'\n', '<urn:ckp:rules> a <http://www.w3.org/ns/shacl#NodeShape> ; <http://www.w3.org/ns/shacl#targetClass> <urn:ckp:rules:nobody> .', (
+    SELECT string_agg(concat_ws(' ', ckp._nt(s.term_type, s.lexical_value, NULL, NULL), ckp._nt(p.term_type, p.lexical_value, NULL, NULL), ckp._nt(o.term_type, o.lexical_value, t.lexical_value, o.language_tag), '.'), E'\n')
+      FROM pgrdf._pgrdf_quads q JOIN pgrdf._pgrdf_dictionary s ON s.id = q.subject_id JOIN pgrdf._pgrdf_dictionary p ON p.id = q.predicate_id JOIN pgrdf._pgrdf_dictionary o ON o.id = q.object_id
+      LEFT JOIN pgrdf._pgrdf_dictionary t ON t.id = o.datatype_iri_id
+     WHERE q.graph_id = p_shapes AND q.subject_id = ANY (v_nodes))), v_rules);
+  INSERT INTO ckp.rules_loaded AS l (graph_id, what) VALUES (v_rules, v_what) ON CONFLICT (graph_id) DO UPDATE SET what = EXCLUDED.what;
+  RETURN v_rules;
+END;
+$function$
+;
+
+-- The one place where something is checked against rules.
 CREATE OR REPLACE FUNCTION ckp._validate(p_data_graph integer, p_shapes_graph integer)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET pgrdf.auto_analyze TO 'off'
 AS $function$
+DECLARE
+  v_iri    text := (SELECT g.iri FROM pgrdf._pgrdf_graphs g WHERE g.graph_id = p_shapes_graph);
+  v_state  text;
+  v_rules  bigint;
+  v_report jsonb;
 BEGIN
-  RETURN pgrdf.validate(p_data_graph, p_shapes_graph);
+  IF v_iri IS NULL THEN RETURN pgrdf.validate(p_data_graph, p_shapes_graph); END IF;
+  v_state := md5(ckp._graph_marks(ARRAY[v_iri]));
+  -- 0.6.4: a rule that can't be read anywhere in the graph has to stop every check, not only those about its
+  -- type. So the first check against each new state reads all of them, and only what was read whole is sorted.
+  IF NOT EXISTS (SELECT 1 FROM ckp.rule_parts r WHERE r.graph_id = p_shapes_graph AND r.state = v_state) THEN
+    v_report := pgrdf.validate(p_data_graph, p_shapes_graph);
+    PERFORM ckp._sort_rules(p_shapes_graph, v_state);
+    RETURN v_report;
+  END IF;
+  v_rules  := ckp._rules_for(p_data_graph, p_shapes_graph, v_state);
+  v_report := pgrdf.validate(p_data_graph, v_rules);
+  RETURN v_report || jsonb_build_object('shapes_graph_id', p_shapes_graph);
 END;
 $function$
 ;
@@ -9027,7 +9164,7 @@ BEGIN
   -- board/shape/Task, measured). The projection namespace mismatch is
   -- tests/v312-tdd case 16's RED and the next train's fix; changing projection
   -- semantics mid-release would break what bundles rely on.
-  v_validation := pgrdf.validate(v_scratch_g, ckp._composed_shapes(p_project));
+  v_validation := ckp._validate(v_scratch_g::int, ckp._composed_shapes(p_project));
 
   IF NOT (v_validation->>'conforms')::boolean THEN
     v_results := v_validation->'results';
@@ -14007,14 +14144,16 @@ BEGIN
   IF to_regprocedure('pgrdf.drop_graph(bigint,boolean)') IS NOT NULL THEN
     SELECT COALESCE(array_agg(g.graph_id), ARRAY[]::bigint[]) INTO dead_ids
       FROM pgrdf._pgrdf_graphs g
-     WHERE g.iri ~ '^urn:ckp:validate-scratch:[0-9]+$'
-       AND g.graph_id <> scratch_id
-       AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE g.iri = 'urn:ckp:validate-scratch:'||a.pid);
+     WHERE g.iri ~ '^urn:ckp:validate-scratch:[0-9]+(:law|:rules)?$'
+       AND split_part(g.iri, ':', 4)::int <> pg_backend_pid()
+       AND NOT EXISTS (SELECT 1 FROM pg_stat_activity a WHERE a.pid = split_part(g.iri, ':', 4)::int);
 
     FOREACH one_id IN ARRAY dead_ids LOOP
       EXIT WHEN reaped >= 25;
       BEGIN
-        CONTINUE WHEN EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = one_id);
+        -- 0.6.4: rules that were loaded to check against are only a copy, and go with their connection
+        DELETE FROM ckp.rules_loaded WHERE graph_id = one_id;
+        CONTINUE WHEN NOT FOUND AND EXISTS (SELECT 1 FROM pgrdf._pgrdf_quads q WHERE q.graph_id = one_id);
         PERFORM pgrdf.drop_graph(one_id, true);
         reaped := reaped + 1;
       EXCEPTION WHEN OTHERS THEN
@@ -14033,7 +14172,7 @@ BEGIN
   PERFORM pgrdf.clear_graph(scratch_id);
   PERFORM pgrdf.parse_turtle(ttl, scratch_id, 'urn:ckp:scratch#');
   PERFORM pgrdf.materialize(scratch_id);
-  report := pgrdf.validate(scratch_id, shapes_graph_id);
+  report := ckp._validate(scratch_id::int, shapes_graph_id);
   PERFORM pgrdf.clear_graph(scratch_id);
   RETURN COALESCE((report->>'conforms')::boolean, false);
 END;
@@ -14158,7 +14297,7 @@ BEGIN
   -- between that and a vacuous conforms:true is the no-target guard.
   -- "validate PREDICTS seal" (pgCK#27) was a slogan on all three axes -- shapes
   -- graph, property map, serializer overload. All three now match seal.
-  v_report := pgrdf.validate(v_scratch, v_comp, 'native');
+  v_report := ckp._validate(v_scratch::int, v_comp);
   PERFORM pgrdf.clear_graph(v_scratch);
 
   -- 0.4.72 — SEVERITY PARITY (validate ⟺ seal, fourth axis). The seal now
