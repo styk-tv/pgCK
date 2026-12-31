@@ -4,29 +4,29 @@
   Provenance v1 attestations have been verified against the GHCR digests below.
   Each invocation refreshes the section whose upstream workflow fired and
   preserves the other section verbatim. Do NOT edit by hand — the next workflow
-  run will overwrite your changes. Last refresh: 2026-12-30 16:29:47Z (side: ext).
+  run will overwrite your changes. Last refresh: 2026-12-31 15:18:36Z (side: ext).
 -->
 
 # pgCK — latest published artifacts
 
 Two publishable surfaces ship from this repo: the PostgreSQL **extension** (oras-pulled OCI artifact) and the **pgck-web** FastAPI runtime (docker image). This file tracks the head of each on **PostgreSQL 18**. pgCK is **pg18-only** — it tracks pgRDF v0.6.20 (pg18), whose `.so` requires a glibc ≥ 2.38 base (trixie/noble). Non-pg18 targets are no longer built.
 
-## pgCK extension — `v0.6.2` (PostgreSQL 18)
+## pgCK extension — `v0.6.3` (PostgreSQL 18)
 
-`oras pull ghcr.io/styk-tv/pgck:0.6.2-pg18-<arch>` → drop `lib/pgck.so` + `share/extension/{pgck.control, pgck--0.6.2.sql}` next to your `postgres:18` install (glibc ≥ 2.38 base — trixie/noble).
+`oras pull ghcr.io/styk-tv/pgck:0.6.3-pg18-<arch>` → drop `lib/pgck.so` + `share/extension/{pgck.control, pgck--0.6.3.sql}` next to your `postgres:18` install (glibc ≥ 2.38 base — trixie/noble).
 
 | arch  | Pull URI                                  | Digest                                                                  | Created (UTC)       |
 |-------|-------------------------------------------|-------------------------------------------------------------------------|---------------------|
-| amd64 | `ghcr.io/styk-tv/pgck:0.6.2-pg18-amd64`   | `sha256:38b6831ea8308f122a839cdb074330983e47ff20936b64e5330a663a28dd59cd` | 2026-12-30 16:27:33 |
-| arm64 | `ghcr.io/styk-tv/pgck:0.6.2-pg18-arm64`   | `sha256:ed9ea3f00be84ef8102484c526a4dbd578b23ce2d410390c2e86f77539572d7c` | 2026-12-30 16:27:36 |
+| amd64 | `ghcr.io/styk-tv/pgck:0.6.3-pg18-amd64`   | `sha256:ee84b9b6609838e4ea5196162dda28e65156ad74eb5245389506269cee010047` | 2026-12-31 15:17:37 |
+| arm64 | `ghcr.io/styk-tv/pgck:0.6.3-pg18-arm64`   | `sha256:907210cffefa32f97209906201623fc244be69c67770737a46d602e3c1c3456e` | 2026-12-31 15:15:44 |
 
 |                       |                                                                          |
 |-----------------------|--------------------------------------------------------------------------|
 | Artifact type         | `application/vnd.styk.pgck.extension.v1`                                 |
-| Tarball mirror        | https://github.com/styk-tv/pgCK/releases/tag/v0.6.2                  |
+| Tarball mirror        | https://github.com/styk-tv/pgCK/releases/tag/v0.6.3                  |
 | Repo packages view    | https://github.com/styk-tv/pgCK/pkgs/container/pgck                      |
 | PG major              | **pg18 only** — tracks pgRDF v0.6.20 (pg18); the pg18 `.so` needs glibc ≥ 2.38 (trixie/noble, not bookworm) |
-| Provenance            | SLSA Build Provenance v1 — verify with `gh attestation verify oci://ghcr.io/styk-tv/pgck:0.6.2-pg18-amd64 --repo styk-tv/pgCK` |
+| Provenance            | SLSA Build Provenance v1 — verify with `gh attestation verify oci://ghcr.io/styk-tv/pgck:0.6.3-pg18-amd64 --repo styk-tv/pgCK` |
 
 ## pgck-web — `v0.2.7`
 
