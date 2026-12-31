@@ -15,6 +15,8 @@ All notable changes to `pgCK` are logged here.
   found, the record is checked alone, and that is what counts. So it is when a rule looks elsewhere than at the record and
   what it names (`sh:inversePath`, `sh:sparql`, `sh:targetNode` and the like).
 - A chat whose kernel is there does not wait for the kernels of those that are new.
+- A new workspace no longer writes every table of the door into PostgreSQL's catalog again. The rights were granted on all of
+  them each time, and every connection then read all of that anew. Now only a table that lacks the right gets it.
 - With many kernels on a door, joining the rules of one no longer opens the graphs of all others or reads every adoption there is.
 - `epoch` in the replies of `authority.mine` and `adoption.check`, the same number as in `surface.check`. `adoption.check
   {adopts}` says of a module that is here and not adopted what it is: `available: {sourceDigest, structuralDigest}`. Whoever

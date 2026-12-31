@@ -143,6 +143,22 @@ BEGIN
   IF v_n > 150 THEN RAISE EXCEPTION 's107 FAIL (surface.check looks % times at the list of graphs)', v_n; END IF;
   RAISE NOTICE 's107 PASS (surface.check looks % times at the list of graphs, not once for each)', v_n;
 END $$;
+
+-- 0.6.4: a new workspace got every table of the door granted again, and each was written into the catalog anew.
+CREATE TEMP TABLE s107_tables AS SELECT c.oid, c.ctid::text AS place FROM pg_class c WHERE c.relnamespace = 'pgrdf'::regnamespace AND c.relkind IN ('r', 'p', 'S');
+SELECT ckp.arrive('local-kay-s107-new_a', 'bot', 'local-kay', 's107-new', 'x/s107-new') \g /dev/null
+DO $$
+DECLARE v_n int; v_shut text;
+BEGIN
+  IF NOT ckp._has_kernel('s107-new') OR ckp._has_kernel('s107-none') THEN RAISE EXCEPTION 's107 FAIL: no kernel for the new workspace, or one for a name nobody has'; END IF;
+  SELECT count(*) INTO v_n FROM s107_tables t JOIN pg_class c ON c.oid = t.oid WHERE c.ctid::text <> t.place;
+  IF v_n > 10 THEN RAISE EXCEPTION 's107 FAIL (for a new workspace % tables of others are written into the catalog again)', v_n; END IF;
+  RAISE NOTICE 's107 PASS (a new workspace leaves the tables of others alone: % written)', v_n;
+  SELECT string_agg(c.relname, ' ') INTO v_shut FROM pg_class c WHERE c.relnamespace = 'pgrdf'::regnamespace AND c.relkind IN ('r', 'p') AND NOT (has_table_privilege('ck_substrate', c.oid, 'SELECT') AND has_table_privilege('ck_substrate', c.oid, 'INSERT') AND has_table_privilege('ck_substrate', c.oid, 'DELETE'))
+    AND EXISTS (SELECT 1 FROM pgrdf._pgrdf_graphs g WHERE g.iri = 'urn:ckp:s107-new/kernel/ck' AND c.relname = '_pgrdf_quads_g'||g.graph_id);
+  IF v_shut IS NOT NULL THEN RAISE EXCEPTION 's107 FAIL (what reads the graphs may not read %)', v_shut; END IF;
+  RAISE NOTICE 's107 PASS (and its own can be read)';
+END $$;
 SELECT count(pgrdf.drop_graph(pgrdf.graph_id('urn:s107:g'||n), true)) FROM generate_series(1, 200) n \g /dev/null
 
 -- 0.6.3: the engine keeps a count for each graph. After a write to its table that it did not do itself it trusts none
