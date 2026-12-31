@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.6.4 — in progress
+## 0.6.4 — 2026-12-31
 
 **A door that is full, or that several chats write to at once, stays quick**
 
@@ -43,7 +43,7 @@ All notable changes to `pgCK` are logged here.
 - `snapshot.bodies`, which gives the records with all their fields, needs the same permission. It asked for none.
 - `instances.list` and `instances.last` give at most 1000 records, as `instance.query` does, and `completeness` says that there
   are more. Any number was taken before.
-- A single record can be read by every login of the door, as before.
+- Single records, and lists of up to 1000, can be read by every login of the door, as before.
 
 ## 0.6.3 — 2026-12-31
 
