@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.6.3 — in progress
+## 0.6.3 — 2026-12-31
 
 **Whoever has to agree to a change sees what it does**
 
@@ -56,6 +56,8 @@ All notable changes to `pgCK` are logged here.
   module that used such a name changed the rule for its kernel. It is refused with `law_weakened`.
 - `owl:InverseFunctionalProperty` in a module is refused for now: the engine takes any two things with such a property for the
   same, whatever its values are (pgRDF#203).
+- `compose/door.yml` serves CK.Lib.Js 1.7.0 instead of 1.6.6, which put the login token into the headers of every message. A page
+  of your own has to pass `tokenProvider`: `login()`, `logout()` and the options that went with them are gone.
 
 **Changed**
 
