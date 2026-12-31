@@ -174,6 +174,52 @@ fn next_arrival() -> Option<Arrival> {
     arrivals().lock().ok()?.pop_front()
 }
 
+/// Whoever only has to be noted comes before those whose kernel is still to be made, and waits for
+/// none of them. Among themselves everyone keeps their place.
+fn noted_first(waiting: &mut VecDeque<Arrival>, there: &HashSet<String>) {
+    let to_make = |a: &Arrival| matches!(&a.holder.kernel, Some(k) if !there.contains(k));
+    waiting.make_contiguous().sort_by_key(to_make);
+}
+
+/// Put the waiting arrivals in that order. One alone needs none.
+fn sort_arrivals() {
+    let names: Vec<String> = match arrivals().lock() {
+        Ok(q) if q.len() > 1 => q.iter().filter_map(|a| a.holder.kernel.clone()).collect(),
+        _ => return,
+    };
+    let there: Result<HashSet<String>, pgrx::spi::Error> = BackgroundWorker::transaction(|| {
+        Spi::connect(|client| {
+            let known = client
+                .select(
+                    "SELECT to_regprocedure('ckp._has_kernel(text)') IS NOT NULL",
+                    Some(1),
+                    &[],
+                )?
+                .first()
+                .get_one::<bool>()?;
+            if known != Some(true) {
+                return Ok(HashSet::new());
+            }
+            let rows = client.select(
+                "SELECT DISTINCT k FROM unnest($1::text[]) k WHERE ckp._has_kernel(k)",
+                None,
+                &[names.into()],
+            )?;
+            rows.into_iter()
+                .filter_map(|row| row.get::<String>(1).transpose())
+                .collect()
+        })
+    });
+    match there {
+        Ok(there) => {
+            if let Ok(mut q) = arrivals().lock() {
+                noted_first(&mut q, &there);
+            }
+        }
+        Err(e) => pgrx::log!("pgck: arrivals stay in their order: {e}"),
+    }
+}
+
 /// Everyone whose arrival is still queued.
 fn arriving() -> HashSet<String> {
     arrivals()
@@ -246,7 +292,7 @@ fn take_all() -> Vec<InboundAction> {
 /// that may write, and then the queue is looked at again. A read therefore waits for one write
 /// at most, not for all that others have sent before it, and a stream of reads holds up no
 /// writer for longer than one round. Creating a kernel takes a moment, so a round does that
-/// once at most.
+/// once at most, after it has noted everybody whose kernel is there.
 ///
 /// The messages are taken first and the waiting arrivals read second. An arrival is queued
 /// before its connection can send, so a new workspace's first call always finds its kernel.
@@ -259,6 +305,7 @@ pub fn drain_and_dispatch(kernels_changed: impl Fn(), committed: impl Fn()) {
     let mut waiting = Vec::new();
     loop {
         let mut worked = false;
+        sort_arrivals();
         while let Some(arrival) = next_arrival() {
             worked = true;
             let made = arrive(&arrival);
@@ -467,6 +514,25 @@ mod tests {
         a.done(&arrival(Some("new")));
         a.done(&arrival(Some("new")));
         assert_eq!(a.and(there()), ["old"]);
+    }
+
+    #[test]
+    fn who_only_has_to_be_noted_waits_for_no_kernel() {
+        let named = |sub: &str, kernel: Option<&str>| Arrival {
+            sub: sub.into(),
+            ..arrival(kernel)
+        };
+        let mut q = VecDeque::from([
+            named("1", Some("new")),
+            named("2", Some("old")),
+            named("3", Some("newer")),
+            named("4", None),
+            named("5", Some("new")),
+            named("6", Some("old")),
+        ]);
+        noted_first(&mut q, &HashSet::from(["old".to_string()]));
+        let order: Vec<&str> = q.iter().map(|a| a.sub.as_str()).collect();
+        assert_eq!(order, ["2", "4", "6", "1", "3", "5"]);
     }
 
     const READ: &str = "decision.recall";

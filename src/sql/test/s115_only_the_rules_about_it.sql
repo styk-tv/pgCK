@@ -100,3 +100,14 @@ SELECT pg_temp.ok('nobody else can read or change what is loaded', NOT has_table
 
 SELECT pgrdf.drop_graph(graph_id, true) FROM pgrdf._pgrdf_graphs WHERE iri LIKE 'urn:s115:%' OR iri LIKE 'urn:ckp:validate-scratch:99981%' \g /dev/null
 \echo s115_only_the_rules_about_it: PASS
+
+-- 7. a rule can be named by an expression, and what a question's short names mean can stand in another part
+SELECT pg_temp.put('named', ':TeamShape a sh:NodeShape ; sh:targetClass :Team ; sh:expression [ <http://www.w3.org/ns/shacl-node-expr#matchAll> :Grown ] . :Grown a sh:NodeShape ; sh:property [ sh:path :age ; sh:minCount 1 ] .') \g /dev/null
+SELECT pg_temp.ok('the same answer where an expression names a rule', pg_temp.differs('named', d) IS NULL, pg_temp.differs('named', d)) FROM unnest(ARRAY[':a a :Team .', ':a a :Team ; :age 3 .', ':a a :Foot .']) d;
+SELECT pg_temp.put('short', ':ShoeShape a sh:NodeShape ; sh:targetClass :Shoe ; sh:sparql [ sh:prefixes :mine ; sh:select "SELECT $this WHERE { $this x:is ''left'' }" ] . :mine owl:imports :theirs . :theirs sh:declare [ sh:prefix "x" ; sh:namespace "urn:s115/" ] .') \g /dev/null
+SELECT pg_temp.ok('and where a short name is explained further on', pg_temp.differs('short', d) IS NULL, pg_temp.differs('short', d)) FROM unnest(ARRAY[':s a :Shoe .', ':s a :Shoe ; :is "left" .']) d;
+SELECT pg_temp.ok('that one is found', pg_temp.found('short', ':s a :Shoe ; :is "left" .') = 1);
+
+-- 8. nothing sorted for what the rules say now is no reason to let everything pass
+SELECT pg_temp.put('data', ':a a :Hat .') \g /dev/null
+SELECT pg_temp.ok('a state nobody sorted: all rules', ckp._rules_for(pg_temp.g('data'), pg_temp.g('beside'), 'another state') = pg_temp.g('beside'));

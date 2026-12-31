@@ -10,11 +10,26 @@ All notable changes to `pgCK` are logged here.
 - A record is checked against the rules that can be about it, and no longer against every rule of the kernel. The findings are
   the same. What a rule is about, a type or whoever has a property, is sorted once for each state of the rules, and that first
   check reads all of them: a rule that can't be read still stops every check, whatever it is about.
+- A record, its ledger entry and its proof take one check together, and a proposal or a vote is no longer checked once more
+  before it is written. A proposal that its proposer's own yes settles takes five checks instead of eleven. When anything is
+  found, the record is checked alone, and that is what counts. So it is when a rule looks elsewhere than at the record and
+  what it names (`sh:inversePath`, `sh:sparql`, `sh:targetNode` and the like).
+- A chat whose kernel is there does not wait for the kernels of those that are new.
 - With many kernels on a door, joining the rules of one no longer opens the graphs of all others or reads every adoption there is.
 - `epoch` in the replies of `authority.mine` and `adoption.check`, the same number as in `surface.check`. `adoption.check
   {adopts}` says of a module that is here and not adopted what it is: `available: {sourceDigest, structuralDigest}`. Whoever
   writes an adoption needed `surface.check` and a dry run for these.
 - What a connection to the database leaves behind when it ends is removed by the next one, whatever it was used for.
+
+**What a change does, more of it**
+
+- A rule about the values of a field, whatever record has them, says so in `shows`: `{anyType, path, values: true}` and what is
+  asked of them. It stood there as `other` before, without the field.
+- `maxLength`, `minInclusive`, `maxInclusive`, `minExclusive` and `maxExclusive` are said in `shows.rules`, a limit as a number
+  or, for a date, as text. They stood there as `other` before. A client that leaves out words it does not know has to learn
+  these, or whoever agrees does not see the limit.
+- When an adopted module is adopted once more in a newer form, its new types are marked with `comes` and stand last, as with
+  one that is adopted for the first time.
 
 ## 0.6.3 — 2026-12-31
 
