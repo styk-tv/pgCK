@@ -4,6 +4,7 @@
 -- law. A check of the law costs the same for one of them as for all, so there is one. When it
 -- says no, they are judged one by one, and the refusal names the one that failed.
 -- 0.6.4: and with the record itself, where neither can change what is said about the other.
+-- 0.6.5: a record that is refused, or taken with a warning, is not checked again either.
 \set ON_ERROR_STOP 1
 \set QUIET 1
 SET track_functions TO 'all';
@@ -97,7 +98,7 @@ DECLARE
 BEGIN
   FOR v IN SELECT * FROM (VALUES
       ('all in order',                            ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path :size ; sh:minCount 1 ] .',                                        '{"urn:s108/size": "3"}',  1, NULL),
-      ('something is missing',                    ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path :size ; sh:minCount 1 ] .',                                        '{}',                      2, 'MinCount'),
+      ('something is missing',                    ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path :size ; sh:minCount 1 ] .',                                        '{}',                      1, 'MinCount'),
       ('it has to be spoken about',               ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path [ sh:inversePath ckp:about ] ; sh:minCount 1 ] .',                 '{}',                      1, 'MinCount'),
       ('it must not be spoken about',             ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path [ sh:inversePath ckp:about ] ; sh:maxCount 0 ] .',                 '{}',                      2, NULL),
       ('it names an entry, its own',              ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path :in ; sh:class ckp:LedgerEntry ] .',                               '{"urn:s108/in": "urn:ckp:led:@"}', 1, 'Class'),
@@ -107,7 +108,8 @@ BEGIN
       ('the kernel has a rule about proofs',      ':S a sh:NodeShape ; sh:targetClass ckp:Proof ; sh:property [ sh:path ckp:method ; sh:in ( "none" ) ] .',                           '{}',                      3, NULL),
       ('the engine stops at a rule about proofs',  ':S a sh:NodeShape ; sh:targetClass ckp:Proof ; sh:property [ sh:path ckp:method ; sh:property [ sh:path :p ; sh:lessThan :q ] ] .', '{}',                    2, NULL),
       ('a rule that is off while there is an entry', ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path :size ; sh:minCount 1 ] ; sh:deactivated [ snx:exists [ snx:instancesOf ckp:LedgerEntry ] ] .', '{}', 1, 'MinCount'),
-      ('only a warning',                          ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path :size ; sh:minCount 1 ; sh:severity sh:Warning ] .',                '{}',                      2, NULL)
+      ('only a warning',                          ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path :size ; sh:minCount 1 ; sh:severity sh:Warning ] .',                '{}',                      1, NULL),
+      ('both, beside a rule about what is spoken about', ':S a sh:NodeShape ; sh:targetClass :Cup ; sh:property [ sh:path :size ; sh:minCount 1 ] . :O a sh:NodeShape ; sh:targetObjectsOf ckp:about ; sh:property [ sh:path :never ; sh:minCount 1 ; sh:severity sh:Warning ] .', '{}', 2, 'MinCount')
     ) t(what, rule, body, checks, says) LOOP
     i := i + 1; v_id := 's108-cup-'||i; v_n := (SELECT count(*) FROM ckp.ledger);
     BEGIN
@@ -183,6 +185,9 @@ BEGIN
     beside := pgrdf.validate(pg_temp.put('data', concat_ws(' ', v.record, e->'ops'->>0, e->'ops'->>1)), g)->'results';
     IF jsonb_array_length(alone) = 0 OR EXISTS (SELECT x - 'resultMessage' FROM jsonb_array_elements(alone) x EXCEPT SELECT x - 'resultMessage' FROM jsonb_array_elements(beside) x) THEN
       RAISE EXCEPTION 's108 FAIL (5, %): a finding is lost: % / % / %', v.n, v.rules, alone, beside; END IF;
+    -- 0.6.5: and none is added about the record, except by a rule for whatever is spoken of
+    IF v.rules NOT LIKE '%targetObjectsOf%' AND (SELECT count(*) FROM jsonb_array_elements(beside) x WHERE x->>'focusNode' !~ 'urn:ckp:(led|prf):') <> jsonb_array_length(alone) THEN
+      RAISE EXCEPTION 's108 FAIL (5, %): a finding is added: % / % / %', v.n, v.rules, alone, beside; END IF;
     v_n := v_n + 1;
   END LOOP;
   RAISE NOTICE 's108 PASS (% sets of rules find the same in the record with its entry beside it)', v_n;

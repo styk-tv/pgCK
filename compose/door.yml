@@ -176,11 +176,22 @@ configs:
         if (!found.layers) throw new Error(repo + ': nothing for ' + arch);
         return Promise.all(found.layers.map(async (l) => ({ name: title(l), body: await get('blobs', l.digest) })));
       }
+      // A download can break off, for instance when a laptop goes to sleep. Two more tries, then one plain line.
+      async function fetched(ref, tries = 3) {
+        try { return await pull(ref); } catch (e) {
+          if (tries > 1) {
+            await new Promise((r) => setTimeout(r, 2000));
+            return fetched(ref, tries - 1);
+          }
+          console.error('The parts could not be fetched: ' + (e.cause?.message ?? e.message) + '. Nothing is lost, run the same command again.');
+          process.exit(1);
+        }
+      }
       const unpack = (body, dir, ...more) => execFileSync('tar', ['xzf', '-', '-C', dir, '--no-same-owner', ...more], { input: body });
 
       const want = [PGCK, PGRDF, CKLIB].join(' '), have = '/parts/ext/.parts';
       if (!fs.existsSync(have) || fs.readFileSync(have, 'utf8') !== want) {
-        const [pgck, pgrdf, cklib] = await Promise.all([PGCK, PGRDF, CKLIB].map((ref) => ref ? pull(ref) : []));
+        const [pgck, pgrdf, cklib] = await Promise.all([PGCK, PGRDF, CKLIB].map((ref) => ref ? fetched(ref) : []));
         for (const { name, body } of pgck) put(path.join(name.startsWith('ontology/') ? '/parts' : '/parts/ext', name), body);
         for (const { body } of pgrdf) unpack(body, '/parts/ext', '--strip-components=1');
         for (const { body } of cklib) unpack(body, '/parts/cklib');

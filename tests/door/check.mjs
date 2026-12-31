@@ -71,17 +71,17 @@ async function connect(token) {
   });
   let sid = 0;
   c.listen = (subject) => ws.send(`SUB ${subject} ${++sid}\r\n`);
-  c.publish = (subject, body, trace) => {
-    const h = Buffer.from(`NATS/1.0\r\nTrace-Id: ${trace}\r\n\r\n`), b = Buffer.from(JSON.stringify(body));
+  c.publish = (subject, body, trace, name) => {
+    const h = Buffer.from(`NATS/1.0\r\nTrace-Id: ${trace}\r\n${name ? `Ck-Client: ${name}\r\n` : ''}\r\n`), b = Buffer.from(JSON.stringify(body));
     ws.send(Buffer.concat([Buffer.from(`HPUB ${subject} ${h.length} ${h.length + b.length}\r\n`), h, b, Buffer.from('\r\n')]));
   };
   const heard = new Set();
-  c.call = (kernel, verb, body = {}) => new Promise((res, rej) => {
+  c.call = (kernel, verb, body = {}, name) => new Promise((res, rej) => {
     if (!heard.has(kernel)) { heard.add(kernel); c.listen(`result.kernel.${kernel}.>`); }
     const trace = crypto.randomUUID();
     const t = setTimeout(() => rej(new Error(`no answer to ${verb} on ${kernel} in 10 s ${c.errors}`)), 10_000);
     c.waiting.set(trace, (d) => { clearTimeout(t); c.waiting.delete(trace); res(d); });
-    c.publish(`input.kernel.${kernel}.id.${sub}.action.${verb}`, body, trace);
+    c.publish(`input.kernel.${kernel}.id.${sub}.action.${verb}`, body, trace, name);
   });
   c.close = () => ws.close();
   await up;
@@ -401,6 +401,27 @@ await check('another workspace may not say what belongs to a kernel\'s rules', a
   must(!no.ok && no.refused && no.code === 'not_your_workspace' && no.kernel === ka && no.hint, no);
   const none = await adopt(b, kb, `mod-c-${run}`);
   must(!none.ok && none.code === 'unknown_kernel', none);
+});
+await check('a page with a name of its own does not wait for what the same person writes elsewhere', async () => {
+  const k = `page-${run}`;
+  const [a, b] = await Promise.all([1, 2].map(() => connect(bot(ann, k, 'claude', `check/${k}`))));
+  await Promise.all([a, b].map((c) => c.call(k, 'instances.count')));
+  const order = [], said = (what) => (r) => { must(r.ok, r); order.push(what); };
+  const write = (n) => a.call(k, 'decision.record', { topic: `t-${n}`, decision: 'd', reason: 'r' }).then(said('write'));
+  await Promise.all([1, 2, 3, 4, 5, 6].map(write).concat(sleep(20).then(() => Promise.all([
+    b.call(k, 'instances.count').then(said('read')), b.call(k, 'instances.count', {}, 'tab-2').then(said('named'))]))));
+  must(order.at(-1) === 'read' && order.indexOf('named') < 5, order);
+});
+await check('an answer that is too large says so', async () => {
+  const k = `large-${run}`, c = await connect(bot(ann, k, 'claude', `check/${k}`)), type = `urn:ckp:${k}/type/Page`;
+  must((await c.call(k, 'kernel.propose_change', { about: `urn:ckp:${k}/kernel/ck`, op: 'add_class', detail: { class: type, properties: [{ path: `urn:ckp:${k}/type/text` }] } })).state === 'applied', 'no type');
+  const no = await c.call(k, 'instance.create', { type, text: 'x', colour: 'red', '@onlyDeclared': true });
+  must(no.error === 'undeclared_key' && no.keys.join() === 'colour' && !no.id, no);
+  const made = await c.call(k, 'instance.create', { type, text: 'x'.repeat(1_048_200), '@onlyDeclared': true });
+  must(made.ok && !made.warnings, made);
+  const got = await c.call(k, 'instance.get', { id: made.id });
+  must(got.ok === false && got.code === 'reply_too_large' && got.bytes > got.limit && got.limit === 1_048_576 && !got.sqlstate, got);
+  must((await c.call(k, 'instance.retire', { id: made.id, reason: 'only a check' })).ok, 'not retired');
 });
 await check('five new workspaces at once do not make anyone else wait', async () => {
   const t = Date.now(), took = (p) => p.then((r) => { must(r.kernel.exists, r); return Date.now() - t; });

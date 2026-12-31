@@ -34,6 +34,8 @@ enum Cmd {
         subject: String,
         payload: Vec<u8>,
         headers: Vec<(String, String)>,
+        /// Somebody waits for this one, so it says so when it is too large to be sent.
+        answer: bool,
     },
     PublishJs {
         subject: String,
@@ -112,6 +114,24 @@ pub fn init(url: String, js_stream: Option<String>) {
 /// pgCK always stamps at least `Ck-Seq: <ledger.seq>` for the browser client
 /// client-side dedup.
 pub fn publish(subject: &str, payload: &[u8], headers: &[(String, String)]) -> Result<(), String> {
+    send(subject, payload, headers, false)
+}
+
+/// The same for a reply. One the broker would not take is replaced by a short one that says so.
+pub fn publish_answer(
+    subject: &str,
+    reply: &str,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    send(subject, reply.as_bytes(), headers, true)
+}
+
+fn send(
+    subject: &str,
+    payload: &[u8],
+    headers: &[(String, String)],
+    answer: bool,
+) -> Result<(), String> {
     let handle = CLIENT.get().ok_or("nats client not initialised")?;
     handle
         .tx
@@ -119,6 +139,7 @@ pub fn publish(subject: &str, payload: &[u8], headers: &[(String, String)]) -> R
             subject: subject.to_string(),
             payload: payload.to_vec(),
             headers: headers.to_vec(),
+            answer,
         })
         .map_err(|e| format!("nats publish enqueue failed: {e}"))
 }
@@ -289,6 +310,35 @@ fn trace_headers(h: &async_nats::HeaderMap) -> Vec<(String, String)> {
     out
 }
 
+/// The name an app gave its connection, see [`crate::inbound_dispatch::InboundAction::client`].
+/// It comes from outside and is kept while its calls wait, so one that is too long counts as none.
+fn client_name(h: &async_nats::HeaderMap) -> Option<String> {
+    let name = h.get("Ck-Client")?.to_string();
+    (1..=128).contains(&name.len()).then_some(name)
+}
+
+/// The reply, or a short one when the broker would not take it: then nothing arrived at all, and
+/// the caller waited its full time. By now the act is done, so this has no `sqlstate`: it must not
+/// read as a refusal, or the act would be sent again.
+fn that_fits(reply: Vec<u8>, headers: &[(String, String)], limit: usize) -> Vec<u8> {
+    // The broker counts the headers as well: a first line, one line for each, and an empty one.
+    let lines: usize = headers.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+    let bytes = "NATS/1.0\r\n\r\n".len() + lines + reply.len();
+    if bytes <= limit {
+        return reply;
+    }
+    serde_json::json!({
+        "ok": false, "error": "reply_too_large", "code": "reply_too_large", "bytes": bytes, "limit": limit,
+        "hint": "the door did what was asked, and its answer is larger than one message may be. \
+                 After a write look whether it landed, do not send it again. Ask a question for less at once",
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// For a call that was not taken, because too many are waiting.
+const BUSY: &str = r#"{"ok":false,"refused":true,"error":"door_busy","sqlstate":"53300","hint":"too many calls are waiting, so nothing was done with this one. Send it again in a moment"}"#;
+
 fn run_relay_thread(url: String, callout: Option<CalloutContext>) {
     use futures_util::StreamExt;
 
@@ -341,14 +391,23 @@ fn run_relay_thread(url: String, callout: Option<CalloutContext>) {
                 continue;
             };
             let headers = msg.headers.as_ref().map(trace_headers).unwrap_or_default();
-            crate::inbound_dispatch::enqueue(crate::inbound_dispatch::InboundAction {
-                kernel: routed.kernel,
-                verb: routed.verb,
-                payload: msg.payload.to_vec(),
-                result_subject: routed.result_subject,
-                headers,
-                identity: routed.identity,
-            });
+            let too_many =
+                crate::inbound_dispatch::enqueue(crate::inbound_dispatch::InboundAction {
+                    kernel: routed.kernel,
+                    verb: routed.verb,
+                    payload: msg.payload.to_vec(),
+                    result_subject: routed.result_subject,
+                    headers,
+                    identity: routed.identity,
+                    client: msg.headers.as_ref().and_then(client_name),
+                });
+            if let Some(call) = too_many {
+                let headers = build_headers(&call.headers);
+                let said = client.publish_with_headers(call.result_subject, headers, BUSY.into());
+                if let Err(e) = said.await {
+                    eprintln!("pgck nats-relay: a call too many could not be answered: {e}");
+                }
+            }
         }
         eprintln!("pgck nats-relay: inbound subscription ended");
     });
@@ -444,7 +503,12 @@ fn run_client_thread(url: String, js_stream: Option<String>, mut rx: mpsc::Recei
                     subject,
                     payload,
                     headers,
+                    answer,
                 } => {
+                    let payload = match answer {
+                        true => that_fits(payload, &headers, client.max_payload()),
+                        false => payload,
+                    };
                     let hm = build_headers(&headers);
                     if let Err(e) = client
                         .publish_with_headers(subject.clone(), hm, payload.into())
@@ -506,7 +570,49 @@ fn build_headers(pairs: &[(String, String)]) -> async_nats::HeaderMap {
 
 #[cfg(test)]
 mod tests {
-    use super::{relay_subject, route_inbound, url_credentials, without_password};
+    use super::{
+        client_name, relay_subject, route_inbound, that_fits, url_credentials, without_password,
+        BUSY,
+    };
+
+    #[test]
+    fn a_name_that_is_too_long_counts_as_none() {
+        let named = |name: &str| {
+            let mut h = async_nats::HeaderMap::new();
+            h.insert("Ck-Client", name);
+            client_name(&h)
+        };
+        assert_eq!(named("tab-1").as_deref(), Some("tab-1"));
+        assert_eq!(named(&"x".repeat(128)).map(|n| n.len()), Some(128));
+        assert_eq!(named(&"x".repeat(129)), None);
+        assert_eq!(named(""), None);
+        assert_eq!(client_name(&async_nats::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn a_reply_that_is_too_large_says_so() {
+        let headers = [("Trace-Id".to_string(), "t".repeat(36))];
+        // first line and empty line 12, the header 8 + 2 + 36 + 2
+        let reply = |n: usize| that_fits(vec![b'x'; n], &headers, 1000);
+        assert_eq!(reply(1000 - 12 - 48).len(), 940);
+        let said: serde_json::Value = serde_json::from_slice(&reply(941)).expect("json");
+        assert_eq!(said["code"], "reply_too_large");
+        assert_eq!(
+            (said["bytes"].as_u64(), said["limit"].as_u64()),
+            (Some(1001), Some(1000))
+        );
+        // by now the act is done, so it must not read as a refusal
+        assert!(said.get("sqlstate").is_none() && said.get("refused").is_none());
+    }
+
+    #[test]
+    fn a_call_too_many_is_refused() {
+        let said: serde_json::Value = serde_json::from_str(BUSY).expect("json");
+        assert_eq!(
+            (said["ok"].as_bool(), said["sqlstate"].as_str()),
+            (Some(false), Some("53300"))
+        );
+    }
 
     #[test]
     fn a_logged_address_carries_no_password() {

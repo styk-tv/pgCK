@@ -37,6 +37,9 @@ pub struct InboundAction {
     /// The verified participant (`sub`) when the connection was admitted with a
     /// verified identity; `None` ⇒ anonymous (the SQL mints `anon:<nonce>`).
     pub identity: Option<String>,
+    /// What the app calls this connection among others of the same login (`Ck-Client`). It decides
+    /// about the order only, never about who acts.
+    pub client: Option<String>,
 }
 
 /// A verified connection the login responder just admitted.
@@ -47,8 +50,7 @@ pub struct Arrival {
     pub holder: crate::jwt_verify::Holder,
 }
 
-/// Bound the queue so a stalled tick can't grow it without limit — the client
-/// re-dispatches on its Trace-Id timeout, so dropping the tail is safe.
+/// Bound the queue so a stalled tick can't grow it without limit. Whoever comes after that is told.
 const MAX_QUEUE: usize = 1000;
 
 /// The verbs that only look. They overtake what other chats have waiting to be written.
@@ -102,14 +104,23 @@ fn queue() -> &'static Mutex<VecDeque<InboundAction>> {
     Q.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
-/// Enqueue an inbound action (called from the relay thread).
-pub fn enqueue(action: InboundAction) {
-    if let Ok(mut q) = queue().lock() {
-        if q.len() < MAX_QUEUE {
-            q.push_back(action);
-        }
-    }
+/// Enqueue an inbound action (called from the relay thread). When too many are waiting it comes
+/// back, and whoever sent it has to be told that nothing was done.
+pub fn enqueue(action: InboundAction) -> Option<InboundAction> {
+    let too_many = match queue().lock() {
+        Ok(mut q) => take_in(&mut q, action),
+        Err(_) => Some(action),
+    };
     crate::bgworker::wake();
+    too_many
+}
+
+fn take_in(q: &mut VecDeque<InboundAction>, action: InboundAction) -> Option<InboundAction> {
+    if q.len() >= MAX_QUEUE {
+        return Some(action);
+    }
+    q.push_back(action);
+    None
 }
 
 fn arrivals() -> &'static Mutex<VecDeque<Arrival>> {
@@ -349,23 +360,26 @@ pub fn drain_and_dispatch(kernels_changed: impl Fn(), committed: impl Fn()) {
 /// taken while its own arrival is still queued. What stays keeps its order.
 ///
 /// A chat is its login, not its connection: after a reload it asks on a new connection, and
-/// must not be answered before the write whose reply it lost. Connections without a login
-/// count as one chat.
+/// must not be answered before the write whose reply it lost. Only an app that names its
+/// connections itself splits a login: each name is a chat of its own, and so is no name.
+/// Connections without a login count as one.
 fn next_round(
     waiting: Vec<InboundAction>,
     arriving: &HashSet<String>,
 ) -> (Vec<InboundAction>, Vec<InboundAction>) {
-    let mut held: HashSet<Option<String>> = arriving.iter().cloned().map(Some).collect();
+    let mut held = HashSet::new();
     let mut now = Vec::new();
     let mut write = None;
     let mut later = Vec::new();
     for action in waiting {
-        if held.contains(&action.identity) {
+        let arrives = matches!(&action.identity, Some(who) if arriving.contains(who));
+        let chat = (action.identity.clone(), action.client.clone());
+        if arrives || held.contains(&chat) {
             later.push(action);
         } else if READS.contains(&action.verb.as_str()) {
             now.push(action);
         } else {
-            held.insert(action.identity.clone());
+            held.insert(chat);
             if write.is_none() {
                 write = Some(action);
             } else {
@@ -390,7 +404,7 @@ fn answer(action: &InboundAction, kernels_changed: &impl Fn()) {
     if action.verb == "kernel.germinate" {
         kernels_changed();
     }
-    let _ = crate::nats_client::publish(&action.result_subject, result.as_bytes(), &action.headers);
+    let _ = crate::nats_client::publish_answer(&action.result_subject, &result, &action.headers);
 }
 
 fn dispatch_one(action: &InboundAction) -> String {
@@ -467,6 +481,14 @@ mod tests {
             result_subject: String::new(),
             headers: Vec::new(),
             identity: sub.map(str::to_string),
+            client: None,
+        }
+    }
+
+    fn named(sub: &str, client: &str, verb: &str) -> InboundAction {
+        InboundAction {
+            client: Some(client.into()),
+            ..action(Some(sub), verb)
         }
     }
 
@@ -609,6 +631,55 @@ mod tests {
                 vec!["known decision.recall"],
             ]
         );
+    }
+
+    #[test]
+    fn only_a_name_splits_a_login() {
+        let first = |waiting| next_round(waiting, &HashSet::new()).0.len();
+        // two pages of one person: the one that reads does not wait for the one that writes
+        assert_eq!(
+            first(vec![named("a", "1", WRITE), named("a", "2", READ)]),
+            2
+        );
+        // the same page, also on a new connection
+        assert_eq!(
+            first(vec![named("a", "1", WRITE), named("a", "1", READ)]),
+            1
+        );
+        // without a name everything of a login keeps its order, as before there were names
+        assert_eq!(
+            first(vec![action(Some("a"), WRITE), action(Some("a"), READ)]),
+            1
+        );
+        assert_eq!(
+            first(vec![action(Some("a"), WRITE), named("a", "2", READ)]),
+            2
+        );
+        // a name means nothing beyond its own login
+        assert_eq!(
+            first(vec![named("a", "1", WRITE), named("b", "1", READ)]),
+            2
+        );
+    }
+
+    #[test]
+    fn no_name_gets_ahead_of_its_own_arrival() {
+        let arriving = HashSet::from(["new".to_string()]);
+        let (now, later) = next_round(
+            vec![named("new", "1", READ), action(Some("new"), READ)],
+            &arriving,
+        );
+        assert_eq!((now.len(), later.len()), (0, 2));
+    }
+
+    #[test]
+    fn a_full_queue_gives_the_call_back() {
+        let mut q = VecDeque::new();
+        for _ in 0..MAX_QUEUE {
+            assert!(take_in(&mut q, action(None, READ)).is_none());
+        }
+        assert!(take_in(&mut q, action(None, WRITE)).is_some_and(|a| a.verb == WRITE));
+        assert_eq!(q.len(), MAX_QUEUE);
     }
 
     #[test]

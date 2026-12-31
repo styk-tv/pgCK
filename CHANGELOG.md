@@ -3,6 +3,25 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.6.5 — in progress
+
+**Small things from trying 0.6.4**
+
+- An app can name its connections with the header `Ck-Client` (up to 128 characters), and then only the calls with the same login
+  and the same name keep their order. A page that reads no longer waits for another page of the same person that writes. A
+  call without a name keeps its place among all of its login that have none, as before. The name decides about nothing else.
+- A reply that is larger than the broker takes is replaced by a short one, for every verb: `reply_too_large`, with `bytes` and
+  `limit`. Nothing arrived before, and the caller waited its full time. It has no `sqlstate`, because what was asked for is done.
+- `instance.snapshot` comes in parts of up to 5000 records (`limit`). While there is more, the reply has `next`: send it as
+  `after`, and `asOf` as it came. Together the parts hold every record that was made over the wire before the first one.
+- `"@onlyDeclared": true` in the record of `instance.create`, or beside its `body`: a field the type does not declare is refused
+  with `undeclared_key`, and nothing is written. Without it such a field is stored with a warning, as before. `accepts` in
+  `authority.mine` says that a door knows the word; an older one stores it as a field.
+- A record that is refused, or taken with a warning, is checked once and no longer twice.
+- When a thousand calls are waiting, the next one is refused with `door_busy`. It got no answer before.
+- The first start and an update on a new computer try a download that breaks off twice more, and then say in one line to run
+  the same command again.
+
 ## 0.6.4 — 2026-12-31
 
 **A door that is full, or that several chats write to at once, stays quick**

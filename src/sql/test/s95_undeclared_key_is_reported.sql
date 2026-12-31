@@ -65,4 +65,41 @@ BEGIN
   RAISE NOTICE 's95 (c) PASS — a body of declared keys carries no undeclared_key warning';
 END $$;
 
+-- (d) 0.6.5 — WHO ASKS FOR IT IS REFUSED, and nothing is written. In the record or beside its body.
+BEGIN;
+DO $$
+DECLARE
+  C text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  r jsonb; v_body jsonb; v_with jsonb; v_n bigint; v_l bigint;
+BEGIN
+  PERFORM set_config('ckp.requester', 'svc:s95', true), set_config('ckp.project', 's95k', true);
+  v_body := jsonb_build_object('type', C||'Run', 'runOf', 'urn:ckp:s95k/kernel/ck', 'realizes', 'urn:ckp:s95k/organ/tool',
+    'startedAt', '2026-09-24T18:00:00Z', 'runState', 'completed');
+  SELECT count(*) INTO v_n FROM ckp.instances; SELECT count(*) INTO v_l FROM ckp.ledger;
+  FOREACH v_with IN ARRAY ARRAY[
+      v_body || jsonb_build_object('title', 'x', C||'colour', 'red', '@onlyDeclared', true),
+      jsonb_build_object('body', v_body || jsonb_build_object('title', 'x', C||'colour', 'red'), '@onlyDeclared', true)] LOOP
+    r := ckp.dispatch('instance.create', v_with);
+    IF r->>'error' IS DISTINCT FROM 'undeclared_key' OR r->>'sqlstate' IS DISTINCT FROM '42704' OR r->>'refused' IS DISTINCT FROM 'true'
+       OR NOT (r->'keys' @> to_jsonb(ARRAY['title', C||'colour']) AND jsonb_array_length(r->'keys') = 2)
+       OR NOT r->'declared' ? 'runState' OR r->>'hint' NOT LIKE '%title%runState%' THEN RAISE EXCEPTION 's95 (d) FAIL — %', r; END IF;
+  END LOOP;
+  IF (SELECT count(*) FROM ckp.instances) <> v_n OR (SELECT count(*) FROM ckp.ledger) <> v_l THEN RAISE EXCEPTION 's95 (d) FAIL — something was written'; END IF;
+  RAISE NOTICE 's95 (d) PASS — with @onlyDeclared both fields are named, and nothing is written';
+
+  -- (e) The word itself is no field: a record of declared ones is taken, and it does not say it.
+  r := ckp.dispatch('instance.create', v_body || '{"@onlyDeclared": true}');
+  IF r->>'ok' IS DISTINCT FROM 'true' OR r ? 'warnings' OR EXISTS (SELECT 1 FROM ckp.instances i, jsonb_object_keys(i.body) k WHERE i.id = r->>'id' AND k LIKE '%onlyDeclared%') THEN
+    RAISE EXCEPTION 's95 (e) FAIL — %', r; END IF;
+  r := ckp.dispatch('instance.validate', v_body || '{"title": "x", "@onlyDeclared": true}');
+  IF r->>'conforms' IS DISTINCT FROM 'true' OR (SELECT jsonb_agg(w->'key') FROM jsonb_array_elements(r->'warnings') w) IS DISTINCT FROM '["title"]' THEN RAISE EXCEPTION 's95 (e) FAIL — looking: %', r; END IF;
+  -- only true is a yes
+  r := ckp.dispatch('instance.create', v_body || '{"title": "x", "@onlyDeclared": false}');
+  IF r->>'ok' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's95 (e) FAIL — false: %', r; END IF;
+  r := ckp.dispatch('authority.mine', '{}');
+  IF r->'accepts'->'instance.create' IS DISTINCT FROM '["@onlyDeclared"]' THEN RAISE EXCEPTION 's95 (e) FAIL — a client is not told: %', r->'accepts'; END IF;
+  RAISE NOTICE 's95 (e) PASS — the word is no field, and authority.mine says that it is understood';
+END $$;
+ROLLBACK;
+
 \echo 's95 PASS — an undeclared key is reported on the dry-run and at the act; declared keys are not'

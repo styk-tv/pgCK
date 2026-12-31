@@ -6117,13 +6117,14 @@ $function$
 
 -- 0.5.3 — the client library sends {action, timestamp} beside the fields, and both were
 -- stored on every record. They are the envelope exactly when `action` names the verb.
+-- 0.6.5: and `@onlyDeclared`, see ckp.create_typed. With its @ it can't be the name of a field.
 CREATE OR REPLACE FUNCTION ckp._is_envelope(p_payload jsonb, p_key text)
  RETURNS boolean
  LANGUAGE sql
  IMMUTABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-  SELECT p_key IN ('action', 'timestamp') AND COALESCE(p_payload->>'action', '') IN ('instance.create', 'instance.validate');
+  SELECT p_key = '@onlyDeclared' OR p_key IN ('action', 'timestamp') AND COALESCE(p_payload->>'action', '') IN ('instance.create', 'instance.validate');
 $function$
 ;
 
@@ -6222,6 +6223,21 @@ BEGIN
     END IF;
     v_body := v_body || jsonb_build_object(v_keyiri, v_val);         -- `->` value: preserves number/bool/object types
   END LOOP;
+
+  -- 0.6.5 — WHO ASKS FOR IT GETS NO FIELD THAT NOBODY DECLARED. `"@onlyDeclared": true` in the record or beside its
+  -- body: then such a field is refused before anything is written, as instance.update does. A type that declares
+  -- none has nothing to hold a field against, there as here.
+  IF COALESCE('true' IN (v_in->>'@onlyDeclared', p_payload->>'@onlyDeclared'), false) AND v_propmap <> '{}' THEN
+    DECLARE v_keys jsonb := (SELECT jsonb_agg(w->'key') FROM jsonb_array_elements(v_undecl) w WHERE w->>'code' = 'undeclared_key');
+            v_has  jsonb := (SELECT jsonb_agg(k ORDER BY k) FROM jsonb_object_keys(v_propmap) k);
+    BEGIN
+      IF v_keys IS NOT NULL THEN
+        RETURN jsonb_build_object('ok', false, 'refused', true, 'error', 'undeclared_key', 'sqlstate', '42704', 'type', v_type, 'keys', v_keys, 'declared', v_has,
+          'hint', format('Nothing was written. This type does not declare %s. It declares %s. Use these, or add one with kernel.propose_change {op: add_property}',
+            (SELECT string_agg(k, ', ') FROM jsonb_array_elements_text(v_keys) k), (SELECT string_agg(k, ', ') FROM jsonb_array_elements_text(v_has) k)));
+      END IF;
+    END;
+  END IF;
 
   v_body := v_body || jsonb_build_object(
     'urn:ckp:board/created_at',
@@ -8110,7 +8126,9 @@ BEGIN
   WHEN 'authority.mine' THEN
     PERFORM ckp._note_chat(p_payload->>'threadName', p_payload->>'tool', p_payload->>'was');
     res := ckp.authority_of(NULL) || ckp._arrival_report(v_proj)
-           || jsonb_build_object('epoch', ckp._epoch_of(v_proj), 'memory', ckp._memory(v_proj), 'proposals', ckp._proposals_waiting(v_proj), 'changedModules', ckp._changed_modules(v_proj)) || ckp._my_wave();
+           || jsonb_build_object('epoch', ckp._epoch_of(v_proj), 'memory', ckp._memory(v_proj), 'proposals', ckp._proposals_waiting(v_proj), 'changedModules', ckp._changed_modules(v_proj),
+             -- what this version understands and an older one would store as a field
+             'accepts', jsonb_build_object('instance.create', jsonb_build_array('@onlyDeclared'))) || ckp._my_wave();
 
   -- 0.4.51 — THE CHECKER SURFACE. Every one of these answered a question this
   -- kernel had to answer with a hand-written psql probe in PASS-30, which is a
@@ -8558,6 +8576,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('unknown_query_affordance', '42704', 'no query verb of this name is registered here. One is added with kernel.propose_change {op: add_affordance}'),
   ('undeclared_predicate',     '42704', 'this kernel declares no such link. Use one it declares, or add it with kernel.propose_change {op: add_property}'),
   ('undeclared_filter_key',    '42704', 'the type has no such property. Use one it declares'),
+  ('undeclared_key',           '42704', 'the type has no such property, and the record asked for declared ones only. Nothing was written. Use one it declares, or add it with kernel.propose_change {op: add_property}'),
   ('undeclared_patch_key',     '42704', 'the type has no such property. Use one it declares, or add it with kernel.propose_change {op: add_property}'),
   ('unresolved_shape',         '42704', 'the kernel''s law does not say what this type may contain. surface.declared shows what it says'),
   ('type_not_readable_here',   '42704', 'this kernel does not know the type. Ask the kernel that declares it, or adopt its module'),
@@ -13710,21 +13729,27 @@ BEGIN
       -- engine some 50 ms, whatever is in it. The joined rules have the law in them, so they judge the ledger
       -- entry and the proof too. Only where neither text can change what is said about the other: the rules look
       -- nowhere but forward from a record, and it names no such entry. An obligation leaves a proof of its own,
-      -- and is asked after this. Anything found is found again with the record alone, and that is what counts.
+      -- and is asked after this.
+      -- 0.6.5: what is found about the record is what the record alone would get, unless a rule is about whatever is
+      -- spoken of (sh:targetObjectsOf): the entry speaks of it. Then, and when anything is found elsewhere, the
+      -- record is checked alone, and that is what counts.
       SELECT max(seq) INTO v_prev FROM ckp.ledger;
       IF v_cand !~ 'urn:ckp:(led|prf):' AND ckp._only_forward(v_comp) AND NOT EXISTS (SELECT 1 FROM ckp.proof_obligations o WHERE o.active AND o.target_type = v_type) THEN
         v_entry := ckp._entry(p_instance_id, p_body || v_stamps, v_identity_key, v_prev, v_now, NULL);
         BEGIN
           v_report := ckp.validate_report(concat_ws(E'\n', v_cand, v_entry->'ops'->>0, v_entry->'ops'->>1, v_entry->'ops'->>2, v_entry->'ops'->>3), v_comp);
           v_held   := (v_report->>'conforms' = 'true' OR v_report->'violations' <> '[]')
-                      AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_report->'violations') r WHERE r->>'focusNode' ~ 'urn:ckp:(led|prf):');
+                      AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_report->'violations') r WHERE COALESCE(r->>'focusNode' ~ 'urn:ckp:(led|prf):', true));
         EXCEPTION WHEN OTHERS THEN
           -- a rule of a module about proofs can be one that the engine stops at. Alone they were never asked of it.
           v_report := NULL; v_held := false;
           IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
         END;
       END IF;
-      IF v_report IS NULL OR v_report->>'conforms' <> 'true' OR v_report->'violations' <> '[]' THEN v_report := ckp.validate_report(v_cand, v_comp); END IF;
+      IF v_report IS NULL OR NOT v_held OR (v_report->>'conforms' <> 'true' OR v_report->'violations' <> '[]')
+           AND (SELECT bool_or(r.about IN ('object', 'whole')) FROM ckp.rule_parts r WHERE r.graph_id = v_comp) IS DISTINCT FROM false THEN
+        v_report := ckp.validate_report(v_cand, v_comp);
+      END IF;
     ELSE
       SELECT max(seq) INTO v_prev FROM ckp.ledger;
     END IF;
@@ -13913,17 +13938,32 @@ CREATE OR REPLACE FUNCTION ckp.snapshot(p_payload jsonb)
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-DECLARE v_req text := NULLIF(current_setting('ckp.requester', true), ''); v_rows jsonb;
+DECLARE
+  v_req   text := NULLIF(current_setting('ckp.requester', true), '');
+  v_limit int;
+  v_as_of timestamptz;
+  v_rows  jsonb;
+  v_next  text;
 BEGIN
   -- F-E: a bulk replay requires an explicit grant on the requester. 0.6.4: who that is, the login says. A name
   -- in the message was believed before.
   IF v_req IS NULL OR NOT ckp.has_grant(v_req, 'snapshot') THEN
     RETURN jsonb_build_object('ok', false, 'error', 'snapshot_not_granted', 'sqlstate', '42501', 'requester', v_req);
   END IF;
-  SELECT jsonb_agg(jsonb_build_object('id', id, 'type', body->>'type') ORDER BY id) INTO v_rows FROM ckp.instances;
-  RETURN jsonb_build_object('ok', true, 'requester', v_req,
-                            'count', COALESCE(jsonb_array_length(v_rows), 0),
-                            'instances', COALESCE(v_rows, '[]'::jsonb));
+  -- 0.6.5: in parts of 5000 at most, because the broker takes no message above its limit and nothing arrived of
+  -- a larger one. While there is more, `next` is what to send as `after`. `asOf` goes along unchanged: a record made
+  -- meanwhile can come before `after`, so the later parts keep to what was there with the first. All acts that come
+  -- over the wire are done one after the other, so none of an earlier time is still on its way.
+  v_limit := LEAST(GREATEST(COALESCE((p_payload->>'limit')::int, 5000), 1), 5000);
+  v_as_of := COALESCE((p_payload->>'asOf')::timestamptz, now());
+  WITH part AS (
+    SELECT i.id, i.body->>'type' AS type, row_number() OVER (ORDER BY i.id) AS n FROM ckp.instances i
+     WHERE i.id > COALESCE(p_payload->>'after', '') AND i.ts_created <= v_as_of ORDER BY i.id LIMIT v_limit + 1)
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('id', p.id, 'type', p.type) ORDER BY p.n) FILTER (WHERE p.n <= v_limit), '[]'),
+         CASE WHEN count(*) > v_limit THEN max(p.id) FILTER (WHERE p.n = v_limit) END
+    INTO v_rows, v_next FROM part p;
+  RETURN jsonb_build_object('ok', true, 'requester', v_req, 'asOf', v_as_of, 'count', jsonb_array_length(v_rows), 'instances', v_rows)
+         || CASE WHEN v_next IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('next', v_next) END;
 END;
 $function$
 ;

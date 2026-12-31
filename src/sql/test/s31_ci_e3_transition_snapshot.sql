@@ -88,6 +88,39 @@ BEGIN
   RESET ROLE;
 END $$;
 
+-- (d4) 0.6.5: a full copy comes in parts, each record once, and what was made meanwhile is left out.
+BEGIN;
+INSERT INTO ckp.instances(id, body, ts_created) SELECT 's31-part-'||lpad(n::text, 5, '0'), jsonb_build_object('type', 'urn:s31/Many'), now() - interval '1 minute' FROM generate_series(1, 5003) n;
+DO $$
+DECLARE res jsonb; v_as_of jsonb; v_after text; v_ids text[] := '{}'; v_parts int[] := '{}'; v_all text[] := (SELECT array_agg(id ORDER BY id) FROM ckp.instances);
+BEGIN
+  PERFORM set_config('ckp.requester', 'alice', true);
+  FOR v_limit IN 1..2 LOOP                                  -- 1: as much as there may be, 2: in parts of 2000
+    v_after := NULL; v_as_of := NULL; v_ids := '{}'; v_parts := '{}';
+    LOOP
+      SET LOCAL ROLE ck_participant;
+      res := ckp.dispatch('instance.snapshot', jsonb_strip_nulls(jsonb_build_object('after', v_after, 'asOf', v_as_of, 'limit', CASE v_limit WHEN 2 THEN 2000 END)));
+      RESET ROLE;
+      IF res->>'ok' IS DISTINCT FROM 'true' OR (res->>'count')::int <> jsonb_array_length(res->'instances') OR res->'asOf' IS NULL
+         OR v_as_of IS DISTINCT FROM NULL AND v_as_of <> res->'asOf' THEN RAISE EXCEPTION 's31 FAIL: a part says %', res - 'instances'; END IF;
+      IF v_as_of IS NULL THEN                               -- made after the first part, one of them before `after`
+        INSERT INTO ckp.instances(id, body, ts_created) SELECT x||v_limit, '{"type": "urn:s31/Late"}', clock_timestamp() FROM unnest(ARRAY['s31-aaa', 'zzz']) x; END IF;
+      v_ids := v_ids || ARRAY(SELECT x->>'id' FROM jsonb_array_elements(res->'instances') WITH ORDINALITY t(x, n) ORDER BY n); v_parts := v_parts || (res->>'count')::int;
+      v_as_of := res->'asOf'; v_after := res->>'next';
+      EXIT WHEN v_after IS NULL OR array_length(v_parts, 1) > 9;
+    END LOOP;
+    DELETE FROM ckp.instances WHERE body->>'type' = 'urn:s31/Late';
+    IF v_ids IS DISTINCT FROM v_all THEN RAISE EXCEPTION 's31 FAIL: % records in %, there are %', array_length(v_ids, 1), v_parts, array_length(v_all, 1); END IF;
+    IF v_parts[1] <> (CASE v_limit WHEN 1 THEN 5000 ELSE 2000 END) OR array_length(v_parts, 1) < 2 THEN RAISE EXCEPTION 's31 FAIL: parts of %', v_parts; END IF;
+  END LOOP;
+  -- nothing after the last one: an empty part, and no next
+  SET LOCAL ROLE ck_participant;
+  res := ckp.dispatch('instance.snapshot', jsonb_build_object('after', v_all[array_length(v_all, 1)], 'limit', 1000000));
+  IF res->>'count' <> '0' OR res ? 'next' THEN RAISE EXCEPTION 's31 FAIL: after the last one: %', left(res::text, 300); END IF;
+  RESET ROLE;
+END $$;
+ROLLBACK;
+
 -- (d3) 0.6.4: a list is no way around it. It ends at 1000 records and says that there are more.
 BEGIN;
 INSERT INTO ckp.instances(id, body) SELECT 's31-many-'||n, jsonb_build_object('type', 'urn:s31/Many') FROM generate_series(1, 1005) n;
