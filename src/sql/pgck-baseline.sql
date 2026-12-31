@@ -3874,8 +3874,9 @@ DECLARE
   N      text := 'urn:ckp:board/';
   p_type text := p_payload->>'type';
   p_kern text := p_payload->>'kernel';
-  p_n    int  := COALESCE((p_payload->>'n')::int, (p_payload->>'limit')::int,
-                          CASE WHEN p_verb='instances.last' THEN 10 ELSE 50 END);
+  -- 0.6.4: at most 1000, as in instance.query. All of them at once is a full copy, and that needs the permission.
+  p_n    int  := LEAST(COALESCE((p_payload->>'n')::int, (p_payload->>'limit')::int,
+                                CASE WHEN p_verb='instances.last' THEN 10 ELSE 50 END), 1000);
   v_res  jsonb;
   v_total bigint;
 BEGIN
@@ -8341,6 +8342,10 @@ BEGIN
   WHEN 'snapshot.bodies' THEN
     DECLARE k text := p_payload->>'kernel';
     BEGIN
+      -- 0.6.4: a full copy like instance.snapshot, with more in it, so it needs the same permission.
+      IF NOT ckp.has_grant(COALESCE(current_setting('ckp.requester', true), ''), 'snapshot') THEN
+        RETURN jsonb_build_object('ok', false, 'error', 'snapshot_not_granted', 'sqlstate', '42501', 'req', req);
+      END IF;
       res := jsonb_build_object('ok', true,
         'bodies', (SELECT coalesce(jsonb_agg(i.body ORDER BY i.id), '[]'::jsonb)
                    FROM ckp.instances i

@@ -72,16 +72,40 @@ END $$;
 
 -- (d2) 0.6.4: whose permission it is, is said by the login and never by the message.
 DO $$
-DECLARE res jsonb; who text;
+DECLARE res jsonb; who text; verb text;
 BEGIN
   SET LOCAL ROLE ck_participant;
-  FOREACH who IN ARRAY ARRAY['mallory', ''] LOOP
-    PERFORM set_config('ckp.requester', who, true);
-    res := ckp.dispatch('instance.snapshot', '{"requester":"alice"}'::jsonb);
-    IF res->>'error' IS DISTINCT FROM 'snapshot_not_granted' OR res ? 'instances' THEN RAISE EXCEPTION 's31 FAIL: % takes a snapshot by naming alice: %', who, left(res::text, 200); END IF;
+  FOREACH verb IN ARRAY ARRAY['instance.snapshot', 'snapshot.bodies'] LOOP
+    FOREACH who IN ARRAY ARRAY['mallory', ''] LOOP
+      PERFORM set_config('ckp.requester', who, true);
+      res := ckp.dispatch(verb, '{"requester":"alice"}'::jsonb);
+      IF res->>'error' IS DISTINCT FROM 'snapshot_not_granted' OR res ?| ARRAY['instances', 'bodies'] THEN RAISE EXCEPTION 's31 FAIL: "%" gets % by naming alice: %', who, verb, left(res::text, 200); END IF;
+    END LOOP;
+    PERFORM set_config('ckp.requester', 'alice', true);
+    res := ckp.dispatch(verb, '{}'::jsonb);
+    IF res->>'ok' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION 's31 FAIL: alice may, and % says %', verb, left(res::text, 200); END IF;
   END LOOP;
   RESET ROLE;
 END $$;
+
+-- (d3) 0.6.4: a list is no way around it. It ends at 1000 records and says that there are more.
+BEGIN;
+INSERT INTO ckp.instances(id, body) SELECT 's31-many-'||n, jsonb_build_object('type', 'urn:s31/Many') FROM generate_series(1, 1005) n;
+DO $$
+DECLARE res jsonb; verb text;
+BEGIN
+  SET LOCAL ROLE ck_participant;
+  PERFORM set_config('ckp.requester', 'mallory', true);
+  FOREACH verb IN ARRAY ARRAY['instances.list', 'instances.last'] LOOP
+    res := ckp.dispatch(verb, '{"limit":1000000}'::jsonb);
+    IF jsonb_array_length(res->'instances') <> 1000 OR res->'completeness'->>'verdict' IS DISTINCT FROM 'truncated' THEN
+      RAISE EXCEPTION 's31 FAIL: % gives % records, %', verb, jsonb_array_length(res->'instances'), res->'completeness'; END IF;
+    res := ckp.dispatch(verb, '{"limit":3}'::jsonb);
+    IF jsonb_array_length(res->'instances') <> 3 THEN RAISE EXCEPTION 's31 FAIL: % does not keep to a limit of 3', verb; END IF;
+  END LOOP;
+  RESET ROLE;
+END $$;
+ROLLBACK;
 
 -- (e) the legacy snapshot.board still works (alias window — no grant required).
 DO $$

@@ -40,6 +40,10 @@ All notable changes to `pgCK` are logged here.
 - `instance.snapshot` goes by the login that asks. It took the name from the message, so a caller who knew a name with the
   `snapshot` permission got what that permission gives: the id and the type of every record. No door has such a permission unless
   its operator gave it. Whoever has it no longer needs to name themselves.
+- `snapshot.bodies`, which gives the records with all their fields, needs the same permission. It asked for none.
+- `instances.list` and `instances.last` give at most 1000 records, as `instance.query` does, and `completeness` says that there
+  are more. Any number was taken before.
+- A single record can be read by every login of the door, as before.
 
 ## 0.6.3 — 2026-12-31
 

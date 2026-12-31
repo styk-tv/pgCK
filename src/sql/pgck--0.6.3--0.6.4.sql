@@ -462,6 +462,78 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp._query(p_verb text, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  N      text := 'urn:ckp:board/';
+  p_type text := p_payload->>'type';
+  p_kern text := p_payload->>'kernel';
+  -- 0.6.4: at most 1000, as in instance.query. All of them at once is a full copy, and that needs the permission.
+  p_n    int  := LEAST(COALESCE((p_payload->>'n')::int, (p_payload->>'limit')::int,
+                                CASE WHEN p_verb='instances.last' THEN 10 ELSE 50 END), 1000);
+  v_res  jsonb;
+  v_total bigint;
+BEGIN
+  IF p_verb = 'instance.get' THEN
+    -- 0.4.90 (§3 id-form, operator ruling 2026-08-29). This passed the RAW id to
+    -- _envelope, which looks up ckp.instances.id — the BARE form only. Every other
+    -- form the substrate itself emits (`ckp://Type#id` for 82 of 98 rows on the
+    -- measured bench, `urn:ckp:…`) missed, and the reply was `ok:true,
+    -- instance:null` — a CONFIDENT ABSENCE about an id the substrate minted. Two
+    -- independent clients built the same private query+filter lens to work around
+    -- it, which is the proof it belongs here. _resolve_id already handled all three
+    -- forms; this call site simply never asked it.
+    --
+    -- The ruling has two halves and both ship: resolve every emitted form, AND
+    -- never null on an id we minted — an unknown id REFUSES, naming the forms.
+    DECLARE
+      v_rid text := ckp._resolve_id(p_payload->>'id');
+      v_env jsonb;
+    BEGIN
+      IF p_payload->>'id' IS NULL OR btrim(p_payload->>'id') = '' THEN
+        RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'code', 'id_required',
+          'hint', 'send `id`: the record to read, by its id or its @id', 'error', 'instance.get: id required');
+      END IF;
+      v_env := ckp._envelope(v_rid);
+      IF v_env IS NULL THEN
+        RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'code', 'unknown_instance',
+          'error', format('instance.get: no instance resolves %L. Accepted forms are the '
+                          'bare id (vote-123…), the stamped @id (ckp://Type#vote-123…), and '
+                          'urn:ckp:instance:<id>. A confident null here would be worse than '
+                          'this refusal — if you minted this id from a reply, that reply is '
+                          'the form to send back.', p_payload->>'id'));
+      END IF;
+      RETURN jsonb_build_object('ok', true, 'instance', v_env);
+    END;
+  ELSIF p_verb = 'instances.count' THEN
+    SELECT count(*) INTO v_total FROM ckp.instances
+      WHERE (p_type IS NULL OR body->>'type'=p_type OR body->>'type' LIKE '%'||p_type)
+        AND (p_kern IS NULL OR body->>(N||'target_kernel')=p_kern);
+    -- a count IS its own total: returned = total, verdict measured 'complete'
+    RETURN jsonb_build_object('ok', true, 'count', v_total)
+      || ckp._read_verdict(v_total::int, NULL, v_total);
+  ELSE  -- instances.list / instances.last
+    v_res := jsonb_build_object('ok', true, 'count', (
+        SELECT count(*) FROM ckp.instances
+        WHERE (p_type IS NULL OR body->>'type'=p_type OR body->>'type' LIKE '%'||p_type)
+          AND (p_kern IS NULL OR body->>(N||'target_kernel')=p_kern)),
+      'instances', COALESCE((
+        SELECT jsonb_agg(ckp._envelope(id) ORDER BY ts DESC)
+        FROM (SELECT id, ts_created ts FROM ckp.instances
+          WHERE (p_type IS NULL OR body->>'type'=p_type OR body->>'type' LIKE '%'||p_type)
+            AND (p_kern IS NULL OR body->>(N||'target_kernel')=p_kern)
+          ORDER BY ts_created DESC LIMIT p_n) s), '[]'::jsonb));
+    v_res := v_res || ckp._read_verdict(jsonb_array_length(v_res->'instances'), p_n, (v_res->>'count')::bigint);
+    RETURN v_res;
+  END IF;
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._nt(p_term smallint, p_value text, p_datatype text, p_language text)
  RETURNS text
  LANGUAGE sql
@@ -1564,6 +1636,10 @@ BEGIN
   WHEN 'snapshot.bodies' THEN
     DECLARE k text := p_payload->>'kernel';
     BEGIN
+      -- 0.6.4: a full copy like instance.snapshot, with more in it, so it needs the same permission.
+      IF NOT ckp.has_grant(COALESCE(current_setting('ckp.requester', true), ''), 'snapshot') THEN
+        RETURN jsonb_build_object('ok', false, 'error', 'snapshot_not_granted', 'sqlstate', '42501', 'req', req);
+      END IF;
       res := jsonb_build_object('ok', true,
         'bodies', (SELECT coalesce(jsonb_agg(i.body ORDER BY i.id), '[]'::jsonb)
                    FROM ckp.instances i
