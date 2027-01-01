@@ -151,8 +151,13 @@ EXCEPTION WHEN query_canceled OR OTHERS THEN
     WHEN SQLSTATE = 'CK067' THEN SQLERRM::jsonb
     WHEN SQLSTATE = '54000' AND p_verb = 'code.query' THEN code.refused('question_too_large', '54000', 'this question goes further than the engine follows, and a part of the answer would look like all of it. '
       'A path with + or * has at most 1024 steps and a million pairs: name its graph and where it begins or ends, or ask for fewer steps at a time. With GRAPH ?g it begins everywhere. The engine says: '||SQLERRM)
+    -- its own 0A000 means at the door that there is no such command
+    WHEN SQLSTATE = '0A000' AND p_verb = 'code.query' THEN code.refused('unsupported_question', '22023', 'the engine cannot answer a question of this form. Ask it in another one, or in two. For what is in one graph and not in another, '
+      'write MINUS { GRAPH <the other> { … } }, which it knows, in place of NOT EXISTS. The engine says: '||SQLERRM,
+      '{"found": "a form the engine cannot answer"}')
     WHEN SQLSTATE = '57014' THEN code.refused('took_too_long', '57014', CASE p_verb WHEN 'code.query' THEN 'it did not finish in time, with the waiting for others. Ask for less: fewer patterns, or a pattern that names more'
                                                                          ELSE 'it did not finish in time, and nothing was changed. Send it again' END)
-    ELSE code.refused('code_failed', SQLSTATE, SQLERRM) END;
+    -- a fault and no refusal: what the engine called it stands beside it, because at the door its code may mean something else
+    ELSE jsonb_build_object('ok', false, 'error', 'code_failed', 'code', 'code_failed', 'sqlstate', 'XX000', 'hint', SQLERRM, 'engine', SQLSTATE) END;
 END;
 $$;

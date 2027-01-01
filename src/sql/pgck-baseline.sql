@@ -8728,7 +8728,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('invalid_graph',              '22023', 'a wave notes a moment, a commit, an address and a checksum of a code graph, never the graph. The reply''s `hint` says how'),
   ('code_closed',                '0A000', 'this door has no database for code graphs. Whoever runs it names one in pgck.code_database'),
   ('code_away',                  '57P03', 'the worker of the database for code graphs is not there at the moment. Nothing was done, so try again in a few seconds'),
-  ('unsupported_question',       '22023', 'a question about code names its graph in GRAPH, and asks for nothing outside this door. The reply''s `found` says what is in the way'),
+  ('unsupported_question',       '22023', 'this question has a form that is not answered here. The reply''s `found` says what is in the way. One about code names its graph in GRAPH, and asks for nothing outside this door'),
   ('not_your_graph',             '42501', 'a code graph is added to and dropped by the workspace that loaded it'),
   ('no_such_graph',              '42704', 'no code graph was loaded under this address, or it was dropped. code.graphs lists those that are here'),
   ('graph_closed',               '55000', 'this code graph is complete, so nothing is added to it'),
@@ -14981,6 +14981,8 @@ BEGIN
                             'rows', COALESCE(v_rows, '[]'::jsonb));
 EXCEPTION WHEN program_limit_exceeded THEN
   RETURN jsonb_build_object('ok', false, 'error', 'question_too_large', 'sqlstate', '54000', 'verb', p_verb);
+WHEN feature_not_supported THEN   -- 0A000 as it comes would say that there is no such command
+  RETURN jsonb_build_object('ok', false, 'error', 'unsupported_question', 'sqlstate', '22023', 'verb', p_verb, 'found', 'a form the engine cannot answer', 'engine', SQLERRM);
 WHEN OTHERS THEN
   RETURN jsonb_build_object('ok', false, 'error', SQLERRM, 'sqlstate', SQLSTATE);
 END;

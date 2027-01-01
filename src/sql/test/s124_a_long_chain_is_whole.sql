@@ -18,6 +18,8 @@ SELECT pgrdf.parse_turtle((SELECT string_agg(format('<urn:s124:%s:%s> <https://c
   FROM (VALUES ('a', 300), ('b', 1100)) v(c, len) CROSS JOIN LATERAL generate_series(1, v.len) n), pgrdf.add_graph('urn:ckp:s124/kernel/ck')) \g /dev/null
 INSERT INTO ckp.plans (kernel, verb, epoch, plan) VALUES ('s124', 's124.behind', 1,
   '{"kind": "sparql", "params": ["from"], "statement": "SELECT ?x WHERE { GRAPH <urn:ckp:s124/kernel/ck> { <urn:s124:$from$:1> <https://conceptkernel.org/ontology/v3.11/core#link>+ ?x } }"}');
+INSERT INTO ckp.plans (kernel, verb, epoch, plan) VALUES ('s124', 's124.either', 1,
+  '{"kind": "sparql", "params": [], "statement": "SELECT ?x WHERE { GRAPH <urn:ckp:s124/kernel/ck> { ?x <urn:s124:p> ?o . { ?x <urn:s124:q> ?n } UNION { ?x <urn:s124:r> ?n } } }"}');
 SELECT set_config('ckp.project', 's124', false) \g /dev/null
 CREATE TEMP TABLE r AS SELECT c, ckp.dispatch('instance.reach', jsonb_build_object('from', 'urn:s124:'||c||':1', 'via', 'https://conceptkernel.org/ontology/v3.11/core#link')) AS reach,
   ckp._refusal_envelope(ckp.run_query_affordance('s124.behind', jsonb_build_object('from', c))) AS asked FROM unnest(ARRAY['a', 'b']) c;
@@ -27,6 +29,8 @@ SELECT pg_temp.ok('2 so does a question a kernel registered', (asked->>'ok')::bo
 SELECT pg_temp.ok('3 and a longer one is refused, not cut: '||k, v @> '{"ok":false,"refused":true,"error":"question_too_large","code":"question_too_large","sqlstate":"54000"}' AND length(v->>'hint') > 40 AND NOT v ?| ARRAY['reached', 'rows'], v::text)
   FROM r CROSS JOIN LATERAL (VALUES ('reach', reach), ('a question', asked)) x(k, v) WHERE c = 'b';
 SELECT pg_temp.ok('4 for others in this session nothing is set', current_setting('pgrdf.path_max_depth') = '64' AND current_setting('pgrdf.on_path_truncation') = 'warn');
+SELECT pg_temp.ok('5 what the engine cannot answer is refused, and not as a missing command', v @> '{"ok":false,"refused":true,"error":"unsupported_question","sqlstate":"22023"}' AND length(v->>'engine') > 10, v::text)
+  FROM (SELECT ckp._refusal_envelope(ckp.run_query_affordance('s124.either', '{}')) AS v) x;
 
 -- what this test put in is gone again
 SELECT pgrdf.drop_graph(pgrdf.graph_id('urn:ckp:s124/kernel/ck'), true) \g /dev/null

@@ -294,7 +294,7 @@ fn busy() -> Value {
 }
 
 fn failed(told: &str) -> Value {
-    json!({"ok": false, "error": "code_failed", "code": "code_failed", "hint": told})
+    json!({"ok": false, "error": "code_failed", "code": "code_failed", "sqlstate": "XX000", "hint": told})
 }
 
 /// Every reply of the door carries what the caller called its request.

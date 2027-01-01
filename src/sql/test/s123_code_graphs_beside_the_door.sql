@@ -153,6 +153,13 @@ CALL pg_temp.act('l15', 'one', 'code.load', pg_temp.part('long', 1, 1100));
 CALL pg_temp.act('q11', 'one', 'code.query', '{"query":"SELECT ?x WHERE { GRAPH <https://x.org/long> { <urn:f:1> <urn:calls>+ ?x } }"}');
 SELECT pg_temp.want('B16b or refused where the engine does not reach it', 'q11', $$$1 @> '{"ok":false,"refused":true,"error":"question_too_large","sqlstate":"54000"}' AND NOT $1 ? 'rows'$$);
 CALL pg_temp.act('d3', 'one', 'code.drop', '{"graph":"https://x.org/long"}');
+CALL pg_temp.act('q12', 'one', 'code.query', '{"query":"SELECT ?s ?n WHERE { GRAPH <https://x.org/one> { ?s <urn:calls> ?o . { ?s <urn:name> ?n } UNION { ?s <urn:line> ?n } } }"}');
+SELECT pg_temp.want('B16c what the engine cannot answer is refused, and not as a missing command', 'q12', $$$1 @> '{"ok":false,"refused":true,"error":"unsupported_question","sqlstate":"22023"}' AND $1->>'hint' LIKE '%The engine says: _%'$$);
+-- what two builds differ in, which is what the graphs of a wave are for. `two` has f:199 to f:203, `one` f:1 to f:200
+CALL pg_temp.act('q13', 'one', 'code.query', '{"query":"SELECT ?s ?p ?o WHERE { GRAPH <https://x.org/two> { ?s ?p ?o } MINUS { GRAPH <https://x.org/one> { ?s ?p ?o } } }"}');
+SELECT pg_temp.want('B16d what one graph has and another has not is one question', 'q13', $$jsonb_array_length($1->'rows') = 9 AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements($1->'rows') x WHERE x->>'s' NOT IN ('urn:f:201', 'urn:f:202', 'urn:f:203'))$$);
+CALL pg_temp.act('q14', 'one', 'code.query', '{"query":"SELECT ?s WHERE { GRAPH <https://x.org/two> { ?s ?p ?o } FILTER NOT EXISTS { GRAPH <https://x.org/one> { ?s ?p ?o } } }"}');
+SELECT pg_temp.want('B16e and the form the engine does not know says how', 'q14', $$$1->>'error' = 'unsupported_question' AND $1->>'hint' LIKE '%MINUS { GRAPH%'$$);
 -- what the time limit does. The worker sets it; here the session does.
 SET statement_timeout = 300;
 CALL pg_temp.act('t1', 'one', 'code.query', '{"query":"SELECT (count(*) AS ?n) WHERE { GRAPH <https://x.org/one> { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i . ?j ?k ?l } }"}');

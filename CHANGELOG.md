@@ -63,6 +63,8 @@ All notable changes to `pgCK` are logged here.
 - `code.query {query, limit?}`: a SELECT or an ASK over graphs that the question names with `GRAPH`. At most 1,000 rows and 10 seconds,
   waiting included, and `more` says when there are others. It runs as a role that can only read. `FROM`, `SERVICE` and a pattern outside
   `GRAPH` are refused, because the engine would leave them out or look through every graph without a word.
+- What two builds differ in is one question: `GRAPH <new> { ?s ?p ?o } MINUS { GRAPH <old> { ?s ?p ?o } }`. A form the engine cannot answer
+  is refused as `unsupported_question`, here and for the questions a kernel registered.
 - `code.graphs`: what is there, also what is not complete yet, with its workspace, its number of statements and when. `code.drop {graph}`: for
   the workspace that loaded it, and for the person.
 - Every workspace of the door can read all of them.
