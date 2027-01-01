@@ -2,7 +2,8 @@
 -- a copy on its own side and puts it back on a new one.
 --
 -- Part A: what a copy has. Part B: the door is lost, and two files bring everything back. Part C: a file says no yes
--- for the person. Part D: a file that was changed, or is not one's own. Part E: afterwards life goes on.
+-- for the person. Part D: a file that was changed, or is not one's own. Part E: afterwards life goes on. Part F: a file
+-- without the words a person said, as one may be kept in a repository, and then the full one.
 \set ON_ERROR_STOP on
 SET client_min_messages = notice;
 
@@ -216,4 +217,24 @@ SELECT pg_temp.ok('two on one topic are named, and the newer one counts', r->'sa
 SELECT pg_temp.act('y3', 'kay-s118-one_b', 'wave.status', '{"wave":"s118 wave"}') \g /dev/null
 SELECT pg_temp.ok('the wave has its seats, its times and its names', (SELECT jsonb_agg(s - ARRAY['lastSeen', 'mine', 'quote', 'quoted'] ORDER BY s->>'chat') FROM jsonb_array_elements(r->'seats') s WHERE s->>'chat' = 'a')
   = (SELECT jsonb_agg(s - ARRAY['lastSeen', 'mine', 'quote', 'quoted'] ORDER BY s->>'chat') FROM jsonb_array_elements(pg_temp.r('old-w1')->'seats') s WHERE s->>'chat' = 'a'), r->>'seats') FROM res WHERE k = 'y3';
+
+-- ── F. the words a person said may be missing in a file ───────────────────────
+SELECT pg_temp.lose(), pg_temp.act('hi4', 'kay-s118-one_b', 'authority.mine') \g /dev/null
+INSERT INTO res SELECT k||'-short', r || jsonb_build_object('records', (SELECT jsonb_agg(x - 'words' ORDER BY n) FROM jsonb_array_elements(r->'records') WITH ORDINALITY e(x, n))) FROM res WHERE k = 'one';
+CREATE FUNCTION pg_temp.idof(p_k text) RETURNS text LANGUAGE sql AS $$ SELECT substring(pg_temp.id(p_k) from '#(.*)$') $$;
+SELECT x->>'id' AS sid FROM res, jsonb_array_elements(r->'records') x WHERE k = 'one' AND x->'body'->>'type' = pg_temp.c('Seat') AND x->'words' ? 'quote' \gset
+SELECT pg_temp.back('z1', 'kay-s118-one_b', 'one-short') \g /dev/null
+SELECT pg_temp.ok('a file without the words brings back the rest, and says whose words are missing', pg_temp.sum_of('z1', 'restored') = 17 AND pg_temp.sum_of('z1', 'refused') = 0
+  AND (SELECT jsonb_agg(w ORDER BY w) FROM jsonb_array_elements_text(r->'withoutWords') w) = (SELECT jsonb_agg(w ORDER BY w) FROM unnest(ARRAY[pg_temp.idof('said'), :'sid']) w), r->>'withoutWords') FROM res WHERE k = 'z1-0';
+SELECT pg_temp.ok('they do not prove without them', NOT ckp.verify(pg_temp.idof('said')) AND NOT ckp.verify(:'sid') AND ckp.verify(pg_temp.idof('early')), NULL);
+CREATE TEMP TABLE was AS SELECT i.id, i.body, l.n FROM ckp.instances i CROSS JOIN LATERAL (SELECT count(*) AS n FROM ckp.ledger g WHERE g.instance_id = i.id) l WHERE i.body->>pg_temp.c('producedBy') = 'urn:ckp:s118-one/kernel/ck';
+SELECT pg_temp.back('z2', 'kay-s118-one_b', 'one') \g /dev/null
+SELECT pg_temp.ok('the full file adds the words', pg_temp.r('z2-0') @> '{"restored":0,"already":17,"refused":[],"withoutWords":[]}', pg_temp.r('z2-0')::text);
+SELECT pg_temp.ok('and now they prove', ckp.verify(pg_temp.idof('said')) AND ckp.verify(:'sid'), NULL);
+SELECT pg_temp.ok('nothing else was written', NOT EXISTS (SELECT 1 FROM was w JOIN ckp.instances i USING (id) WHERE i.body <> w.body OR w.n <> (SELECT count(*) FROM ckp.ledger g WHERE g.instance_id = w.id)), NULL);
+SELECT pg_temp.act('z3', 'kay-s118-one_b', 'kernel.copy') \g /dev/null
+SELECT pg_temp.ok('a copy has them again', (SELECT jsonb_agg(x->'words' ORDER BY x->>'id') FROM res, jsonb_array_elements(r->'records') x WHERE k = 'z3' AND NOT x ? 'from') = (SELECT jsonb_agg(x->'words' ORDER BY x->>'id') FROM res, jsonb_array_elements(r->'records') x WHERE k = 'one' AND NOT x ? 'from'), NULL);
+-- words that are here are not replaced, and what was made here gets none from a file
+SELECT pg_temp.act('z4', 'kay-s118-one_b', 'kernel.restore', jsonb_build_object('file', 'sha256:'||repeat('a', 64), 'records', jsonb_build_array(pg_temp.rec('one', pg_temp.id('said')) || '{"words":{"quote":"zebra other"}}', pg_temp.rec('one', pg_temp.id('early')) || '{"words":{"quote":"zebra made up"}}'))) \g /dev/null
+SELECT pg_temp.ok('a file does not replace words, nor add them where none were said', (SELECT q.quote FROM ckp.quotes q WHERE q.decision = pg_temp.idof('said')) = 'zebra words' AND NOT EXISTS (SELECT 1 FROM ckp.quotes q WHERE q.decision = pg_temp.idof('early')) AND ckp.verify(pg_temp.idof('early')), pg_temp.r('z4')::text);
 \echo s118 done

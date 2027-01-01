@@ -37,6 +37,7 @@ services:
       - ${CK_EXT_DIR:-../src/target/ext}:/ext:ro
       - ../ontology:/ontology:ro
       - ../tests/examples:/examples:ro
+      - ../src/sql:/sql:ro
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     # Over TCP: the image's first-run setup server only listens on a socket.
     healthcheck:

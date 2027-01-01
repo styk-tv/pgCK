@@ -26,6 +26,8 @@ All notable changes to `pgCK` are logged here.
   not ask (`not-asked`).
 - No file says yes for the person either. What they had confirmed comes back as reported, the reply names it in `lowered`, and it is
   confirmed again when they put the file back with their own login.
+- A file may leave out the words a person said, for instance because it is kept in a repository. `withoutWords` names the records
+  that came back without them, and the full file adds the words later. It never replaces words that are there.
 - A claim that came back says so: `restored` in `decision.recall` and `decision.in_force`, with the workspaces whose yes is not there
   yet. In the law these are `ckp:restoredFrom`, `recordedAt`, `recordedDigest`, `recordedBasis` and `recordedBy`.
 - `authority.mine` names the database it speaks for (`door`), so a client sees that it is another one than that of its file.
@@ -47,8 +49,28 @@ All notable changes to `pgCK` are logged here.
 - `wave.update` takes `graph`, `{"moment": "start", "commit": "…", "address": "https://…", "digest": "sha256:…"}`: a workspace made
   the graph of this commit at the start of the wave, at its `end` or for a `release`, and where it is. One for each workspace and
   moment, and a later note puts an earlier one right. `wave.status` shows them all in `graphs`.
-- It is a record of its own, `ckp:CodeGraph`, so a copy of the workspace has it and a file brings it back. The graph itself never
-  goes through the door. It can be made again from the commit.
+- It is a record of its own, `ckp:CodeGraph`, so a copy of the workspace has it and a file brings it back. The graph itself is not
+  in the copy. It can be made again from the commit.
+
+**Graphs of the code can be loaded and asked through the door**
+
+- They are in a database of their own, which `pgck.code_database` names, in the same PostgreSQL. `compose/door.yml` makes one called
+  `code`. Nothing of it reaches the store of the door, and without the setting these four commands answer `code_closed`.
+- `code.load {graph, text?, done?}`: statements as N-Triples in whole lines, at most 786,432 bytes at a time. The same part twice does no
+  harm, and every reply has the number of statements so far. `done` is the number there should be: if it is right the graph is
+  closed for good, if not the reply says both (`not_complete`). Only the workspace that began a graph adds to it. A line with an unnamed
+  node is refused, and so is a load that would give one word two numbers.
+- `code.query {query, limit?}`: a SELECT or an ASK over graphs that the question names with `GRAPH`. At most 1,000 rows and 10 seconds,
+  waiting included, and `more` says when there are others. It runs as a role that can only read. `FROM`, `SERVICE` and a pattern outside
+  `GRAPH` are refused, because the engine would leave them out or look through every graph without a word.
+- `code.graphs`: what is there, also what is not complete yet, with its workspace, its number of statements and when. `code.drop {graph}`: for
+  the workspace that loaded it, and for the person.
+- Every workspace of the door can read all of them.
+- A second worker of pgCK answers these. A question of 10 seconds does not hold up what others ask the door meanwhile.
+
+**The client in the door file**
+
+- `compose/door.yml` fetches CK.Lib.Js 1.8.0.
 
 **A schedule records only what is new**
 

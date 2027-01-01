@@ -39,7 +39,7 @@ jobs:
       - run: cargo test --no-default-features --features pg18,embedded-nats nats::router::tests
       # The login and message path. The default features leave this code out, so nothing
       # compiled these tests until 0.5.2. Locally: just test-login
-      - run: cargo test --locked --no-default-features --features pg18,nats-client --lib -- auth_callout jwt_verify nats_client inbound_dispatch
+      - run: cargo test --locked --no-default-features --features pg18,nats-client --lib -- auth_callout jwt_verify nats_client inbound_dispatch code_question code_worker
 
   clippy:
     runs-on: ubuntu-22.04

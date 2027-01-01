@@ -72,6 +72,12 @@ mod auth_callout;
 #[cfg(feature = "nats-client")]
 mod inbound_dispatch;
 
+// Graphs of the code, in a database beside the door, with a worker of its own.
+#[cfg(feature = "nats-client")]
+mod code_question;
+#[cfg(feature = "nats-client")]
+mod code_worker;
+
 // GUCs for the `nats-client` profile. Registered once in _PG_init and
 // read on bgworker boot (S4 step 5). Defaults make the canonical
 // in-container bundle layout work out of the box: pgCK talks to the
@@ -119,6 +125,20 @@ static PGCK_LOCAL_AUDIENCE: pgrx::GucSetting<Option<std::ffi::CString>> =
 #[cfg(feature = "nats-client")]
 static PGCK_NATS_ACCOUNT_SEED: pgrx::GucSetting<Option<std::ffi::CString>> =
     pgrx::GucSetting::<Option<std::ffi::CString>>::new(None);
+
+// The database for graphs of the code. Empty: this door has none, and no second worker starts.
+#[cfg(feature = "nats-client")]
+static PGCK_CODE_DATABASE: pgrx::GucSetting<Option<std::ffi::CString>> =
+    pgrx::GucSetting::<Option<std::ffi::CString>>::new(None);
+
+#[cfg(feature = "nats-client")]
+fn code_database() -> Option<String> {
+    PGCK_CODE_DATABASE
+        .get()
+        .as_ref()
+        .map(|s| s.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
+}
 
 /// Snapshot of the `pgck.nats_url` GUC. Read by bgworker boot to
 /// connect the async-nats client; default makes the in-container
@@ -531,6 +551,25 @@ pub extern "C-unwind" fn _PG_init() {
             pgrx::GucContext::Sighup,
             pgrx::GucFlags::default(),
         );
+        pgrx::GucRegistry::define_string_guc(
+            c"pgck.code_database",
+            c"Database for graphs of the code, beside the one of the door",
+            c"It has to be there; pgCK puts pgRDF and what else it needs into it. Every workspace on \
+              this door can read every graph in it. Empty = the door keeps no code graphs.",
+            &PGCK_CODE_DATABASE,
+            pgrx::GucContext::Postmaster,
+            pgrx::GucFlags::default(),
+        );
+        if code_database().is_some() {
+            BackgroundWorkerBuilder::new("pgck-code")
+                .set_function("pgck_code_main")
+                .set_library("pgck")
+                .enable_spi_access()
+                .set_start_time(BgWorkerStartTime::RecoveryFinished)
+                // the database may be made only after this start
+                .set_restart_time(Some(Duration::from_secs(5)))
+                .load();
+        }
     }
 
     BackgroundWorkerBuilder::new("pgck-bridge")
@@ -567,6 +606,24 @@ pub extern "C-unwind" fn pgck_bridge_main(_arg: pg_sys::Datum) {
         bgworker::tick();
     }
     log!("pgck: bridge worker exiting");
+}
+
+/// The worker of the database for code graphs (see `code_worker`).
+#[cfg(feature = "nats-client")]
+#[no_mangle]
+#[pg_guard]
+pub extern "C-unwind" fn pgck_code_main(_arg: pg_sys::Datum) {
+    BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
+    let db = code_database().unwrap_or_default();
+    BackgroundWorker::connect_worker_to_spi(Some(db.as_str()), None);
+    code_worker::prepare();
+    bgworker::can_be_woken();
+    nats_client::init(nats_url(), None);
+    nats_client::init_code(nats_url());
+    while BackgroundWorker::wait_latch(Some(Duration::from_secs(5))) {
+        code_worker::tick();
+    }
+    log!("pgck: code worker exiting");
 }
 
 /// Extension version. The minimal real thing a PG client can call:

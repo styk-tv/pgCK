@@ -8,7 +8,8 @@
 #   setup   fetches the released parts named below and makes the broker's keys, once, then exits
 #   nats    the broker; pgCK decides every login
 #   db      PostgreSQL with pgCK and pgRDF
-#   law     brings the database to the version of the parts and loads the law, then exits
+#   law     brings the database to the version of the parts and loads the law, then exits. It also
+#           makes the second database, `code`, for graphs of the code. pgCK fills that one itself
 #   web     /cklib/ (the client) and /wss (the wire). The only address, and only on this computer
 #
 # Whose it is: the door and every kernel on it belong to one person, the user of the account it
@@ -25,9 +26,9 @@ name: pgck-local
 x-parts: &parts
   # The registry's own digest, or a release tag. ARCH becomes amd64 or arm64.
   PGCK: ghcr.io/styk-tv/pgck:0.6.5-pg18-nats-ARCH
-  # pgRDF 0.6.44 and CK.Lib.Js 1.7.0
+  # pgRDF 0.6.44 and CK.Lib.Js 1.8.0
   PGRDF: ghcr.io/styk-tv/pgrdf-bundle@sha256:1bdc412534c009ac8c4d0242bbb76229b78d51184ec7be7cd5cdb35428014558
-  CKLIB: ghcr.io/conceptkernel/ck-lib-js@sha256:aaf9ff459a1539d08663abe0742669a11cfbf733a4a3aec07b4b7b0273a31f46
+  CKLIB: ghcr.io/conceptkernel/ck-lib-js@sha256:d4a6da96a6cced31fefee31734bb524838791f602e12eed8286f9f9d15a22f93
 
 services:
   setup:
@@ -89,7 +90,9 @@ services:
     entrypoint: [sh, -ec]
     command:
       - |
-        PGPASSWORD=$$(cat /conf/db-password) exec psql -h db -U pgck -d pgck -v ON_ERROR_STOP=1 -q \
+        export PGPASSWORD=$$(cat /conf/db-password) PGHOST=db PGUSER=pgck
+        psql -d pgck -Atc "SELECT datname FROM pg_database" | grep -qx code || createdb code
+        exec psql -d pgck -v ON_ERROR_STOP=1 -q \
           -c 'CREATE EXTENSION IF NOT EXISTS pgck CASCADE' \
           -c 'ALTER EXTENSION pgrdf UPDATE' -c 'ALTER EXTENSION pgck UPDATE' \
           -c 'CALL ckp.boot()'
@@ -238,6 +241,7 @@ configs:
         "dynamic_library_path = '/ext/lib:" + String.fromCharCode(36) + "libdir'",
         "extension_control_path = '/ext/share:" + String.fromCharCode(36) + "system'",
         "pgck.worker_database = 'pgck'",
+        "pgck.code_database = 'code'",
         "pgck.nats_url = 'nats://pgck_worker:" + keys.worker + "@nats:4222'",
         "pgck.nats_account_seed = '" + keys.seed + "'",
         'pgck.admit_anonymous = off',

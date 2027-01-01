@@ -528,7 +528,12 @@ INSERT INTO ckp.affordance_registry (kernel, verb, in_topic, plane) VALUES
   ('pgck','wave.join',            'input.kernel.pgck.action.wave.join',            'instance'),
   ('pgck','wave.leave',           'input.kernel.pgck.action.wave.leave',           'instance'),
   ('pgck','wave.close',           'input.kernel.pgck.action.wave.close',           'instance'),
-  ('pgck','wave.status',          'input.kernel.pgck.action.wave.status',          'instance')
+  ('pgck','wave.status',          'input.kernel.pgck.action.wave.status',          'instance'),
+  -- 0.6.6 — graphs of the code, in a database beside this one
+  ('pgck','code.load',            'input.kernel.pgck.action.code.load',            'instance'),
+  ('pgck','code.query',           'input.kernel.pgck.action.code.query',           'instance'),
+  ('pgck','code.graphs',          'input.kernel.pgck.action.code.graphs',          'instance'),
+  ('pgck','code.drop',            'input.kernel.pgck.action.code.drop',            'instance')
 ON CONFLICT (kernel, verb) DO NOTHING;
 
 -- Fifth member (#48): the governed concept.match plan — the ONLY static
@@ -8195,12 +8200,17 @@ BEGIN
   WHEN 'integrity.check' THEN
     res := ckp.integrity_check(v_proj);
 
+  -- 0.6.6: looked at here, answered by the worker of the other database
+  WHEN 'code.load', 'code.query', 'code.graphs', 'code.drop' THEN
+    res := ckp._code_call(p_verb, p_payload);
+
   WHEN 'authority.mine' THEN
     PERFORM ckp._note_chat(p_payload->>'threadName', p_payload->>'tool', p_payload->>'was');
     res := ckp.authority_of(NULL) || ckp._arrival_report(v_proj)
            || jsonb_build_object('epoch', ckp._epoch_of(v_proj), 'memory', ckp._memory(v_proj), 'proposals', ckp._proposals_waiting(v_proj), 'changedModules', ckp._changed_modules(v_proj),
              -- what this version understands and an older one would store as a field
-             'accepts', '{"instance.create": ["@onlyDeclared"], "decision.record": ["places"], "decision.in_force": ["workspace"], "decision.object": ["ask"], "decision.answer": ["agrees"], "decision.concede": [], "chat.recall": ["chat", "wave", "since"], "wave.open": ["design"], "wave.update": ["wave", "goal", "design", "graph"], "kernel.copy": ["since", "after", "limit"], "kernel.restore": ["file", "records", "chats"]}'::jsonb,
+             'accepts', '{"instance.create": ["@onlyDeclared"], "decision.record": ["places"], "decision.in_force": ["workspace"], "decision.object": ["ask"], "decision.answer": ["agrees"], "decision.concede": [], "chat.recall": ["chat", "wave", "since"], "wave.open": ["design"], "wave.update": ["wave", "goal", "design", "graph"], "kernel.copy": ["since", "after", "limit"], "kernel.restore": ["file", "records", "chats"]}'::jsonb
+                        || CASE WHEN ckp._code_database() IS NULL THEN '{}' ELSE '{"code.load": ["graph", "text", "done"], "code.query": ["query", "limit"], "code.graphs": [], "code.drop": ["graph"]}'::jsonb END,
              'door', (SELECT c.v FROM ckp.config c WHERE c.k = 'door_id')) || ckp._my_wave();
 
   -- 0.4.51 — THE CHECKER SURFACE. Every one of these answered a question this
@@ -8716,6 +8726,16 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('chat_unnamed',               '42501', 'only a chat does this, and this login names none. The reply''s `hint` says what to do'),
   ('not_your_wave',              '42501', 'a wave is closed by the workspace that opened it'),
   ('invalid_graph',              '22023', 'a wave notes a moment, a commit, an address and a checksum of a code graph, never the graph. The reply''s `hint` says how'),
+  ('code_closed',                '0A000', 'this door has no database for code graphs. Whoever runs it names one in pgck.code_database'),
+  ('code_away',                  '57P03', 'the worker of the database for code graphs is not there at the moment. Nothing was done, so try again in a few seconds'),
+  ('unsupported_question',       '22023', 'a question about code names its graph in GRAPH, and asks for nothing outside this door. The reply''s `found` says what is in the way'),
+  ('not_your_graph',             '42501', 'a code graph is added to and dropped by the workspace that loaded it'),
+  ('no_such_graph',              '42704', 'no code graph was loaded under this address, or it was dropped. code.graphs lists those that are here'),
+  ('graph_closed',               '55000', 'this code graph is complete, so nothing is added to it'),
+  ('not_complete',               '55000', 'the code graph has another number of statements than `done` says. The reply has both'),
+  ('invalid_line',               '22023', 'a code graph is loaded as N-Triples in whole lines, without nodes that have no name. The reply''s `line` is the first that is not'),
+  ('word_has_two_numbers',       'XX001', 'the database for code graphs is damaged, so nothing is loaded into it. Make it anew and load the graphs again'),
+  ('took_too_long',              '57014', 'what concerns code graphs ends after 10 seconds, with the waiting. Nothing was changed'),
   ('invalid_design',             '22023', 'the design file of a wave is a place and a checksum, never the text. The reply''s `hint` says how'),
   ('not_your_seat',              '42501', 'a seat is given up by its own workspace, and an invitation is also taken back by the workspace that gave it'),
   ('no_seat',                    '55000', 'this chat is in no wave. It joins one with wave.join, on the word of the user'),
@@ -8946,7 +8966,7 @@ CREATE OR REPLACE FUNCTION ckp._only_looks(p_verb text)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
   SELECT COALESCE(p_verb = ANY (ARRAY[
-    'adoption.check', 'affordances', 'authority.mine', 'chat.recall', 'concept.match', 'decision.in_force', 'decision.recall', 'fleet.adoptions', 'instance.explain', 'instance.get',
+    'adoption.check', 'affordances', 'authority.mine', 'chat.recall', 'code.graphs', 'code.query', 'concept.match', 'decision.in_force', 'decision.recall', 'fleet.adoptions', 'instance.explain', 'instance.get',
     'instance.provenance', 'instance.query', 'instance.reach', 'instance.snapshot', 'instance.verify', 'instances.count', 'instances.last',
     'instances.list', 'kernel.copy', 'kernels.list', 'project.resolve', 'proposal.recall', 'provenance', 'snapshot.board',
     'surface.check', 'surface.declared', 'surface.explain', 'surface.grounding', 'surface.refusals',
@@ -12062,6 +12082,24 @@ AS $function$
 $function$
 ;
 
+-- The words a person said are not part of what the digest of a record covers, so a file can come without them. A later
+-- one may add them: where the record says there are some, and none are here. Never in place of others, and never to
+-- what was made here.
+CREATE OR REPLACE FUNCTION ckp._add_words(p_id text, p_words jsonb)
+ RETURNS void
+ LANGUAGE sql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT ckp._keep_quote(x.key, left(x.words, 20000))
+    FROM ckp.instances i CROSS JOIN LATERAL (VALUES
+           (i.id,          NULLIF(p_words->>'quote', ''), i.body->>'https://conceptkernel.org/ontology/v3.11/core#quoted' = 'true'),
+           (i.id||'#task', NULLIF(p_words->>'task', ''),  i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Seat')) x(key, words, has)
+   WHERE i.id = p_id AND i.body ? 'https://conceptkernel.org/ontology/v3.11/core#restoredFrom' AND x.has AND x.words IS NOT NULL
+     AND NOT EXISTS (SELECT 1 FROM ckp.quotes q WHERE q.decision = x.key);
+$function$
+;
+
 -- One record of a file. Gives back what became of it: {done: restored | already | raised | refused, lowered?, why?, hint?}.
 -- p_agent: the login that stands for the kernel where the one in the file is not one of its own here.
 CREATE OR REPLACE FUNCTION ckp._put_back(p_rec jsonb, p_kernel text, p_file text, p_person text, p_agent text, p_is_person boolean)
@@ -12108,6 +12146,7 @@ BEGIN
         'hint', CASE WHEN ckp._record_kernel(v_here) = p_kernel THEN 'this id is here already and never was what the file says. Nothing is overwritten'
                      ELSE format('this id belongs to a record of %s here. Nothing is overwritten. One of the two files is wrong: show both to your user', ckp._record_kernel(v_here)) END);
     END IF;
+    PERFORM ckp._add_words(v_id, p_rec->'words');
     -- what an agent could not vouch for, the person can
     IF NOT p_is_person OR v_here->>(C||'recordedDigest') IS DISTINCT FROM v_sha OR NOT (v_here ? (C||'recordedBasis') OR COALESCE(v_here->>(C||'recordedBy') = ckp._me(), false)) THEN
       RETURN '{"done": "already"}';
@@ -12192,10 +12231,7 @@ BEGIN
     PERFORM ckp._make_record(p_kernel, v_id, v_new);
     PERFORM set_config('ckp.restoring', '', true);
     UPDATE ckp.ledger SET stands = v_place WHERE seq = (SELECT max(l.seq) FROM ckp.ledger l WHERE l.instance_id = v_id);
-    IF v_here IS NULL THEN
-      PERFORM ckp._keep_quote(v_id, left(NULLIF(p_rec->'words'->>'quote', ''), 20000)),
-              CASE WHEN v_kind = 'Seat' THEN ckp._keep_quote(v_id||'#task', left(NULLIF(p_rec->'words'->>'task', ''), 20000)) END;
-    END IF;
+    PERFORM ckp._add_words(v_id, p_rec->'words');
   EXCEPTION WHEN OTHERS THEN
     v_err := SQLERRM;
     -- terms first seen inside an aborted block are poisoned in the engine's cache (0.4.71)
@@ -12312,9 +12348,8 @@ BEGIN
       IF NOT EXISTS (SELECT 1 FROM ckp.instances i WHERE i.id = r->>'id') THEN
         v_wait := v_wait || jsonb_build_object('workspace', v_from, 'id', r->'id');
       -- A seat belongs to the wave, and what was said for it to whoever has it. So the words come with that file.
-      ELSIF r->'words' ? 'quote' AND EXISTS (SELECT 1 FROM ckp.instances i WHERE i.id = r->>'id' AND i.body->>'type' = C||'Seat' AND i.body ? (C||'restoredFrom')
-              AND i.body->>(C||'seatOf') = 'urn:ckp:'||v_proj||'/kernel' AND i.body->>(C||'quoted') = 'true') AND NOT EXISTS (SELECT 1 FROM ckp.quotes q WHERE q.decision = r->>'id') THEN
-        PERFORM ckp._keep_quote(r->>'id', left(NULLIF(r->'words'->>'quote', ''), 20000));
+      ELSIF EXISTS (SELECT 1 FROM ckp.instances i WHERE i.id = r->>'id' AND i.body->>'type' = C||'Seat' AND i.body->>(C||'seatOf') = 'urn:ckp:'||v_proj||'/kernel') THEN
+        PERFORM ckp._add_words(r->>'id', r->'words');
       END IF;
       CONTINUE;
     END IF;
@@ -12359,6 +12394,11 @@ BEGIN
          'notInForce', (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', p.iri, 'op', l.line->'op', 'about', l.line->'about')
                                  || COALESCE(v_late->substring(p.iri from '#(.*)$'), '{"why": "not-tried", "hint": "it is not among these records"}') ORDER BY p.nth), '[]')
                           FROM ckp._not_in_force(v_proj) p CROSS JOIN LATERAL (SELECT ckp._proposal_line(p.iri) AS line) l),
+         -- until the words are back, ckp.verify() says no to these
+         'withoutWords', (SELECT COALESCE(jsonb_agg(i.id ORDER BY i.id), '[]') FROM ckp.instances i
+                           WHERE i.body->>'type' IN (C||'Decision', C||'Seat') AND i.body->>(C||'quoted') = 'true' AND i.body ? (C||'restoredFrom')
+                             AND CASE i.body->>'type' WHEN C||'Seat' THEN i.body->>(C||'seatOf') = 'urn:ckp:'||v_proj||'/kernel' ELSE ckp._record_kernel(i.body) = v_proj END
+                             AND NOT EXISTS (SELECT 1 FROM ckp.quotes q WHERE q.decision = i.id)),
          'waitsFor', COALESCE((SELECT jsonb_agg(jsonb_build_object('workspace', w.workspace, 'ids', w.ids) ORDER BY w.workspace)
                                  FROM (SELECT x->>'workspace' AS workspace, jsonb_agg(x->'id') AS ids FROM jsonb_array_elements(v_wait) x GROUP BY 1) w), '[]'))
     || COALESCE((SELECT jsonb_build_object('sameTopic', jsonb_agg(jsonb_build_object('id', a.iri, 'topic', a.topic, 'here', b.iri) ORDER BY a.nth))
@@ -12558,6 +12598,59 @@ AS $function$
      WHERE (p_workspace IS NULL OR w.workspace = p_workspace) AND (p_moment IS NULL OR i.body->>(k.C||'graphMoment') = p_moment)
      ORDER BY w.workspace, i.body->>(C||'graphMoment'), ckp._nth(i.id) DESC) x
    ORDER BY x.workspace, array_position(ARRAY['start', 'end', 'release'], x.moment);
+$function$
+;
+
+-- 0.6.6: the database for code graphs, and NULL when this door has none.
+CREATE OR REPLACE FUNCTION ckp._code_database()
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$ SELECT NULLIF(btrim(current_setting('pgck.code_database', true)), '') $function$
+;
+
+-- code.load, code.query, code.graphs and code.drop: whether the caller may, and whether there is somebody to answer.
+-- Nothing of a code graph is read or written here. `handOn` is for this door's worker, which passes the call to the
+-- worker of the other database, and that one answers. It holds a lock there as long as it listens.
+CREATE OR REPLACE FUNCTION ckp._code_call(p_verb text, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_proj text := ckp._project();
+  v_bad  text;
+BEGIN
+  IF ckp._code_database() IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '0A000', 'error', 'code_closed', 'hint', 'this door has no database for code graphs');
+  END IF;
+  IF v_proj IS NULL OR NOT EXISTS (SELECT 1 FROM ckp._voice(ckp._me(), v_proj) w WHERE w.role IN ('own-bot', 'person')) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_workspace', 'kernel', v_proj,
+      'hint', 'code graphs are for the agents of a workspace on this door and for its person, each through their own kernel');
+  END IF;
+  v_bad := CASE
+    WHEN p_verb IN ('code.load', 'code.drop') AND COALESCE(jsonb_typeof(p_payload->'graph') <> 'string' OR length(p_payload->>'graph') > 500
+           OR p_payload->>'graph' !~ '^(https?://|urn:)[^[:space:]"<>{}|\\^`]+$' OR p_payload->>'graph' ~ '^urn:(ckp|pgrdf):', true) THEN 'graph'
+    WHEN p_verb = 'code.load' AND p_payload ? 'text' AND (jsonb_typeof(p_payload->'text') <> 'string' OR octet_length(p_payload->>'text') > 786432) THEN 'text'
+    WHEN p_verb = 'code.load' AND p_payload ? 'done' AND (jsonb_typeof(p_payload->'done') <> 'number' OR p_payload->>'done' !~ '^[1-9][0-9]{0,11}$') THEN 'done'
+    WHEN p_verb = 'code.load' AND NOT p_payload ?| ARRAY['text', 'done'] THEN 'text'
+    WHEN p_verb = 'code.query' AND COALESCE(jsonb_typeof(p_payload->'query') <> 'string' OR btrim(p_payload->>'query') = '' OR length(p_payload->>'query') > 20000, true) THEN 'query'
+    WHEN p_verb = 'code.query' AND p_payload ? 'limit' AND COALESCE(p_payload->>'limit' !~ '^([1-9][0-9]{0,2}|1000)$', true) THEN 'limit' END;
+  IF v_bad IS NOT NULL THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'error', 'invalid_param', 'param', v_bad,
+      'hint', CASE v_bad WHEN 'graph' THEN 'graph is the address of the graph, an IRI that begins with https:// or urn:, and not one of pgCK or pgRDF'
+                         WHEN 'text'  THEN 'text is a part of the graph, N-Triples in whole lines, at most 768 kB. Send as many parts as it takes, and `done` with the last'
+                         WHEN 'done'  THEN 'done is the number of statements the whole graph has'
+                         WHEN 'query' THEN 'query is a SELECT or an ASK with GRAPH <address> { … }, at most 20000 characters' ELSE 'limit is a number from 1 to 1000' END);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+                  WHERE d.datname = ckp._code_database() AND l.locktype = 'advisory' AND l.classid = 0 AND l.objid = 1668244581 AND l.objsubid = 1 AND l.granted) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '57P03', 'error', 'code_away', 'hint', 'the worker of the database for code graphs is not there at the moment. Nothing was done, so try again in a few seconds');
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'handOn', jsonb_build_object('workspace', v_proj, 'by', concat_ws('_', ckp._me(), ckp._session())));
+END;
 $function$
 ;
 
@@ -12968,7 +13061,7 @@ BEGIN
     IF v_good IS NOT TRUE THEN
       RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'error', 'invalid_graph', 'graph', v_graph,
         'hint', 'graph is {"moment": "start", "end" or "release", "commit": "<the whole hash>", "address": "<the IRI of the graph>", "digest": "sha256:<its checksum, '
-                '64 characters>"}. The graph itself goes into the database for code graphs, never through the door');
+                '64 characters>"}. The graph itself goes into the database for code graphs, with code.load');
     END IF;
   END IF;
   v_says := jsonb_strip_nulls(jsonb_build_object(C||'goal', v_goal, C||'designPlace', v_place, C||'designDigest', v_design->'digest'));

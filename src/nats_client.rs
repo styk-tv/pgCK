@@ -342,6 +342,7 @@ const BUSY: &str = r#"{"ok":false,"refused":true,"error":"door_busy","sqlstate":
 fn run_relay_thread(url: String, callout: Option<CalloutContext>) {
     use futures_util::StreamExt;
 
+    leave_signals_to_postgres();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -400,6 +401,7 @@ fn run_relay_thread(url: String, callout: Option<CalloutContext>) {
                     headers,
                     identity: routed.identity,
                     client: msg.headers.as_ref().and_then(client_name),
+                    at: std::time::Instant::now(),
                 });
             if let Some(call) = too_many {
                 let headers = build_headers(&call.headers);
@@ -411,6 +413,67 @@ fn run_relay_thread(url: String, callout: Option<CalloutContext>) {
         }
         eprintln!("pgck nats-relay: inbound subscription ended");
     });
+}
+
+/// Listen for what the door's worker hands on about graphs of the code. Called once, by the worker
+/// of that database.
+pub fn init_code(url: String) {
+    std::thread::spawn(move || run_code_thread(url));
+}
+
+fn run_code_thread(url: String) {
+    use futures_util::StreamExt;
+
+    leave_signals_to_postgres();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("pgck code: failed to build tokio runtime: {e}");
+            return;
+        }
+    };
+    runtime.block_on(async move {
+        let client = connect_with_retry("code", &url).await;
+        let mut sub = match client.subscribe(crate::code_worker::SUBJECT).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("pgck code: subscribe failed: {e}");
+                return;
+            }
+        };
+        // Once the broker has the subscription, the door may hand calls on.
+        if let Err(e) = client.flush().await {
+            eprintln!("pgck code: flush failed: {e}");
+        }
+        crate::code_worker::listens();
+        while let Some(msg) = sub.next().await {
+            let Some(headers) = msg.headers.as_ref() else {
+                continue;
+            };
+            let header = |name: &str| headers.get(name).map(|v| v.to_string());
+            let payload = msg.payload.to_vec();
+            if let Some(call) =
+                crate::code_worker::from_headers(header, trace_headers(headers), payload)
+            {
+                crate::code_worker::enqueue(call);
+            }
+        }
+        eprintln!("pgck code: subscription ended");
+    });
+}
+
+/// PostgreSQL's signal handlers belong to the thread it runs on. Any other thread of this process
+/// refuses them, so they go there.
+fn leave_signals_to_postgres() {
+    // SAFETY: changes the mask of the calling thread only.
+    unsafe {
+        let mut all: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut all);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
+    }
 }
 
 /// The auth-callout responder loop. Pure per-request:
@@ -478,6 +541,7 @@ async fn run_callout(client: async_nats::Client, ctx: CalloutContext) {
 /// a blocking channel left the broker's pings unanswered, the broker dropped the connection
 /// after a few quiet minutes, and the next answer went into a dead socket.
 fn run_client_thread(url: String, js_stream: Option<String>, mut rx: mpsc::Receiver<Cmd>) {
+    leave_signals_to_postgres();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

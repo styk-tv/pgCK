@@ -87,6 +87,8 @@ BEGIN
     ('instance.verify',   jsonb_build_object('id', v_id)),
     ('instances.count',   '{}'),
     ('instances.last',    '{}'),
+    ('code.graphs',       '{}'),
+    ('code.query',        '{"query":"ASK { GRAPH <urn:s105:g> { ?s ?p ?o } }"}'),
     ('kernel.copy',       '{}'),
     ('instances.list',    '{}'),
     ('kernels.list',      '{}'),
@@ -105,7 +107,8 @@ BEGIN
     ('wave.status',       '{}')
   ) x(verb, payload) LOOP
     r := ckp._dispatch_safe(v.verb, v.payload);
-    IF (r->>'ok')::boolean IS NOT TRUE THEN RAISE EXCEPTION 's105 FAIL (%): %', v.verb, r; END IF;
+    -- without a database for code graphs these two say only that; s123 opens one
+    IF (r->>'ok')::boolean IS NOT TRUE AND NOT (v.verb LIKE 'code.%' AND r->>'error' = 'code_closed') THEN RAISE EXCEPTION 's105 FAIL (%): %', v.verb, r; END IF;
     RAISE NOTICE 's105 PASS (% writes nothing)', v.verb;
   END LOOP;
   -- explain tells about this record, not about the store

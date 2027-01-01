@@ -28,6 +28,12 @@ use std::sync::OnceLock;
 #[cfg(feature = "nats-client")]
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// From now on [`wake`] may signal this process.
+#[cfg(feature = "nats-client")]
+pub(crate) fn can_be_woken() {
+    RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// End the worker's pause, from any thread. Without it a message waits for the next tick, which
 /// is most of the time that a read takes. PostgreSQL sets the latch of a process that gets
 /// SIGUSR1. Setting it from here directly is a server call, and those belong to the main thread.
@@ -193,7 +199,7 @@ pub fn tick() {
                 .map(|account| crate::nats_client::CalloutContext { auth, account });
             // Inbound relay (F1-inbound): governed WSS writes via ckp.dispatch, identity from
             // the broker-enforced subject scope.
-            RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
+            can_be_woken();
             crate::nats_client::init_relay(url.clone(), callout);
             // Outbound publish thread + outbox drain (CKA-6).
             crate::nats_client::init(url, js_stream);

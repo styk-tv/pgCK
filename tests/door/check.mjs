@@ -79,7 +79,7 @@ async function connect(token) {
   c.call = (kernel, verb, body = {}, name) => new Promise((res, rej) => {
     if (!heard.has(kernel)) { heard.add(kernel); c.listen(`result.kernel.${kernel}.>`); }
     const trace = crypto.randomUUID();
-    const t = setTimeout(() => rej(new Error(`no answer to ${verb} on ${kernel} in 10 s ${c.errors}`)), 10_000);
+    const t = setTimeout(() => rej(new Error(`no answer to ${verb} on ${kernel} in 15 s ${c.errors}`)), 15_000);   // a tool waits that long
     c.waiting.set(trace, (d) => { clearTimeout(t); c.waiting.delete(trace); res(d); });
     c.publish(`input.kernel.${kernel}.id.${sub}.action.${verb}`, body, trace, name);
   });
@@ -488,6 +488,62 @@ await check('an answer that is too large says so', async () => {
   const got = await c.call(k, 'instance.get', { id: made.id });
   must(got.ok === false && got.code === 'reply_too_large' && got.bytes > got.limit && got.limit === 1_048_576 && !got.sqlstate, got);
   must((await c.call(k, 'instance.retire', { id: made.id, reason: 'only a check' })).ok, 'not retired');
+});
+await check('a graph of the code is loaded in parts, and a question about it holds up nobody', async () => {
+  const [ka, kb] = ['cga', 'cgb'].map((k) => `${k}-${run}`);
+  const [a, a2, b] = await Promise.all([[ka, 'one'], [ka, 'two'], [kb, 'one']].map(([k, chat]) => connect(bot(ann, k, chat, `check/${k}`))));
+  const g = `https://x.org/id/${ka}/build/1`, load = (c, k, more) => c.call(k, 'code.load', { graph: g, ...more });
+  const part = (from, to) => Array.from({ length: to - from }, (_, i) => `<urn:f:${from + i}> <urn:calls> <urn:f:${from + i + 1}> .\n<urn:f:${from + i}> <urn:name> "f ${from + i} \\"é\\" _:x" .\n`).join('');
+  const { accepts } = await a.call(ka, 'authority.mine');
+  must(accepts['code.load']?.includes('done') && 'code.query' in accepts, accepts);
+  for (let i = 0; (await a.call(ka, 'code.graphs')).error === 'code_away'; i++) { must(i < 40, 'its worker did not come'); await sleep(500); }
+  const first = await load(a, ka, { text: part(0, 1000), req: 'r1' });
+  must(first.ok && first.added === 2000 && first.req === 'r1' && !first.graph.done && first.graph.workspace === ka, first);
+  must((await load(a, ka, { text: part(0, 1000) })).added === 0, 'the same part twice');
+  const early = await load(a, ka, { done: 4000 });
+  must(early.error === 'not_complete' && early.expected === 4000 && early.graph.statements === 2000, early);
+  const last = await load(a2, ka, { text: part(1000, 2000), done: 4000 });
+  must(last.ok && last.graph.done && last.graph.statements === 4000, last);
+  must((await load(b, kb, { text: part(0, 1) })).error === 'not_your_graph', 'another workspace wrote into it');
+  const list = await b.call(kb, 'code.graphs');
+  must(list.graphs.some((x) => x.address === g && x.done && x.by.includes(ka)), list);
+
+  const ask = (c, k, query, more) => c.call(k, 'code.query', { query, ...more });
+  const n = await ask(b, kb, `SELECT (count(*) AS ?n) WHERE { GRAPH <${g}> { ?s <urn:calls> ?o } }`);
+  must(n.ok && n.more === false && n.rows.length === 1 && Number(n.rows[0].n) === 2000, n);
+  const some = await ask(b, kb, `SELECT ?s WHERE { GRAPH <${g}> { ?s <urn:calls> ?o } }`, { limit: 5 });
+  must(some.more === true && some.rows.length === 5, some);
+  must((await ask(b, kb, `ASK { GRAPH <${g}> { <urn:f:1> <urn:calls>/<urn:calls> <urn:f:3> } }`)).answer === true, 'yes');
+  must((await ask(b, kb, `ASK { GRAPH <${g}> { <urn:f:1> <urn:hates> ?o } }`)).answer === false, 'no');
+  for (const [q, error, found] of [
+    [`SELECT ?s FROM <${g}> WHERE { ?s ?p ?o }`, 'unsupported_question', 'FROM'], ['SELECT ?s WHERE { ?s ?p ?o }', 'unsupported_question', 'a pattern outside GRAPH'],
+    ['SELECT ?s WHERE { SERVICE <http://nats:8222/> { ?s ?p ?o } }', 'unsupported_question', 'SERVICE'], [`INSERT DATA { GRAPH <${g}> { <urn:a> <urn:b> <urn:c> } }`, 'not_a_question'],
+    ['SELECT ?s WHERE {', 'not_a_question'], [`SELECT ?s WHERE { GRAPH <${g}> { ?s ?p ?o FILTER(${'('.repeat(9000)}1) } }`, 'unsupported_question', 'too many levels']]) {
+    const r = await ask(b, kb, q);
+    must(r.ok === false && r.refused && r.error === error && r.found === found && r.hint && r.sqlstate === '22023', r);
+  }
+  // deep, and still allowed: what reads it after that has to bear it too
+  const deep = await ask(b, kb, `SELECT ?s WHERE { ${'{'.repeat(90)} GRAPH <${g}> { ?s <urn:calls> <urn:f:7> FILTER(${'1+'.repeat(60)}1 > 0) } ${'}'.repeat(90)} }`);
+  must(deep.ok && deep.rows?.length === 1 || deep.error === 'code_failed', deep);
+
+  const slow = `SELECT (count(*) AS ?n) WHERE { GRAPH <${g}> { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i } }`;
+  const t = Date.now(), took = (p) => p.then((r) => ({ r, ms: Date.now() - t }));
+  const long = took(ask(a, ka, slow));
+  await sleep(500);
+  const [behind, read, write] = [took(ask(b, kb, `ASK { GRAPH <${g}> { ?s ?p ?o } }`)), took(a2.call(ka, 'decision.in_force')), took(b.call(kb, 'decision.record', { topic: 'x', decision: 'd', reason: 'r' }))];
+  const [l, w, r, d] = await Promise.all([long, behind, read, write]);
+  must(l.r.error === 'took_too_long' && l.ms > 9_500 && l.ms < 11_500, l);
+  must((w.r.answer === true || w.r.error === 'door_busy') && w.ms < 12_500, w);
+  must(r.r.ok && d.r.ok && r.ms < 4_000 && d.ms < 6_000, [r.ms, d.ms]);
+  console.log(`        a question of 10 s ended after ${l.ms} ms; meanwhile a read came after ${r.ms - 500} ms and a write after ${d.ms - 500} ms`);
+
+  const errors = a.errors.length;
+  a.publish('pgck.code', { query: 'ASK {}' }, 'x');
+  for (let i = 0; i < 20 && a.errors.length === errors; i++) await sleep(50);
+  must(a.errors.slice(errors).some((e) => /permissions violation/i.test(e)), 'a client may publish to the second worker');
+  must((await b.call(kb, 'code.drop', { graph: g })).error === 'not_your_graph', 'another workspace dropped it');
+  const gone = await a.call(ka, 'code.drop', { graph: g });
+  must(gone.ok && gone.dropped.statements === 4000 && (await a.call(ka, 'code.drop', { graph: g })).error === 'no_such_graph', gone);
 });
 await check('five new workspaces at once do not make anyone else wait', async () => {
   const t = Date.now(), took = (p) => p.then((r) => { must(r.kernel.exists, r); return Date.now() - t; });

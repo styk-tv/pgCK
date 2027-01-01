@@ -40,6 +40,8 @@ pub struct InboundAction {
     /// What the app calls this connection among others of the same login (`Ck-Client`). It decides
     /// about the order only, never about who acts.
     pub client: Option<String>,
+    /// When it came in.
+    pub at: Instant,
 }
 
 /// A verified connection the login responder just admitted.
@@ -67,6 +69,8 @@ const READS: &[&str] = &[
     "affordances",
     "authority.mine",
     "chat.recall",
+    "code.graphs",
+    "code.query",
     "concept.match",
     "decision.in_force",
     "decision.recall",
@@ -407,6 +411,10 @@ fn answer(action: &InboundAction, kernels_changed: &impl Fn()) {
     if action.verb == "kernel.germinate" {
         kernels_changed();
     }
+    // what concerns graphs of the code is answered by the worker of the other database
+    if action.verb.starts_with("code.") && crate::code_worker::hand_on(action, &result) {
+        return;
+    }
     let _ = crate::nats_client::publish_answer(&action.result_subject, &result, &action.headers);
 }
 
@@ -485,6 +493,7 @@ mod tests {
             headers: Vec::new(),
             identity: sub.map(str::to_string),
             client: None,
+            at: Instant::now(),
         }
     }
 
