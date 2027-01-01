@@ -312,6 +312,28 @@ ckp:session a owl:DatatypeProperty ;
   rdfs:domain ckp:Instance ; rdfs:range xsd:string ;
   rdfs:comment "Which chat of the workspace sealed this instance: a label that leads a reader back to the conversation. Derived by the substrate from the verified connection, never taken from the caller. It is not an identity and grants nothing — createdBy names who acted, and that is the workspace." .
 
+# 0.6.6 — WHAT CAME BACK FROM A FILE. A workspace keeps a copy of what it recorded, and a new database takes
+# it back under its old ids. Each such record says so. Written by the substrate, never by a caller.
+ckp:restoredFrom a owl:DatatypeProperty ;
+  rdfs:domain ckp:Instance ; rdfs:range xsd:string ;
+  rdfs:comment "The SHA-256 of the file this record came back from. Without it the record was made in this database." .
+
+ckp:recordedAt a owl:DatatypeProperty ;
+  rdfs:domain ckp:Instance ; rdfs:range xsd:dateTime ;
+  rdfs:comment "When a record that came back had been written before, as the file says, one value for each time. The first is when it was made." .
+
+ckp:recordedDigest a owl:DatatypeProperty ;
+  rdfs:domain ckp:Instance ; rdfs:range xsd:string ;
+  rdfs:comment "The SHA-256 of the record in the file it came back from." .
+
+ckp:recordedBasis a owl:DatatypeProperty ;
+  rdfs:domain ckp:Instance ; rdfs:range xsd:string ;
+  rdfs:comment "The ckp:basis the file gives, where an agent put the record back and could not vouch for it. The person raises it by putting the file back themselves." .
+
+ckp:recordedBy a owl:ObjectProperty ;
+  rdfs:domain ckp:Instance ;
+  rdfs:comment "Who made the record as the file says, where that is not whom ckp:createdBy names: a person for whom an agent put it back, or a login this database does not know as one of the kernel." .
+
 ckp:preEnforcementEpoch a owl:DatatypeProperty ;
   rdfs:domain ckp:Instance ; rdfs:range xsd:integer ;
   rdfs:comment "A positive fence marker written at migration time on a row sealed before enforcement existed. Positive by design: the absence of a stamp cannot distinguish a legitimate legacy row from a stamp-path failure, so the fence asserts rather than omits, and a row carrying neither is detectable." .
@@ -1005,6 +1027,11 @@ ckp:InstanceShape a sh:NodeShape ;
   sh:property [ sh:path ckp:onBehalfOf      ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:changedBy       ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:session         ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+  sh:property [ sh:path ckp:restoredFrom    ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^sha256:[0-9a-f]{64}$" ] ;
+  sh:property [ sh:path ckp:recordedAt      ; sh:datatype xsd:dateTime ] ;
+  sh:property [ sh:path ckp:recordedDigest  ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^[0-9a-f]{64}$" ] ;
+  sh:property [ sh:path ckp:recordedBasis   ; sh:maxCount 1 ; sh:in ( "self-agreed" "user-reported" "user-confirmed" ) ] ;
+  sh:property [ sh:path ckp:recordedBy      ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:producedByAffordance ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:wasGeneratedBy  ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:preEnforcementEpoch ; sh:maxCount 1 ; sh:datatype xsd:integer ] .

@@ -123,6 +123,7 @@ SUITE=(
   s115_where_a_claim_applies.sql
   s116_what_speaks_against_a_claim.sql
   s117_what_a_chat_did.sql
+  s118_decisions_outlive_the_door.sql
   s115_only_the_rules_about_it.sql
 )
 

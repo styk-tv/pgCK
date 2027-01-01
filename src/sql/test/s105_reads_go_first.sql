@@ -87,6 +87,7 @@ BEGIN
     ('instance.verify',   jsonb_build_object('id', v_id)),
     ('instances.count',   '{}'),
     ('instances.last',    '{}'),
+    ('kernel.copy',       '{}'),
     ('instances.list',    '{}'),
     ('kernels.list',      '{}'),
     ('project.resolve',   '{"kernel":"s105-one"}'),

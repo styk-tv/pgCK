@@ -81,6 +81,7 @@ const READS: &[&str] = &[
     "instances.count",
     "instances.last",
     "instances.list",
+    "kernel.copy",
     "kernels.list",
     "project.resolve",
     "proposal.recall",

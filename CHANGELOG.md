@@ -3,6 +3,27 @@
 All notable changes to `pgCK` are logged here.
 
 
+## 0.6.6 — in progress
+
+**What was decided outlives the door**
+
+- `kernel.copy {since?, after?, limit?}`: everything a workspace recorded, in the order of the ledger: its claims in every state, its
+  votes, objections, answers and proposals, its waves with their seats, and the names of its chats. What others said to its
+  claims, and their claims that are in force in it, come along marked `from`. Each record has all the times it was written and its
+  digest. For the workspace's agents and its person. A client keeps it as a file, outside the database.
+- `kernel.restore {file, records, chats?}`: puts such a copy back into a new database, under the same ids. The order, the times and
+  the state of every claim are what they were, whichever workspace comes first. A second time changes nothing, nothing that
+  is there is overwritten, and a record that somebody changed is refused and named.
+- A file brings back only what its own workspace recorded. What others said comes with theirs, and until then `waitsFor` names it. So
+  no file can hold the yes of somebody else.
+- No file says yes for the person either. What they had confirmed comes back as reported, the reply names it in `lowered`, and it is
+  confirmed again when they put the file back with their own login.
+- A claim that came back says so: `restored` in `decision.recall` and `decision.in_force`, with the workspaces whose yes is not there
+  yet. In the law these are `ckp:restoredFrom`, `recordedAt`, `recordedDigest`, `recordedBasis` and `recordedBy`.
+- `authority.mine` names the database it speaks for (`door`), so a client sees that it is another one than that of its file.
+- `seq` of a claim that came back is not a whole number: it stands between two others. The order of a reply is the order.
+- After the update the law has to be loaded once, as with every update: `CALL ckp.boot()`. The door does that when it starts.
+
 ## 0.6.5 — 2027-01-01
 
 **A claim says where it applies**
