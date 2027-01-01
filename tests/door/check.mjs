@@ -411,7 +411,8 @@ await check('what speaks against a claim reaches the chat that made it, and the 
   const end = await me.call(ka, 'kernel.vote', { about: o.objection.id, value: 'approve' });
   must(end.ok && !(await two.call(ka, 'decision.in_force')).decisions.some((x) => x.id === d.id), end);
   await told(other, 'ended');
-  must(![one, other, third].some((c) => c.got.some((x) => x.subject.endsWith('.objection') && x.data.chat && x.data.chat !== { [ka]: 'one', [kb]: 'other', [kc]: 'third' }[x.subject.split('.')[2]])), 'somebody else was told');
+  const meant = { [ka]: ['one', 'two'], [kb]: ['other'], [kc]: ['third', undefined] };      // two answered, so it hears what became of that
+  for (const c of [one, other, third]) for (const x of c.got) if (x.subject.endsWith('.objection')) must(meant[x.subject.split('.')[2]].includes(x.data.chat), x);
 });
 await check('another workspace may not change a record, unless its type is shared', async () => {
   const [ka, kb] = [`with-a-${run}`, `with-b-${run}`];
