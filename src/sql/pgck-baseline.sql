@@ -12102,7 +12102,11 @@ CREATE OR REPLACE FUNCTION ckp._wave_knows(p_wave text)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
   WITH made AS MATERIALIZED (
-    SELECT m.iri, ckp._nth(m.id) AS nth, ckp._disputed(m.iri) AS disputed
+    SELECT m.iri, ckp._nth(m.id) AS nth, ckp._disputed(m.iri) AS disputed,
+           -- as ckp._claim_short shows it, without reading all of each claim
+           jsonb_build_object('id', m.iri, 'topic', m.body->'https://conceptkernel.org/ontology/v3.11/core#topic', 'decision', m.body->'http://www.w3.org/2000/01/rdf-schema#label',
+                              'from', ckp._record_kernel(m.body)) AS shown,
+           m.body->>'https://conceptkernel.org/ontology/v3.11/core#decisionState' = 'waiting' AS waits
       FROM (SELECT i.body->>'@id' AS iri, i.id, i.body FROM ckp.instances i WHERE i.body->>'https://conceptkernel.org/ontology/v3.11/core#madeInWave' = p_wave
             UNION SELECT i.body->>'@id', i.id, i.body FROM ckp.instances i WHERE i.body->>'https://conceptkernel.org/ontology/v3.11/core#inWave' = p_wave) m
      WHERE m.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Decision'
@@ -12110,8 +12114,8 @@ AS $function$
   SELECT jsonb_build_object(
       'settled',  (SELECT count(*) FROM ckp._wave_claims(p_wave, 'settled')),
       'waiting',  (SELECT COALESCE(jsonb_agg(ckp._claim_short(w.iri)), '[]'::jsonb) FROM ckp._wave_claims(p_wave, 'waiting') w),
-      'made',     (SELECT COALESCE(jsonb_agg(ckp._claim_short(x.iri) ORDER BY x.nth DESC), '[]'::jsonb) FROM (SELECT * FROM made ORDER BY nth DESC LIMIT 50) x),
-      'disputed', (SELECT COALESCE(jsonb_agg(ckp._claim_short(x.iri) || jsonb_build_object('disputed', x.disputed) ORDER BY x.nth DESC), '[]'::jsonb)
+      'made',     (SELECT COALESCE(jsonb_agg(CASE WHEN x.waits THEN ckp._claim_short(x.iri) ELSE x.shown END ORDER BY x.nth DESC), '[]'::jsonb) FROM (SELECT * FROM made ORDER BY nth DESC LIMIT 50) x),
+      'disputed', (SELECT COALESCE(jsonb_agg(CASE WHEN x.waits THEN ckp._claim_short(x.iri) ELSE x.shown END || jsonb_build_object('disputed', x.disputed) ORDER BY x.nth DESC), '[]'::jsonb)
                      FROM made x WHERE x.disputed IS NOT NULL))
     || COALESCE((SELECT jsonb_build_object('moreMade', count(*) - 50) FROM made HAVING count(*) > 50), '{}'::jsonb);
 $function$
