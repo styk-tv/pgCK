@@ -5,6 +5,21 @@ All notable changes to `pgCK` are logged here.
 
 ## 0.6.5 — in progress
 
+**A claim says where it applies**
+
+- `decision.record` takes `places`, a list of names: `function:ckp.dispatch`, `file:compose/door.yml`, a folder `file:src/sql/`,
+  `command:git tag`. One in the repository of another workspace has that one in front, `shop/file:README.md`. Every reply
+  that shows the claim shows them. So a client can tell an agent of the claim before it changes that place. The door keeps the
+  names and opens nothing.
+- A claim that takes over from another one applies where that one did, unless it says so (`places: []` for nowhere). The same words
+  again with other places change only the places, and nobody is asked again. That is how older claims get theirs.
+- `decision.in_force {workspace?}`: every claim in force for a workspace in one reply, without a limit: its own, those it shares,
+  its kernel's and its person's, and of two that differ on one topic the one that holds there. Each with its number in the
+  ledger, and with the number of the whole ledger when it was read. `decision.recall` gives 50 at most.
+- `madeIn` on a claim: the name of the wave its chat was in. The door notes it, and nobody is asked because of it.
+- `accepts` in `authority.mine` names `places` and `decision.in_force`.
+- After the update the law has to be loaded once, as with every update: `CALL ckp.boot()`. The door does that when it starts.
+
 **Small things from trying 0.6.4**
 
 - An app can name its connections with the header `Ck-Client` (up to 128 characters), and then only the calls with the same login

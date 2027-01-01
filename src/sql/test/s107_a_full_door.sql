@@ -51,6 +51,7 @@ CALL pg_temp.count_opened('every record', $q$SELECT count(*) FROM ckp.instances 
 CALL pg_temp.count_opened('authority.mine',   $q$ckp._dispatch_safe('authority.mine', '{}')$q$);
 CALL pg_temp.count_opened('affordances',      $q$ckp._dispatch_safe('affordances', '{}')$q$);
 CALL pg_temp.count_opened('decision.recall',  $q$ckp._dispatch_safe('decision.recall', '{}')$q$);
+CALL pg_temp.count_opened('decision.in_force', $q$ckp._dispatch_safe('decision.in_force', '{}')$q$);
 CALL pg_temp.count_opened('wave.status',      $q$ckp._dispatch_safe('wave.status', '{}')$q$);
 CALL pg_temp.count_opened('surface.check',    $q$ckp._dispatch_safe('surface.check', '{}')$q$);
 CALL pg_temp.count_opened('surface.declared', $q$ckp._dispatch_safe('surface.declared', '{"type":"https://conceptkernel.org/ontology/v3.11/core#Decision"}')$q$);

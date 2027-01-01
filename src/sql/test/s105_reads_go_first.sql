@@ -74,6 +74,7 @@ BEGIN
     ('adoption.check',    '{}'::jsonb),
     ('affordances',       '{}'),
     ('concept.match',     '{"term":"Decision"}'),
+    ('decision.in_force', '{}'),
     ('decision.recall',   '{"topic":"wood"}'),
     ('fleet.adoptions',   '{}'),
     ('instance.explain',  jsonb_build_object('id', v_id)),

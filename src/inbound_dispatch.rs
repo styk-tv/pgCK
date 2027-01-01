@@ -67,6 +67,7 @@ const READS: &[&str] = &[
     "affordances",
     "authority.mine",
     "concept.match",
+    "decision.in_force",
     "decision.recall",
     "fleet.adoptions",
     "instance.explain",
