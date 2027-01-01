@@ -124,6 +124,8 @@ SUITE=(
   s116_what_speaks_against_a_claim.sql
   s117_what_a_chat_did.sql
   s118_decisions_outlive_the_door.sql
+  s119_a_wave_has_a_design_file.sql
+  s120_a_file_gives_no_more.sql
   s115_only_the_rules_about_it.sql
 )
 

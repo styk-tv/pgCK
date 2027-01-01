@@ -471,6 +471,22 @@ ckp:goal a owl:DatatypeProperty ;
   rdfs:domain wave:Wave ; rdfs:range xsd:string ;
   rdfs:comment "What the wave is for, in one sentence." .
 
+ckp:designPlace a owl:DatatypeProperty ;
+  rdfs:domain wave:Wave ; rdfs:range xsd:string ;
+  rdfs:comment "Where the design file of the wave is: a path in the repository of a workspace, that one in front. The file itself is never recorded." .
+
+ckp:designDigest a owl:DatatypeProperty ;
+  rdfs:domain wave:Wave ; rdfs:range xsd:string ;
+  rdfs:comment "The checksum of the design file as its chats last agreed to work from it." .
+
+ckp:designBy a owl:DatatypeProperty ;
+  rdfs:domain wave:Wave ; rdfs:range xsd:string ;
+  rdfs:comment "Who said so last, by the whole name they signed in with." .
+
+ckp:designAt a owl:DatatypeProperty ;
+  rdfs:domain wave:Wave ; rdfs:range xsd:dateTime ;
+  rdfs:comment "And when." .
+
 ckp:waveState a owl:DatatypeProperty ;
   rdfs:domain wave:Wave ; rdfs:range xsd:string ;
   rdfs:comment "open · closed. Written by the substrate. A wave without it is a note on a board: nobody joins it." .
@@ -1192,6 +1208,10 @@ wave:WaveShape a sh:NodeShape ;
   sh:targetClass wave:Wave ;
   sh:property [ sh:path rdfs:label    ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] ;
   sh:property [ sh:path ckp:goal      ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+  sh:property [ sh:path ckp:designPlace  ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^[a-z0-9-]+/file:.+$" ] ;
+  sh:property [ sh:path ckp:designDigest ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^sha256:[0-9a-f]{64}$" ] ;
+  sh:property [ sh:path ckp:designBy     ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
+  sh:property [ sh:path ckp:designAt     ; sh:maxCount 1 ; sh:datatype xsd:dateTime ] ;
   sh:property [ sh:path ckp:waveState ; sh:maxCount 1 ; sh:in ( "open" "closed" ) ] .
 
 ckp:SeatShape a sh:NodeShape ;

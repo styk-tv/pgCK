@@ -22,8 +22,16 @@ INSERT INTO ckp.config(k,v) VALUES ('door_id', gen_random_uuid()::text) ON CONFL
 
 INSERT INTO ckp.affordance_registry (kernel, verb, in_topic, plane) VALUES
   ('pgck','kernel.copy',          'input.kernel.pgck.action.kernel.copy',          'instance'),
-  ('pgck','kernel.restore',       'input.kernel.pgck.action.kernel.restore',       'instance')
+  ('pgck','kernel.restore',       'input.kernel.pgck.action.kernel.restore',       'instance'),
+  ('pgck','wave.update',          'input.kernel.pgck.action.wave.update',          'instance')
 ON CONFLICT (kernel, verb) DO NOTHING;
+
+INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
+  ('invalid_design',             '22023', 'the design file of a wave is a place and a checksum, never the text. The reply''s `hint` says how')
+ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDED.teaches;
+UPDATE ckp.refusal_registry SET plane = 'declared' WHERE plane IS NULL AND code LIKE 'undeclared\_%' ESCAPE '\';
+UPDATE ckp.refusal_registry SET plane = 'procedural'
+ WHERE plane IS NULL AND sqlstate IN ('22004','42501','42601','55000','2BP01');
 
 CREATE OR REPLACE PROCEDURE ckp.bootstrap_kernel()
  LANGUAGE plpgsql
@@ -365,7 +373,7 @@ BEGIN
     RETURN ckp.dispute(p_verb, p_payload) || jsonb_build_object('req', req);
   ELSIF p_verb = 'proposal.recall' THEN
     RETURN ckp.recall_proposals(p_payload) || jsonb_build_object('req', req);
-  ELSIF p_verb IN ('wave.open', 'wave.invite', 'wave.join', 'wave.leave', 'wave.close', 'wave.status') THEN
+  ELSIF p_verb IN ('wave.open', 'wave.update', 'wave.invite', 'wave.join', 'wave.leave', 'wave.close', 'wave.status') THEN
     RETURN ckp.wave(p_verb, p_payload) || jsonb_build_object('req', req);
   -- Tier 2 (v0.4.4): generic typed create. A uniform {type:<class IRI>, …fields} body
   -- routes to the §4 generic path, which seals it against the kernel's OWN declared shape.
@@ -424,7 +432,7 @@ BEGIN
     res := ckp.authority_of(NULL) || ckp._arrival_report(v_proj)
            || jsonb_build_object('epoch', ckp._epoch_of(v_proj), 'memory', ckp._memory(v_proj), 'proposals', ckp._proposals_waiting(v_proj), 'changedModules', ckp._changed_modules(v_proj),
              -- what this version understands and an older one would store as a field
-             'accepts', '{"instance.create": ["@onlyDeclared"], "decision.record": ["places"], "decision.in_force": ["workspace"], "decision.object": ["ask"], "decision.answer": ["agrees"], "decision.concede": [], "chat.recall": ["chat", "wave", "since"], "kernel.copy": ["since", "after", "limit"], "kernel.restore": ["file", "records", "chats"]}'::jsonb,
+             'accepts', '{"instance.create": ["@onlyDeclared"], "decision.record": ["places"], "decision.in_force": ["workspace"], "decision.object": ["ask"], "decision.answer": ["agrees"], "decision.concede": [], "chat.recall": ["chat", "wave", "since"], "wave.open": ["design"], "wave.update": ["wave", "goal", "design"], "kernel.copy": ["since", "after", "limit"], "kernel.restore": ["file", "records", "chats"]}'::jsonb,
              'door', (SELECT c.v FROM ckp.config c WHERE c.k = 'door_id')) || ckp._my_wave();
 
   -- 0.4.51 — THE CHECKER SURFACE. Every one of these answered a question this
@@ -804,7 +812,7 @@ DECLARE
   v_body JSONB;
   v_proj TEXT;
 BEGIN
-  IF current_setting('ckp.restoring', true) = 'on' THEN RETURN NEW; END IF;   -- 0.6.6: told once, at the end
+  IF current_setting('ckp.restoring', true) IN ('on', 'quiet') THEN RETURN NEW; END IF;   -- 0.6.6: told once, at the end
   SELECT body INTO v_body FROM ckp.instances WHERE id = NEW.instance_id;
   IF v_body IS NULL THEN
     -- ledger row without a matching instance row should not happen
@@ -855,6 +863,87 @@ BEGIN
   );
 
   RETURN NEW;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._protect_governed(p_id text, p_body jsonb)
+ RETURNS void
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  GOVERNED text[] := ARRAY[C||'Kernel', C||'Project', C||'Vote', C||'Proposal', C||'Decision', C||'Seat', C||'Objection', C||'Answer'];
+  WAVE     text := 'https://conceptkernel.org/ontology/v3.11/wave#Wave';
+  FIXED    text[] := ARRAY['type', '@id', C||'adopts', C||'intoProject', C||'supersedes'];
+  v_type   text := p_body->>'type';
+  v_old    jsonb;
+  v_was    text;
+  v_what   text;
+BEGIN
+  IF current_setting('ckp.governed_act', true) = 'on' THEN RETURN; END IF;
+
+  SELECT body INTO v_old FROM ckp.instances WHERE id = p_id;
+  IF v_old->>'type' = ANY(GOVERNED) AND v_type IS DISTINCT FROM v_old->>'type' THEN
+    v_what := format('%s is a %s and cannot be replaced by another type', p_id, substring(v_old->>'type' from '[^#]*$'));
+  -- 0.6.1: who made one could change it, and so move a module out of another kernel's rules or back in
+  ELSIF v_old->>'type' IN (C||'Adoption', C||'Supersession')
+        AND EXISTS (SELECT 1 FROM unnest(FIXED) f WHERE p_body->>f IS DISTINCT FROM v_old->>f) THEN
+    v_what := format('what %s says is fixed. Adopt anew with kernel.propose_change {op: adopt_module}, or create a Supersession of the adoption that is no longer to count', v_old->>'@id');
+  ELSIF v_type = C||'Decision' THEN
+    v_what := 'a decision is made with decision.record, answered with kernel.vote and withdrawn with instance.retire';
+  -- 0.5.8: a wave with a state is one that chats join. Without it, it is a note on a board.
+  ELSIF (v_type = WAVE AND p_body ? (C||'waveState')) OR (v_old->>'type' = WAVE AND v_old ? (C||'waveState')) THEN
+    v_what := 'a wave is opened with wave.open, changed with wave.update and closed with wave.close';
+  ELSIF v_type = C||'Seat' THEN
+    v_what := 'a seat is offered with wave.invite, taken with wave.join and given up with wave.leave';
+  ELSIF v_type IN (C||'Objection', C||'Answer') THEN
+    v_what := 'an objection is raised with decision.object, answered with decision.answer and taken back with decision.concede';
+  ELSIF v_type = ANY(GOVERNED) THEN
+    IF v_old IS NULL THEN
+      SELECT body INTO v_old FROM ckp.instances
+       WHERE body->>'@id' = p_body->>'@id' AND body->>'type' = v_type
+       ORDER BY ts_created DESC LIMIT 1;
+    END IF;
+    IF v_old IS NULL THEN
+      IF v_type IN (C||'Kernel', C||'Project') THEN
+        v_what := 'a kernel and its project are created by connecting from the workspace, or by kernel.germinate';
+      -- 0.6.1: made by hand they counted for nothing, and still said "approve" or "applied" to a reader
+      ELSIF v_type = C||'Vote' THEN
+        v_what := 'a vote is cast with kernel.vote';
+      ELSIF v_type = C||'Proposal' THEN
+        v_what := 'a change is proposed with kernel.propose_change';
+      END IF;
+    ELSIF v_type = C||'Kernel' THEN
+      IF p_body->>(C||'agreement') IS DISTINCT FROM v_old->>(C||'agreement')
+         OR p_body->(C||'retiredAtEpoch') IS DISTINCT FROM v_old->(C||'retiredAtEpoch') THEN
+        v_what := 'the rule of a kernel changes only through kernel.propose_change {op: set_kernel_policy, detail: {field: agreement, value: …}}, and a kernel is retired only by instance.retire';
+      END IF;
+    ELSIF v_type = C||'Project' THEN
+      IF p_body->>(C||'ownedBy') IS DISTINCT FROM v_old->>(C||'ownedBy') THEN
+        v_what := format('%s is owned by %s. The owner of a kernel changes only through kernel.propose_change {op: set_kernel_policy, detail: {field: owner, value: …}}',
+                         v_old->>'@id', v_old->>(C||'ownedBy'));
+      ELSIF p_body->>(C||'projectKind') IS DISTINCT FROM v_old->>(C||'projectKind') THEN
+        v_what := 'who has to agree is said by the rule of the kernel, which changes only through kernel.propose_change {op: set_kernel_policy, detail: {field: agreement, value: …}}';
+      END IF;
+    ELSIF v_type = C||'Vote' THEN
+      v_what := 'a vote is never rewritten. Vote again: the latest vote counts';
+    ELSE
+      v_was := v_old->>(C||'proposalState');
+      IF (p_body - (C||'proposalState')) @> jsonb_strip_nulls(jsonb_build_object(
+             C||'about', v_old->(C||'about'), C||'proposalOp', v_old->(C||'proposalOp'),
+             C||'requiresQuorum', v_old->(C||'requiresQuorum'), 'proposalDetail', v_old->'proposalDetail')) IS NOT TRUE
+         OR (p_body->>(C||'proposalState') IS DISTINCT FROM v_was
+             AND NOT (v_was = 'draft' AND p_body->>(C||'proposalState') = 'pending')) THEN
+        v_what := 'a proposal moves only by vote, and its content is fixed once proposed. Propose again instead';
+      END IF;
+    END IF;
+  END IF;
+  IF v_what IS NOT NULL THEN
+    PERFORM ckp._refuse_seal(jsonb_build_object('sqlstate', '42501', 'error', 'governed_record', 'hint', v_what));
+  END IF;
 END;
 $function$
 ;
@@ -931,10 +1020,9 @@ CREATE OR REPLACE FUNCTION ckp._claims_of(p_project text)
  STABLE SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
-  SELECT i.body->>'@id', i.id, i.ts_created, i.body->>(C||'decisionState'), i.body->>(C||'topic'),
+  SELECT i.body->>'@id', i.id, i.ts_created, st.state, i.body->>(C||'topic'),
          i.body->>'http://www.w3.org/2000/01/rdf-schema#label', i.body->>(C||'basis'), o.kernel, ckp._circle(i.body),
-         i.body->>(C||'decisionState') = 'settled'
-           OR ((o.kernel = p_project OR o.way = 'person') AND i.body->>(C||'decisionState') = 'waiting'),
+         st.state = 'settled' OR ((o.kernel = p_project OR o.way = 'person') AND st.state = 'waiting'),
          i.body, ckp._nth(i.id), o.way
     -- OFFSET 0: asked once, not once for every claim
     FROM (SELECT ckp._kernel_person(p_project) AS iri OFFSET 0) me
@@ -956,6 +1044,8 @@ AS $function$
                                     CASE WHEN ckp._way(i.body->>(C||'wayOf')) = 'kernel'
                                           AND i.body->>(C||'wayOf') <> 'urn:ckp:'||p_project||'/kernel' THEN 'workspace'
                                          ELSE ckp._way(i.body->>(C||'wayOf')) END AS way) o
+         CROSS JOIN LATERAL (SELECT CASE WHEN i.body ? (C||'restoredFrom') THEN ckp._state_for(i.body->>'@id', i.body, p_project)
+                                         ELSE i.body->>(C||'decisionState') END AS state) st
    -- after a handover the former person's way is not that of the new one
    WHERE o.way <> 'person' OR i.body->>(C||'wayOf') = me.iri;
 $function$
@@ -994,7 +1084,7 @@ AS $function$
       'places',     i.body->(C||'place'),
       'rule',       CASE WHEN i.body->>(C||'workingRule') = 'true' THEN true END,
       'basis',      i.body->>(C||'basis'),
-      'state',      i.body->>(C||'decisionState'),
+      'state',      CASE WHEN i.body ? (C||'restoredFrom') THEN ckp._state_for(p_iri, i.body, COALESCE(p_for, ckp._project())) ELSE i.body->>(C||'decisionState') END,
       'quote',      CASE WHEN o.reads THEN q.words END,
       'quoted',     CASE WHEN NOT o.reads AND q.words IS NOT NULL THEN true END,
       'disputed',   CASE WHEN i.body->>(C||'decisionState') IN ('settled', 'waiting') THEN ckp._disputed(p_iri) END,
@@ -1017,6 +1107,97 @@ AS $function$
          CROSS JOIN LATERAL (SELECT COALESCE((SELECT x.quote FROM ckp.quotes x WHERE x.decision = i.id),
                                              i.body->>(C||'quote')) AS words) q
    LIMIT 1;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._answer_decision(p_iri text, p_value text, p_reason text, p_sent jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_body   jsonb;
+  v_proj   text;
+  v_circle text[];
+  v_state  text;
+  v_voice  text;
+  v_role   text;
+  v_vid    text;
+  v_a      jsonb;
+BEGIN
+  SELECT body INTO v_body FROM ckp.instances WHERE body->>'@id' = p_iri AND body->>'type' = C||'Decision';
+  PERFORM pg_advisory_xact_lock(hashtextextended('ckp.decision:'||(v_body->>(C||'topic')), 0));
+  SELECT body INTO v_body FROM ckp.instances WHERE body->>'@id' = p_iri AND body->>'type' = C||'Decision';
+  v_proj   := substring(v_body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/');
+  v_state  := v_body->>(C||'decisionState');
+  v_circle := ckp._circle(v_body);
+  SELECT w.voice, w.role INTO v_voice, v_role FROM ckp._voice(ckp._me(), v_proj) w;
+
+  -- 0.6.6: the claim came back from a file, and the answer of this workspace did not. It answers for itself only.
+  IF v_state = 'settled' AND v_body ? (C||'restoredFrom') AND v_role IS DISTINCT FROM 'person'
+     AND EXISTS (SELECT 1 FROM unnest(v_circle) n(name) CROSS JOIN LATERAL ckp._voice(ckp._me(), n.name) w
+                  WHERE w.role = 'own-bot' AND ckp._answer_of(p_iri, n.name) IS DISTINCT FROM (p_value = 'approve')) THEN
+    v_vid := ckp._cast_vote(p_iri, p_value, p_reason, p_sent);
+    PERFORM ckp._tell_workspaces(p_iri, jsonb_build_object('id', v_vid, 'by', regexp_replace(v_voice, '^kernel:', ''), 'value', p_value, 'reason', p_reason));
+    RETURN jsonb_build_object('ok', true, 'vote', v_vid, 'value', p_value, 'decision', ckp._decision(p_iri), 'agreement', ckp._agreement(p_iri));
+  END IF;
+  IF v_state = 'settled' AND p_value = 'approve'
+     AND (v_role IS DISTINCT FROM 'person' OR v_body->>(C||'basis') = 'user-confirmed') THEN
+    IF v_role = 'person' THEN PERFORM ckp._end_objections(p_iri, COALESCE(p_reason, 'the person said that the claim stands')); END IF;
+    RETURN jsonb_build_object('ok', true, 'already', true, 'vote', NULL, 'value', p_value,
+                              'decision', ckp._decision(p_iri), 'agreement', ckp._agreement(p_iri));
+  ELSIF v_state <> 'waiting' AND NOT (v_state = 'settled' AND v_role IS NOT DISTINCT FROM 'person') THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'decision_not_waiting',
+                              'decision', ckp._decision(p_iri));
+  END IF;
+  -- 0.5.8: a no stops a claim, so only those it asks can say one: the workspace itself, the ones
+  -- it names, their person, and any other agent where the kernel's rule asks for one.
+  IF p_value = 'reject' AND NOT COALESCE(v_role IN ('own-bot', 'person'), false)
+     AND NOT (v_role IS NOT DISTINCT FROM 'other-bot' AND ckp._agreement(p_iri)->>'rule' = 'bot+bot')
+     AND NOT EXISTS (SELECT 1 FROM unnest(v_circle) n(name) CROSS JOIN LATERAL ckp._voice(ckp._me(), n.name) w
+                      WHERE w.role IN ('own-bot', 'person')) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_asked',
+      'decision', ckp._decision(p_iri), 'you', v_voice,
+      'hint', CASE WHEN ckp._way(v_body->>(C||'wayOf')) = 'person'
+                   THEN format('this claim is for the person, so only they can say no to it. Tell %s what speaks against it', v_proj)
+                   ELSE format('this claim asks only %s. Tell %s what speaks against it, or ask it to name your workspace in `with`',
+                               array_to_string(v_proj || v_circle, ', '), v_proj) END);
+  END IF;
+  IF p_value = 'reject' AND p_reason IS NULL AND cardinality(v_circle) > 0 AND v_role IS DISTINCT FROM 'person' THEN
+    RETURN jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'reason_required',
+      'hint', 'a no on a decision between workspaces needs `reason`: the others read it and answer it');
+  END IF;
+  IF p_value = 'approve' AND v_state = 'waiting' THEN
+    v_a := ckp._cannot_agree(v_circle, v_body->>(C||'topic'), v_body->>(C||'basis'),
+                             ARRAY[p_iri, COALESCE(v_body->>(C||'replaces'), '')]);
+    IF v_a IS NULL AND v_body->>(C||'workingRule') = 'true' THEN
+      v_a := ckp._rules_full(CASE WHEN ckp._way(v_body->>(C||'wayOf')) = 'person' THEN ckp._workspaces_of(v_body->>(C||'wayOf'))
+                                  ELSE v_proj || v_circle END, v_body->>(C||'topic'), v_body->>'http://www.w3.org/2000/01/rdf-schema#label',
+                             ARRAY[p_iri, COALESCE(v_body->>(C||'replaces'), '')]);
+    END IF;
+    IF v_a IS NOT NULL THEN RETURN v_a; END IF;
+  END IF;
+
+  v_vid := ckp._cast_vote(p_iri, p_value, p_reason, p_sent);
+  IF v_role = 'person' THEN PERFORM ckp._end_objections(p_iri, COALESCE(p_reason, CASE p_value WHEN 'approve' THEN 'the person said that the claim stands' ELSE 'the claim was turned down' END)); END IF;
+  IF v_state = 'settled' THEN
+    PERFORM ckp._move_decision(p_iri, CASE p_value WHEN 'approve' THEN jsonb_build_object(C||'basis', 'user-confirmed')
+                                                   ELSE jsonb_build_object(C||'decisionState', 'rejected') END);
+  ELSE
+    v_a := ckp._agreement(p_iri);
+    IF v_a->>'state' = 'rejected' THEN
+      PERFORM ckp._move_decision(p_iri, jsonb_build_object(C||'decisionState', 'rejected'));
+    ELSIF v_a->>'state' = 'settled' THEN
+      PERFORM ckp._settle_decision(p_iri, v_a);
+    END IF;
+  END IF;
+  PERFORM ckp._tell_workspaces(p_iri, jsonb_build_object('id', v_vid, 'by', regexp_replace(v_voice, '^kernel:', ''),
+                                                         'value', p_value, 'reason', p_reason));
+  RETURN jsonb_build_object('ok', true, 'vote', v_vid, 'value', p_value,
+                            'decision', ckp._decision(p_iri), 'agreement', ckp._agreement(p_iri));
+END;
 $function$
 ;
 
@@ -1087,6 +1268,19 @@ CREATE OR REPLACE FUNCTION ckp._micros(p_ts timestamp with time zone)
  IMMUTABLE
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$ SELECT (extract(epoch FROM p_ts) * 1000000)::bigint $function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._state_for(p_iri text, p_body jsonb, p_project text)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT CASE WHEN s.state = 'settled' AND p_body ? 'https://conceptkernel.org/ontology/v3.11/core#restoredFrom' AND p_project = ANY (ckp._circle(p_body))
+              THEN CASE ckp._answer_of(p_iri, p_project) WHEN true THEN 'settled' WHEN false THEN 'rejected' ELSE 'waiting' END
+              ELSE s.state END
+    FROM (SELECT p_body->>'https://conceptkernel.org/ontology/v3.11/core#decisionState' AS state) s;
+$function$
 ;
 
 CREATE OR REPLACE FUNCTION ckp._to_copy(p_kernel text)
@@ -1226,6 +1420,9 @@ DECLARE
   v_why   text;
   v_hint  text;
   v_seat  text;
+  v_top   jsonb;     -- what it is about
+  v_first timestamptz;
+  v_rule  text;
   v_place numeric;
   v_err   text;
 BEGIN
@@ -1241,7 +1438,9 @@ BEGIN
   SELECT i.body INTO v_here FROM ckp.instances i WHERE i.id = v_id;
   IF v_here IS NOT NULL THEN
     IF v_sha IS DISTINCT FROM v_here->>(C||'recordedDigest') AND NOT EXISTS (SELECT 1 FROM ckp.ledger l WHERE l.instance_id = v_id AND l.body_sha256 = v_sha) THEN
-      RETURN jsonb_build_object('done', 'refused', 'why', 'differs', 'hint', 'this id is here already and never was what the file says. Nothing is overwritten');
+      RETURN jsonb_build_object('done', 'refused', 'why', 'differs', 'holder', ckp._record_kernel(v_here),
+        'hint', CASE WHEN ckp._record_kernel(v_here) = p_kernel THEN 'this id is here already and never was what the file says. Nothing is overwritten'
+                     ELSE format('this id belongs to a record of %s here. Nothing is overwritten. One of the two files is wrong: show both to your user', ckp._record_kernel(v_here)) END);
     END IF;
     -- what an agent could not vouch for, the person can
     IF NOT p_is_person OR v_here->>(C||'recordedDigest') IS DISTINCT FROM v_sha OR NOT (v_here ? (C||'recordedBasis') OR COALESCE(v_here->>(C||'recordedBy') = ckp._me(), false)) THEN
@@ -1278,6 +1477,29 @@ BEGIN
       v_times := ARRAY(SELECT 'epoch'::timestamptz + t::bigint * interval '1 microsecond' FROM jsonb_array_elements_text(p_rec->'times') t ORDER BY 1);
       IF v_times[1] < '2020-01-01' OR v_times[cardinality(v_times)] > clock_timestamp() + interval '5 minutes' THEN
         v_why := 'damaged'; v_hint := 'it would have been written before there was pgCK, or is from the future'; END IF;
+    END IF;
+    -- A file brings back what was lost. It gives no agent more than the agent could do here directly.
+    IF v_why IS NULL THEN
+      v_first := v_times[1];
+      SELECT i.body INTO v_top FROM ckp.instances i
+       WHERE i.body->>'@id' = CASE v_kind WHEN 'Seat' THEN v_body->>(C||'inWave') WHEN 'Decision' THEN v_body->>(C||'replaces') WHEN 'Proposal' THEN NULL ELSE v_body->>(C||'about') END;
+      v_rule := COALESCE(ckp._agreement_rule(p_kernel), 'bot');
+      IF v_kind = 'Decision' AND ckp._way(v_body->>(C||'wayOf')) = 'person' THEN v_rule := ckp._person_rule(v_rule); END IF;
+      IF v_top IS NOT NULL AND NOT v_top ? (C||'restoredFrom') THEN
+        v_why := 'was-not-lost'; v_hint := 'what it is about was made in this database and never lost, so this was not lost either. Say it here, with the verb for it';
+      ELSIF v_kind = 'Vote' AND v_top->>(C||'decisionState') <> 'waiting' AND v_first > (SELECT max(t) FROM unnest(ckp._times(substring(v_top->>'@id' from '#(.*)$'), v_top)) t) THEN
+        v_why := 'too-late'; v_hint := 'the claim was not open any more at that time';
+      ELSIF v_kind = 'Vote' AND v_top->>'type' = C||'Decision' AND v_body->>(C||'voteValue') = 'reject' AND p_kernel <> ALL (ckp._record_kernel(v_top) || ckp._circle(v_top))
+            AND ckp._agreement_rule(ckp._record_kernel(v_top)) IS DISTINCT FROM 'bot+bot' THEN
+        v_why := 'not-asked'; v_hint := 'the claim does not ask this workspace, so it has no no to give';
+      ELSIF NOT p_is_person AND v_rule <> 'bot' AND (v_body->>(C||'decisionState') = 'settled' OR v_body->>(C||'proposalState') = 'applied') THEN
+        v_why := 'needs-person'; v_hint := format('in this kernel an agent does not settle it alone (%s). Your user puts the same file back with their own login, and then it holds', v_rule);
+      ELSIF NOT p_is_person AND v_body->>(C||'decisionState') = 'settled' AND EXISTS (
+              SELECT 1 FROM ckp.instances i WHERE i.body->>'type' = C||'Decision' AND i.body->>(C||'decisionState') = 'settled' AND NOT i.body ? (C||'restoredFrom')
+                 AND i.body->>(C||'topic') = v_body->>(C||'topic') AND i.body->>(C||'wayOf') IS NOT DISTINCT FROM v_body->>(C||'wayOf') AND i.ts_created < v_first
+                 AND (i.body->>(C||'producedBy') = 'urn:ckp:'||p_kernel||'/kernel/ck' OR i.body->(C||'sharedWith') ? ('urn:ckp:'||p_kernel||'/kernel'))) THEN
+        v_why := 'was-not-lost'; v_hint := 'this topic was decided here before that, and the claim was never lost. A newer text for it is recorded with decision.record and `replaces`';
+      END IF;
     END IF;
     IF v_why IS NULL AND p_agent IS NULL THEN v_why := 'no-agent'; v_hint := 'no agent of this workspace has signed in here yet'; END IF;
     IF v_why IS NOT NULL THEN RETURN jsonb_build_object('done', 'refused', 'why', v_why, 'hint', v_hint); END IF;
@@ -1319,6 +1541,44 @@ END;
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp._not_in_force(p_kernel text)
+ RETURNS TABLE(iri text, nth numeric)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT p.iri, p.nth FROM ckp._proposals_of(p_kernel, 'applied') p JOIN ckp.instances i ON i.body->>'@id' = p.iri
+   WHERE i.body ? 'https://conceptkernel.org/ontology/v3.11/core#restoredFrom' AND i.body->>'https://conceptkernel.org/ontology/v3.11/core#proposalOp' <> 'set_kernel_policy'
+     -- done again, it was written again
+     AND NOT EXISTS (SELECT 1 FROM ckp.ledger l WHERE l.instance_id = i.id AND l.stands IS NULL);
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._do_again(p_id text, p_kernel text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_res jsonb;
+  v_iri text := 'ckp://Proposal#'||p_id;
+BEGIN
+  BEGIN
+    PERFORM set_config('ckp.restoring', 'quiet', true);   -- nobody is told of each step
+    v_res := ckp._enact(v_iri, p_kernel, 0, 0);
+    IF v_res->>'ok' IS DISTINCT FROM 'true' THEN RAISE EXCEPTION USING ERRCODE = 'CK066', MESSAGE = v_res::text; END IF;
+    PERFORM set_config('ckp.restoring', '', true);
+  EXCEPTION WHEN OTHERS THEN
+    v_res := CASE WHEN SQLSTATE = 'CK066' THEN SQLERRM::jsonb ELSE jsonb_build_object('error', SQLSTATE, 'detail', SQLERRM) END;
+    IF to_regprocedure('pgrdf.shmem_reset()') IS NOT NULL THEN PERFORM pgrdf.shmem_reset(); END IF;
+    RETURN jsonb_strip_nulls(jsonb_build_object('hint', COALESCE(v_res->'hint', v_res->'detail'), 'why', v_res->'error'));
+  END;
+  RETURN NULL;
+END;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.restore_records(p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -1343,6 +1603,9 @@ DECLARE
   v_no     jsonb  := '[]';
   v_wait   jsonb  := '[]';
   v_diff   jsonb  := '{}';
+  v_late   jsonb  := '{}';                 -- changes that could not be done again, by id
+  v_did    text[] := ARRAY[]::text[];     -- and those that were
+  v_start  timestamptz := clock_timestamp();
 BEGIN
   SELECT w.role INTO v_role FROM ckp._voice(ckp._me(), v_proj) w;
   IF v_proj IS NULL OR v_role IS NULL OR v_role NOT IN ('own-bot', 'person') THEN
@@ -1395,6 +1658,13 @@ BEGIN
     IF v_res ? 'lowered' THEN v_low := v_low || (r->>'id'); END IF;
   END LOOP;
 
+  -- What had taken effect takes effect again, in the order of the file. A few seconds at most in one call.
+  FOR v_from IN SELECT i.id FROM ckp.instances i JOIN jsonb_array_elements(p_payload->'records') WITH ORDINALITY e(x, n) ON e.x->>'id' = i.id
+                 WHERE i.body->>'@id' IN (SELECT p.iri FROM ckp._not_in_force(v_proj) p) AND (v_role = 'person' OR COALESCE(ckp._agreement_rule(v_proj), 'bot') = 'bot') ORDER BY e.n LOOP
+    v_res := CASE WHEN clock_timestamp() - v_start > interval '8 seconds' THEN '{"why": "later", "hint": "this call took long enough. Send the same records again"}' ELSE ckp._do_again(v_from, v_proj) END;
+    IF v_res IS NOT NULL THEN v_late := v_late || jsonb_build_object(v_from, v_res); ELSE v_did := v_did || ('ckp://Proposal#'||v_from); END IF;
+  END LOOP;
+
   -- what its chats called themselves. One that has signed in here since has said it itself.
   INSERT INTO ckp.chats AS h (chat, workspace, session, person, name, tool, first_seen, last_seen)
   SELECT DISTINCT ON (x.chat) x.chat, v_proj, substring(x.chat from length(ckp._identity(x.chat)) + 2), v_person, x.name, x.tool, x.first, x.last
@@ -1415,6 +1685,10 @@ BEGIN
 
   RETURN jsonb_build_object('ok', true, 'kernel', v_proj, 'door', (SELECT c.v FROM ckp.config c WHERE c.k = 'door_id'), 'file', v_file) || v_n
     || jsonb_build_object('lowered', to_jsonb(v_low), 'raised', to_jsonb(v_up), 'refused', v_no,
+         'inForceAgain', to_jsonb(v_did),
+         'notInForce', (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', p.iri, 'op', l.line->'op', 'about', l.line->'about')
+                                 || COALESCE(v_late->substring(p.iri from '#(.*)$'), '{"why": "not-tried", "hint": "it is not among these records"}') ORDER BY p.nth), '[]')
+                          FROM ckp._not_in_force(v_proj) p CROSS JOIN LATERAL (SELECT ckp._proposal_line(p.iri) AS line) l),
          'waitsFor', COALESCE((SELECT jsonb_agg(jsonb_build_object('workspace', w.workspace, 'ids', w.ids) ORDER BY w.workspace)
                                  FROM (SELECT x->>'workspace' AS workspace, jsonb_agg(x->'id') AS ids FROM jsonb_array_elements(v_wait) x GROUP BY 1) w), '[]'))
     || COALESCE((SELECT jsonb_build_object('sameTopic', jsonb_agg(jsonb_build_object('id', a.iri, 'topic', a.topic, 'here', b.iri) ORDER BY a.nth))
@@ -1422,6 +1696,30 @@ BEGIN
                   WHERE a.id = ANY (v_ids) AND a.kernel = v_proj AND a.state = 'settled' HAVING count(*) > 0), '{}')
     || CASE WHEN v_diff = '{}' THEN '{}' ELSE jsonb_build_object('differs', v_diff) END;
 END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._wave(p_iri text)
+ RETURNS jsonb
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT jsonb_strip_nulls(jsonb_build_object(
+      'id',       i.body->>'@id',
+      'name',     i.body->>'http://www.w3.org/2000/01/rdf-schema#label',
+      'goal',     i.body->>(C||'goal'),
+      -- 0.6.6: where its design file is, as somebody of the wave last said. The door never opens it.
+      'design',   CASE WHEN i.body ? (C||'designPlace') THEN jsonb_build_object('place', i.body->(C||'designPlace'), 'digest', i.body->(C||'designDigest'),
+                                                                                'by', ckp._chat_shown(i.body->>(C||'designBy')), 'at', i.body->(C||'designAt')) END,
+      'state',    i.body->>(C||'waveState'),
+      'from',     ckp._record_kernel(i.body),
+      'at',       ckp._utc(i.ts_created),
+      'closedAt', CASE WHEN i.body->>(C||'waveState') = 'closed' THEN ckp._utc(i.ts_updated) END,
+      'reason',   i.body->>(C||'reason')))
+    FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
+         JOIN ckp.instances i ON i.body->>'@id' = p_iri AND i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/wave#Wave'
+   LIMIT 1;
 $function$
 ;
 
@@ -1492,6 +1790,337 @@ AS $function$
          CROSS JOIN LATERAL (SELECT CASE WHEN i.body->>(C||'seatState') IN ('left', 'ended') THEN i.ts_updated END AS at) e
          CROSS JOIN LATERAL (SELECT ckp._times(i.id, i.body) AS times) h
    LIMIT 1;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._tell_wave(p_wave text, p_what text)
+ RETURNS void
+ LANGUAGE sql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  INSERT INTO ckp.outbox (seq, ledger_seq, subject, payload, headers)
+  SELECT n.seq, w.ledger_seq, format('event.kernel.%s.wave', c.workspace),
+         convert_to(jsonb_strip_nulls(jsonb_build_object('id', p_wave, 'what', p_what, 'chat', c.session, 'name', w.shown->'name',
+             'wave', jsonb_build_object('id', p_wave, 'goal', w.shown->'goal', 'design', w.shown->'design')))::text, 'UTF8'),
+         jsonb_build_object('Ck-Seq', n.seq::text, 'Content-Type', 'application/json',
+                            'Nats-Msg-Id', format('wave-%s-%s', pg_current_xact_id(), n.seq),
+                            'by', concat_ws('_', ckp._me(), ckp._session()))
+    FROM (SELECT ckp._wave(p_wave) AS shown,
+                 (SELECT max(l.seq) FROM ckp.ledger l JOIN ckp.instances i ON i.id = l.instance_id WHERE i.body->>'@id' = p_wave) AS ledger_seq) w
+         CROSS JOIN LATERAL (SELECT s.chat FROM ckp._seats(p_wave, NULL) s WHERE s.state = 'taken' AND s.chat <> ckp._login()) s
+         JOIN ckp.chats c ON c.chat = s.chat
+         CROSS JOIN LATERAL (SELECT nextval('ckp.outbox_seq_seq') AS seq WHERE c.chat IS NOT NULL) n;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.wave(p_verb text, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C         text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  WAVE      text := 'https://conceptkernel.org/ontology/v3.11/wave#Wave';
+  v_proj    text := ckp._project();
+  v_ref     text := NULLIF(btrim(p_payload->>'wave'), '');
+  v_name    text := NULLIF(btrim(p_payload->>'name'), '');
+  v_goal    text := NULLIF(btrim(p_payload->>'goal'), '');
+  v_task    text := NULLIF(btrim(p_payload->>'task'), '');
+  v_quote   text := NULLIF(btrim(p_payload->>'quote'), '');
+  v_reason  text := NULLIF(btrim(p_payload->>'reason'), '');
+  v_other   text := NULLIF(btrim(p_payload->>'chat'), '');        -- another chat, by its session or its name
+  v_space   text := NULLIF(btrim(p_payload->>'workspace'), '');
+  v_client  text := NULLIF(btrim(p_payload->>'client'), '');
+  v_voice   text;
+  v_role    text;
+  v_person  text;
+  v_chat    text;      -- the login of this chat, NULL when it is none
+  v_wave    text;
+  v_w       jsonb;     -- and how it is shown
+  v_seat    record;
+  v_mine    record;    -- the seat this chat has
+  v_found   text[];
+  v_id      text;
+  v_iri     text;
+  v_same    boolean;   -- the open invitation is this caller's own
+  v_left    jsonb;     -- what a reply adds: the wave it left, a hint
+  v_settled jsonb;
+  v_design  jsonb := CASE WHEN p_verb IN ('wave.open', 'wave.update') THEN NULLIF(p_payload->'design', 'null') END;
+  v_place   text;      -- where the design file is, always with its workspace in front
+  v_good    boolean;
+  v_says    jsonb;     -- what the wave is to say: its goal, its design file
+  v_res     jsonb;
+BEGIN
+  IF NOT ckp._law_declares_decisions() THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'law_without_decisions');
+  END IF;
+  SELECT w.voice, w.role INTO v_voice, v_role FROM ckp._voice(ckp._me(), v_proj) w;
+  IF v_role IS NULL OR v_role NOT IN ('own-bot', 'person') THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_workspace',
+                              'kernel', v_proj, 'you', v_voice);
+  END IF;
+  v_person := ckp._kernel_person(v_proj);
+  IF v_person IS NULL OR NOT ckp._acts_for(v_person) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'no_person', 'kernel', v_proj,
+      'hint', CASE WHEN v_person IS NULL THEN ckp._name_a_person(v_proj)
+                   ELSE 'a wave belongs to the person its chats act for, and this login does not say that it acts for the person of this kernel' END);
+  END IF;
+  SELECT jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'error', 'too_long',
+                            'field', x.field, 'limit', x.most, 'length', length(x.words)) INTO v_res
+    FROM (VALUES ('name', v_name, 60), ('goal', v_goal, 200), ('task', v_task, 300)) x(field, words, most)
+   WHERE length(x.words) > x.most LIMIT 1;
+  IF v_res IS NOT NULL THEN RETURN v_res; END IF;
+  IF v_design IS NOT NULL THEN
+    v_place := ckp._names(jsonb_build_array(v_design->'place'), 'file', 1)->>0;
+    v_good  := CASE jsonb_typeof(v_design) WHEN 'object'
+                 THEN v_place !~ '/$' AND v_design->>'digest' ~ '^sha256:[0-9a-f]{64}$' AND v_design - ARRAY['place', 'digest'] = '{}' END;
+    IF v_good IS NOT TRUE THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'error', 'invalid_design', 'design', v_design,
+        'hint', 'design is {"place": "file:<path in the repository>", "digest": "sha256:<its checksum, 64 characters>"}. A file in the repository of '
+                'another workspace has that one in front: <workspace>/file:<path>. The text itself stays where it is');
+    END IF;
+    IF v_place !~ '^[a-z0-9-]+/file:' THEN v_place := v_proj||'/'||v_place; END IF;
+    IF ckp._kernel_person(split_part(v_place, '/', 1)) IS DISTINCT FROM v_person THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'unknown_workspace', 'workspace', split_part(v_place, '/', 1),
+        'hint', 'the design file of a wave is in a workspace of your user');
+    END IF;
+  END IF;
+  v_says := jsonb_strip_nulls(jsonb_build_object(C||'goal', v_goal, C||'designPlace', v_place, C||'designDigest', v_design->'digest'));
+  SELECT jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'missing_param', 'param', x.param) INTO v_res
+    FROM (VALUES ('wave.open', 'name', v_name), ('wave.update', 'design', COALESCE(v_goal, v_place)), ('wave.invite', 'wave', v_ref), ('wave.invite', 'chat', v_other),
+                 ('wave.join', 'wave', v_ref), ('wave.close', 'wave', v_ref)) x(verb, param, given)
+   WHERE x.verb = p_verb AND x.given IS NULL LIMIT 1;
+  IF v_res IS NOT NULL THEN RETURN v_res; END IF;
+  IF p_verb IN ('wave.leave', 'wave.close') AND v_reason IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'reason_required');
+  END IF;
+
+  v_chat := CASE WHEN v_role = 'own-bot' AND ckp._session() IS NOT NULL THEN ckp._login() END;
+  IF p_verb = 'wave.join' THEN PERFORM ckp._note_chat(p_payload->>'threadName', p_payload->>'tool', NULL); END IF;
+  -- One act at a time in the waves of one person, so that a name and a seat are given once.
+  IF p_verb <> 'wave.status' THEN PERFORM pg_advisory_xact_lock(hashtextextended('ckp.wave:'||v_person, 0)); END IF;
+  SELECT s.* INTO v_mine FROM ckp._seats(NULL, COALESCE(v_chat, '')) s WHERE s.state = 'taken' LIMIT 1;
+  v_wave := ckp._find_wave(v_person, CASE WHEN p_verb = 'wave.open' THEN v_name ELSE v_ref END);
+  IF p_verb = 'wave.update' AND v_ref IS NULL THEN v_wave := v_mine.wave; END IF;
+  v_w    := ckp._wave(v_wave);
+  -- of what was sent, only what the wave does not say yet
+  IF v_wave IS NOT NULL AND v_says <> '{}' THEN
+    SELECT COALESCE(jsonb_object_agg(e.key, e.value), '{}'::jsonb) INTO v_says
+      FROM ckp.instances i CROSS JOIN LATERAL jsonb_each(v_says) e
+     WHERE i.body->>'@id' = v_wave AND i.body->>'type' = WAVE AND i.body->e.key IS DISTINCT FROM e.value;
+  END IF;
+  IF v_says ?| ARRAY[C||'designPlace', C||'designDigest'] THEN
+    v_says := v_says || jsonb_build_object(C||'designBy', ckp._login(), C||'designAt', ckp._utc(clock_timestamp()));
+  END IF;
+  IF p_verb <> 'wave.open' AND v_ref IS NOT NULL AND v_wave IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'wave_unknown', 'wave', v_ref,
+      'waves', (SELECT COALESCE(jsonb_agg(x.name ORDER BY x.ts_created DESC), '[]'::jsonb) FROM (
+                  SELECT i.body->>'http://www.w3.org/2000/01/rdf-schema#label' AS name, i.ts_created FROM ckp.instances i
+                   WHERE i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/wave#Wave' AND i.body->>(C||'waveState') = 'open'
+                     AND ckp._kernel_person(ckp._record_kernel(i.body)) = v_person ORDER BY i.ts_created DESC LIMIT 10) x));
+  END IF;
+
+  IF p_verb = 'wave.open' THEN
+    IF v_wave IS NOT NULL THEN
+      IF v_w->>'state' = 'open' AND v_w->>'from' = v_proj THEN
+        RETURN jsonb_build_object('ok', true, 'already', true, 'wave', v_w)
+          || CASE WHEN v_says = '{}' THEN '{}'::jsonb
+                  ELSE '{"hint": "this wave was open already, and nothing of it was changed. A chat that has a seat in it changes its goal or its design file with wave.update"}' END;
+      END IF;
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'wave_exists', 'wave', v_w,
+        'hint', CASE v_w->>'state' WHEN 'open' THEN format('%s has opened this wave. Join it with wave.join, on your user''s word', v_w->>'from')
+                                   ELSE 'a closed wave keeps its name. Take another one' END);
+    END IF;
+    v_id  := 'wave-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
+    v_iri := 'ckp://Wave#'||v_id;
+    PERFORM ckp._make_record(v_proj, v_id, jsonb_strip_nulls(jsonb_build_object('type', WAVE, '@id', v_iri,
+      'http://www.w3.org/2000/01/rdf-schema#label', v_name, C||'waveState', 'open')) || v_says);
+    RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_iri));
+
+  ELSIF p_verb = 'wave.update' THEN
+    IF v_role <> 'person' AND COALESCE(v_mine.wave <> v_wave, true) THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'no_seat', 'wave', v_w,
+        'hint', CASE WHEN v_wave IS NULL THEN 'this chat is in no wave. It joins one with wave.join, on your user''s word'
+                     ELSE 'the chats that have a seat in this wave change what it says. This one joins it with wave.join, on your user''s word' END);
+    ELSIF v_wave IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'missing_param', 'param', 'wave');
+    ELSIF v_w->>'state' = 'closed' THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'wave_closed', 'wave', v_w);
+    ELSIF v_says = '{}' THEN
+      RETURN jsonb_build_object('ok', true, 'already', true, 'wave', v_w);
+    END IF;
+    PERFORM ckp._move_record(v_wave, WAVE, v_says);
+    PERFORM ckp._tell_wave(v_wave, CASE WHEN v_says ? (C||'designAt') THEN 'design' ELSE 'goal' END);
+    RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_wave));
+
+  ELSIF p_verb = 'wave.status' THEN
+    v_wave := COALESCE(v_wave, v_mine.wave);
+    IF v_wave IS NULL THEN
+      RETURN jsonb_build_object('ok', true, 'waves', (
+        SELECT COALESCE(jsonb_agg(ckp._wave(x.iri) || jsonb_build_object('seats',
+                 (SELECT count(*) FROM ckp._seats(x.iri, NULL) s WHERE s.state = 'taken')) ORDER BY x.ts_created DESC), '[]'::jsonb)
+          FROM (SELECT i.body->>'@id' AS iri, i.ts_created FROM ckp.instances i
+                 WHERE i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/wave#Wave' AND i.body->>(C||'waveState') = 'open'
+                   AND ckp._kernel_person(ckp._record_kernel(i.body)) = v_person) x));
+    END IF;
+    RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_wave),
+      'seats', (WITH s AS MATERIALIZED (SELECT * FROM ckp._seats(v_wave, NULL)),
+                     -- a chat whose seat has ended still finds it, with the reason
+                     had AS (SELECT s.iri FROM s WHERE s.chat = v_chat AND s.state IN ('left', 'ended')
+                                AND NOT EXISTS (SELECT 1 FROM s o WHERE o.chat = v_chat AND o.state IN ('offered', 'taken'))
+                              ORDER BY s.nth DESC LIMIT 1)
+                SELECT COALESCE(jsonb_agg(ckp._seat(s.iri) ORDER BY s.nth), '[]'::jsonb) FROM s
+                 -- 0.6.2: once it is closed, everybody who had one, with the task: that is what remains of it
+                 WHERE s.state IN ('offered', 'taken') OR s.iri IN (SELECT had.iri FROM had) OR ckp._wave(v_wave)->>'state' = 'closed'),
+      'claims', ckp._wave_knows(v_wave));
+
+  ELSIF p_verb = 'wave.close' THEN
+    IF v_w->>'from' <> v_proj THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_wave', 'wave', v_w,
+        'hint', format('%s opened this wave and closes it. Ask it, or leave with wave.leave', v_w->>'from'));
+    END IF;
+    IF v_w->>'state' = 'closed' THEN
+      RETURN jsonb_build_object('ok', true, 'already', true, 'wave', v_w, 'seats', '[]'::jsonb,
+        'waiting', (SELECT COALESCE(jsonb_agg(ckp._claim_short(w.iri)), '[]'::jsonb) FROM ckp._wave_claims(v_wave, 'waiting') w));
+    END IF;
+    SELECT array_agg(s.iri ORDER BY s.nth) INTO v_found FROM ckp._seats(v_wave, NULL) s WHERE s.state IN ('offered', 'taken');
+    PERFORM ckp._move_record(v_wave, WAVE, jsonb_build_object(C||'waveState', 'closed', C||'reason', v_reason));
+    FOREACH v_iri IN ARRAY COALESCE(v_found, ARRAY[]::text[]) LOOP PERFORM ckp._give_up(v_iri, 'ended', v_reason); END LOOP;
+    RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_wave),
+      'seats', (SELECT COALESCE(jsonb_agg(ckp._seat(u.iri) ORDER BY u.n), '[]'::jsonb) FROM unnest(v_found) WITH ORDINALITY u(iri, n)),
+      -- closing settles nothing: they still ask the same workspaces
+      'waiting', (SELECT COALESCE(jsonb_agg(ckp._claim_short(w.iri)), '[]'::jsonb) FROM ckp._wave_claims(v_wave, 'waiting') w),
+      'claims', ckp._wave_knows(v_wave));
+  END IF;
+
+  IF p_verb IN ('wave.invite', 'wave.join') AND v_w->>'state' = 'closed' THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'wave_closed', 'wave', v_w);
+  END IF;
+  v_space := CASE WHEN v_space IS NULL THEN v_proj ELSE ckp._slug(v_space) END;
+  -- a seat of a workspace that is retired, or somebody else's by now, can still be ended
+  IF p_verb <> 'wave.leave' AND (ckp._kernel_person(v_space) IS DISTINCT FROM v_person OR NOT ckp._workspace_answers(v_space)) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'unknown_workspace', 'workspace', v_space,
+      'hint', CASE WHEN ckp._kernel_person(v_space) IS DISTINCT FROM v_person THEN 'the chats of a wave belong to workspaces of one person'
+                   ELSE 'this workspace is retired' END);
+  END IF;
+
+  IF p_verb = 'wave.invite' THEN
+    IF v_role <> 'person' AND v_quote IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'wave_needs_word', 'wave', v_w,
+        'hint', 'a chat is invited on your user''s word. When they said so here, put their words in `quote`. Otherwise ask them');
+    END IF;
+    SELECT array_agg(c.chat) INTO v_found FROM ckp.chats c
+     WHERE c.workspace = v_space AND c.person = v_person AND v_other IN (c.session, c.chat);
+    IF v_found IS NULL THEN
+      SELECT array_agg(c.chat) INTO v_found FROM ckp.chats c
+       WHERE c.workspace = v_space AND c.person = v_person AND lower(c.name) = lower(v_other);
+    END IF;
+    IF v_found IS NULL OR cardinality(v_found) > 1 THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'workspace', v_space, 'chat', v_other,
+        'error', CASE WHEN v_found IS NULL THEN 'chat_unknown' ELSE 'chat_ambiguous' END,
+        'chats', (SELECT COALESCE(jsonb_agg(jsonb_strip_nulls(ckp._chat_shown(x.chat) || jsonb_build_object('tool', x.tool, 'lastSeen', ckp._utc(x.last_seen)))
+                                            ORDER BY x.last_seen DESC), '[]'::jsonb)
+                    FROM (SELECT * FROM ckp.chats c WHERE c.workspace = v_space AND c.person = v_person
+                             AND (v_found IS NULL OR c.chat = ANY (v_found)) ORDER BY c.last_seen DESC LIMIT 10) x));
+    END IF;
+    SELECT s.* INTO v_seat FROM ckp._seats(v_wave, v_found[1]) s WHERE s.state IN ('offered', 'taken') LIMIT 1;
+    IF v_seat.state = 'taken' THEN
+      RETURN jsonb_build_object('ok', true, 'already', true, 'wave', v_w, 'seat', ckp._seat(v_seat.iri),
+        'hint', 'this chat is in the wave already, so nothing was changed and it was not told. Tell it with SendMessage: '
+                'a new task is what it sends itself, with wave.join');
+    ELSIF v_seat.state = 'offered' THEN
+      -- An invitation has one author. Only who gave it changes what it says: the words are read
+      -- by that workspace too, and these may have been said in another one.
+      v_same := CASE WHEN v_seat.from_ IS NULL THEN v_role = 'person' ELSE v_seat.from_ = v_proj END;
+      IF v_same THEN
+        PERFORM ckp._keep_quote(v_seat.id, v_quote), ckp._keep_quote(v_seat.id||'#task', v_task);
+      END IF;
+      PERFORM ckp._move_record(i.body->>'@id', C||'Seat',
+                  CASE WHEN v_same AND v_quote IS NOT NULL THEN jsonb_build_object(C||'quoted', true) ELSE '{}'::jsonb END
+               || CASE WHEN v_role = 'person' THEN jsonb_build_object(C||'basis', 'user-confirmed') ELSE '{}'::jsonb END)
+         FROM ckp.instances i WHERE i.id = v_seat.id AND ((v_same AND v_quote IS NOT NULL AND NOT i.body ? (C||'quoted'))
+                                                          OR (v_role = 'person' AND i.body->>(C||'basis') <> 'user-confirmed'));
+      RETURN jsonb_build_object('ok', true, 'already', true, 'wave', v_w, 'seat', ckp._seat(v_seat.iri))
+        || CASE WHEN v_same THEN '{}'::jsonb ELSE jsonb_build_object('hint',
+             format('%s has invited this chat already. Its task and its words stand, and yours were not kept',
+                    COALESCE(v_seat.from_, 'your user'))) END;
+    END IF;
+    v_iri := ckp._new_seat(v_w, v_found[1], v_space, 'offered', CASE WHEN v_role = 'person' THEN 'user-confirmed' ELSE 'user-reported' END,
+                           v_quote, v_task, ckp._login(), v_client);
+    PERFORM ckp._tell_chat(v_iri, v_found[1], false);
+    RETURN jsonb_build_object('ok', true, 'wave', v_w, 'seat', ckp._seat(v_iri));
+
+  ELSIF p_verb = 'wave.join' THEN
+    IF v_chat IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'chat_unnamed',
+        'hint', CASE v_role WHEN 'person' THEN 'a seat belongs to a chat. A person invites the chat with wave.invite, and it joins'
+                            ELSE 'a seat belongs to a chat, and this login names none. A chat signs in as <workspace>_<session>' END);
+    END IF;
+    IF v_mine.wave = v_wave THEN
+      PERFORM ckp._keep_quote(v_mine.id||'#task', v_task);
+      RETURN jsonb_build_object('ok', true, 'already', true, 'wave', v_w, 'seat', ckp._seat(v_mine.iri), 'claims', ckp._wave_knows(v_wave));
+    END IF;
+    SELECT s.* INTO v_seat FROM ckp._seats(v_wave, v_chat) s WHERE s.state = 'offered' LIMIT 1;
+    IF v_seat.iri IS NULL AND v_quote IS NULL THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'wave_needs_word', 'wave', v_w,
+        'hint', 'nobody invited this chat. It joins on your user''s word: when they said so here, put their words in `quote`. Otherwise ask them');
+    END IF;
+    IF v_mine.iri IS NOT NULL THEN
+      v_settled := ckp._give_up(v_mine.iri, 'left', 'joined '||(v_w->>'name'));
+      v_left := jsonb_build_object('left', jsonb_build_object('wave', ckp._wave(v_mine.wave), 'seat', ckp._seat(v_mine.iri), 'settled', v_settled));
+    END IF;
+    IF v_seat.iri IS NULL THEN
+      v_iri := ckp._new_seat(v_w, v_chat, v_proj, 'taken', 'user-reported', v_quote, v_task, NULL, v_client);
+    ELSE
+      v_iri := v_seat.iri;
+      -- the workspace that invited it reads the words of the seat, so words said here stay here
+      IF v_quote IS NOT NULL AND v_seat.from_ <> v_proj THEN
+        v_quote := NULL;
+        v_left := COALESCE(v_left, '{}'::jsonb) || jsonb_build_object('hint', format(
+          'it joined on the invitation of %s, and that says on whose word. Your `quote` was not kept: %s could read it', v_seat.from_, v_seat.from_));
+      END IF;
+      PERFORM ckp._keep_quote(v_seat.id, v_quote), ckp._keep_quote(v_seat.id||'#task', v_task);
+      PERFORM ckp._move_record(v_iri, C||'Seat', jsonb_build_object(C||'seatState', 'taken')
+        || CASE WHEN v_quote IS NOT NULL THEN jsonb_build_object(C||'quoted', true) ELSE '{}'::jsonb END
+        || CASE WHEN v_client IS NOT NULL THEN jsonb_build_object(C||'client', v_client) ELSE '{}'::jsonb END);
+      PERFORM ckp._tell_chat(v_iri, v_seat.inviter, true);
+    END IF;
+    RETURN jsonb_build_object('ok', true, 'wave', v_w, 'seat', ckp._seat(v_iri), 'claims', ckp._wave_knows(v_wave)) || COALESCE(v_left, '{}'::jsonb);
+  END IF;
+
+  -- wave.leave
+  IF v_other IS NULL THEN
+    IF v_chat IS NULL OR v_space <> v_proj THEN
+      RETURN jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'missing_param', 'param', 'chat');
+    END IF;
+    SELECT array_agg(s.iri) INTO v_found FROM ckp._seats(v_wave, v_chat) s
+     WHERE s.state = 'taken' OR (s.state = 'offered' AND v_wave IS NOT NULL);
+  ELSE
+    SELECT array_agg(s.iri) INTO v_found FROM ckp.chats c CROSS JOIN LATERAL ckp._seats(v_wave, c.chat) s
+     WHERE c.workspace = v_space AND c.person = v_person
+       AND (v_other IN (c.session, c.chat) OR lower(c.name) = lower(v_other))
+       AND (s.state = 'taken' OR (s.state = 'offered' AND v_wave IS NOT NULL));
+  END IF;
+  IF v_found IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'no_seat',
+      'hint', CASE WHEN v_wave IS NULL THEN 'this chat is in no wave. To decline an invitation, name its wave in `wave`'
+                   ELSE 'this chat has no seat in that wave' END);
+  ELSIF cardinality(v_found) > 1 THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42704', 'error', 'chat_ambiguous', 'workspace', v_space, 'chat', v_other,
+      'chats', (SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('workspace', t->'workspace', 'chat', t->'chat', 'name', t->'name', 'lastSeen', t->'lastSeen')))
+                  FROM unnest(v_found) u(iri) CROSS JOIN LATERAL (SELECT ckp._seat(u.iri) AS t) x));
+  END IF;
+  SELECT s.* INTO v_seat FROM ckp.instances i CROSS JOIN LATERAL ckp._seats(i.body->>(C||'inWave'), NULL) s
+   WHERE i.body->>'@id' = v_found[1] AND s.iri = v_found[1];
+  IF v_role <> 'person' AND v_seat.workspace <> v_proj AND NOT (v_seat.state = 'offered' AND v_seat.from_ IS NOT DISTINCT FROM v_proj) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'not_your_seat', 'seat', ckp._seat(v_seat.iri),
+      'hint', format('this seat belongs to a chat of %s. Ask it, or your user', v_seat.workspace));
+  END IF;
+  v_settled := ckp._give_up(v_seat.iri, 'left', v_reason);
+  RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_seat.wave), 'seat', ckp._seat(v_seat.iri), 'settled', v_settled);
+END;
 $function$
 ;
 

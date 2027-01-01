@@ -15,7 +15,15 @@ All notable changes to `pgCK` are logged here.
   the state of every claim are what they were, whichever workspace comes first. A second time changes nothing, nothing that
   is there is overwritten, and a record that somebody changed is refused and named.
 - A file brings back only what its own workspace recorded. What others said comes with theirs, and until then `waitsFor` names it. So
-  no file can hold the yes of somebody else.
+  no file can hold the yes of somebody else. A claim between workspaces holds again for each of them once its own yes is back: with
+  its file, or said anew with `kernel.vote`.
+- What had been agreed about the kernel takes effect again, in the order of the file: its types, their fields and rules, its
+  questions, its modules. `inForceAgain` lists these changes. `notInForce` lists the ones that could not, each with the reason, for
+  instance because the module is not in this database yet. Who agrees in the kernel and who owns it do not come from a file.
+- A file gives an agent no more than the agent could do directly. Where a person has to agree, what a file calls settled is refused
+  (`needs-person`) until that person puts the file back. A vote, an objection or a seat about something that was never lost is
+  refused too (`was-not-lost`), and so is a vote from after its claim was over (`too-late`), or a no from a workspace the claim does
+  not ask (`not-asked`).
 - No file says yes for the person either. What they had confirmed comes back as reported, the reply names it in `lowered`, and it is
   confirmed again when they put the file back with their own login.
 - A claim that came back says so: `restored` in `decision.recall` and `decision.in_force`, with the workspaces whose yes is not there
@@ -23,6 +31,16 @@ All notable changes to `pgCK` are logged here.
 - `authority.mine` names the database it speaks for (`door`), so a client sees that it is another one than that of its file.
 - `seq` of a claim that came back is not a whole number: it stands between two others. The order of a reply is the order.
 - After the update the law has to be loaded once, as with every update: `CALL ckp.boot()`. The door does that when it starts.
+
+**A wave says where its design file is**
+
+- `wave.open` takes `design`, `{"place": "file:docs/PLAN.md", "digest": "sha256:…"}`: where the file is that its chats work from, and
+  its checksum. The text never goes to the door. `wave.status`, `wave.join` and every other reply that shows the wave show it, with
+  who said so last and when.
+- `wave.update {wave?, goal?, design?}`: the file has changed, or what the wave is for. For every chat that has a seat in the wave,
+  and for the person. Every other chat in it hears it: `event.kernel.<workspace>.wave` with `what`, `design` or `goal`. So nobody
+  goes on working from an old plan.
+- In the law these are `ckp:designPlace`, `designDigest`, `designBy` and `designAt` on a `wave:Wave`.
 
 ## 0.6.5 — 2027-01-01
 
