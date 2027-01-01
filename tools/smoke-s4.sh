@@ -126,6 +126,8 @@ SUITE=(
   s118_decisions_outlive_the_door.sql
   s119_a_wave_has_a_design_file.sql
   s120_a_file_gives_no_more.sql
+  s121_a_foreign_graph_says_nothing.sql
+  s122_a_wave_notes_its_code_graphs.sql
   s115_only_the_rules_about_it.sql
 )
 

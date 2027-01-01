@@ -27,6 +27,7 @@ INSERT INTO ckp.affordance_registry (kernel, verb, in_topic, plane) VALUES
 ON CONFLICT (kernel, verb) DO NOTHING;
 
 INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
+  ('invalid_graph',              '22023', 'a wave notes a moment, a commit, an address and a checksum of a code graph, never the graph. The reply''s `hint` says how'),
   ('invalid_design',             '22023', 'the design file of a wave is a place and a checksum, never the text. The reply''s `hint` says how')
 ON CONFLICT (code) DO UPDATE SET sqlstate = EXCLUDED.sqlstate, teaches = EXCLUDED.teaches;
 UPDATE ckp.refusal_registry SET plane = 'declared' WHERE plane IS NULL AND code LIKE 'undeclared\_%' ESCAPE '\';
@@ -197,6 +198,30 @@ BEGIN
 END;
 $procedure$
 ;
+
+CREATE OR REPLACE PROCEDURE ckp.load_kernel(IN p_path text, IN p_project text)
+ LANGUAGE plpgsql
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $procedure$
+DECLARE
+  v_k   INT := (SELECT v::int FROM ckp.config WHERE k='kernel_graph_id');
+  v_iri TEXT := format('urn:ckp:%s/kernel/ck', p_project);
+  v_ttl TEXT;
+BEGIN
+  PERFORM ckp._store_first();
+  PERFORM pgrdf.add_graph(v_k, v_iri);
+  PERFORM pgrdf.clear_graph(v_k);
+  v_ttl := pg_read_file(p_path);
+  PERFORM pgrdf.parse_turtle(v_ttl, v_k, 'urn:ckp:kernel#');
+  PERFORM pgrdf.materialize(v_k);
+  -- Ring repair (#48, same pattern as ckp.boot): the kernel graph's quad table
+  -- was just created owned by the CALLING superuser; the first seal's definer
+  -- path reads it as ck_substrate. Re-assert the substrate floor over pgrdf.
+  CALL ckp._let_in();
+  -- No ambient board graph. task/goal are retired (see import_module above); the
+  -- board is the adopted wave module, which arrives by Adoption, not by import.
+END;
+$procedure$;
 
 CREATE OR REPLACE FUNCTION ckp._stamps_to_ttl(p_subj text, p_stamps jsonb)
  RETURNS text
@@ -432,7 +457,7 @@ BEGIN
     res := ckp.authority_of(NULL) || ckp._arrival_report(v_proj)
            || jsonb_build_object('epoch', ckp._epoch_of(v_proj), 'memory', ckp._memory(v_proj), 'proposals', ckp._proposals_waiting(v_proj), 'changedModules', ckp._changed_modules(v_proj),
              -- what this version understands and an older one would store as a field
-             'accepts', '{"instance.create": ["@onlyDeclared"], "decision.record": ["places"], "decision.in_force": ["workspace"], "decision.object": ["ask"], "decision.answer": ["agrees"], "decision.concede": [], "chat.recall": ["chat", "wave", "since"], "wave.open": ["design"], "wave.update": ["wave", "goal", "design"], "kernel.copy": ["since", "after", "limit"], "kernel.restore": ["file", "records", "chats"]}'::jsonb,
+             'accepts', '{"instance.create": ["@onlyDeclared"], "decision.record": ["places"], "decision.in_force": ["workspace"], "decision.object": ["ask"], "decision.answer": ["agrees"], "decision.concede": [], "chat.recall": ["chat", "wave", "since"], "wave.open": ["design"], "wave.update": ["wave", "goal", "design", "graph"], "kernel.copy": ["since", "after", "limit"], "kernel.restore": ["file", "records", "chats"]}'::jsonb,
              'door', (SELECT c.v FROM ckp.config c WHERE c.k = 'door_id')) || ckp._my_wave();
 
   -- 0.4.51 — THE CHECKER SURFACE. Every one of these answered a question this
@@ -875,7 +900,7 @@ CREATE OR REPLACE FUNCTION ckp._protect_governed(p_id text, p_body jsonb)
 AS $function$
 DECLARE
   C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
-  GOVERNED text[] := ARRAY[C||'Kernel', C||'Project', C||'Vote', C||'Proposal', C||'Decision', C||'Seat', C||'Objection', C||'Answer'];
+  GOVERNED text[] := ARRAY[C||'Kernel', C||'Project', C||'Vote', C||'Proposal', C||'Decision', C||'Seat', C||'Objection', C||'Answer', C||'CodeGraph'];
   WAVE     text := 'https://conceptkernel.org/ontology/v3.11/wave#Wave';
   FIXED    text[] := ARRAY['type', '@id', C||'adopts', C||'intoProject', C||'supersedes'];
   v_type   text := p_body->>'type';
@@ -899,6 +924,8 @@ BEGIN
     v_what := 'a wave is opened with wave.open, changed with wave.update and closed with wave.close';
   ELSIF v_type = C||'Seat' THEN
     v_what := 'a seat is offered with wave.invite, taken with wave.join and given up with wave.leave';
+  ELSIF v_type = C||'CodeGraph' THEN
+    v_what := 'the graph of a commit is noted with wave.update {graph}';
   ELSIF v_type IN (C||'Objection', C||'Answer') THEN
     v_what := 'an objection is raised with decision.object, answered with decision.answer and taken back with decision.concede';
   ELSIF v_type = ANY(GOVERNED) THEN
@@ -1062,6 +1089,41 @@ AS $function$
          CROSS JOIN (SELECT COALESCE((SELECT w.role IN ('own-bot', 'person') FROM ckp._voice(ckp._me(), p_project) w), false)
                          OR ckp._acts_for(ckp._kernel_person(p_project)) AS theirs OFFSET 0) v
    WHERE c.way <> 'person' OR v.theirs;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._quotes_apart()
+ RETURNS integer
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C       text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_proj  text := current_setting('ckp.project', true);
+  v_req   text := current_setting('ckp.requester', true);
+  v_graph text;
+  v_n     int  := 0;
+  r       record;
+BEGIN
+  FOR r IN SELECT id, body FROM ckp.instances
+            WHERE body->>'type' = C||'Decision' AND body ? (C||'quote') ORDER BY ts_created, id LOOP
+    PERFORM ckp._keep_quote(r.id, r.body->>(C||'quote'));
+    PERFORM set_config('ckp.requester', 'svc:pgck', true), set_config('ckp.governed_act', 'on', true),
+            set_config('ckp.project', substring(r.body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/'), true);
+    PERFORM ckp.seal(r.id, (r.body - (C||'quote')) || jsonb_build_object(C||'quoted', true));
+    v_n := v_n + 1;
+  END LOOP;
+  PERFORM set_config('ckp.requester', COALESCE(v_req, ''), true), set_config('ckp.governed_act', '', true),
+          set_config('ckp.project', COALESCE(v_proj, ''), true);
+  FOR v_graph IN SELECT DISTINCT j->>'g' FROM pgrdf.sparql(
+                   format('SELECT ?g WHERE { GRAPH ?g { ?s <%squote> ?o } }', C)) j WHERE j->>'g' LIKE 'urn:ckp:%' LOOP
+    PERFORM pgrdf.sparql(format('DELETE WHERE { GRAPH <%s> { ?s <%squote> ?o } }', v_graph, C));
+  END LOOP;
+  UPDATE ckp.outbox SET payload = convert_to((convert_from(payload, 'UTF8')::jsonb - (C||'quote'))::text, 'UTF8')
+   WHERE subject LIKE 'event.kernel.%.Decision.sealed' AND convert_from(payload, 'UTF8')::jsonb ? (C||'quote');
+  RETURN v_n;
+END;
 $function$
 ;
 
@@ -1293,7 +1355,7 @@ AS $function$
     SELECT i.id, i.body FROM ckp.instances i
      WHERE i.body->>'type' = ANY (ARRAY['https://conceptkernel.org/ontology/v3.11/core#Decision', 'https://conceptkernel.org/ontology/v3.11/core#Vote',
              'https://conceptkernel.org/ontology/v3.11/core#Objection', 'https://conceptkernel.org/ontology/v3.11/core#Answer', 'https://conceptkernel.org/ontology/v3.11/core#Proposal',
-             'https://conceptkernel.org/ontology/v3.11/core#Seat', 'https://conceptkernel.org/ontology/v3.11/wave#Wave'])
+             'https://conceptkernel.org/ontology/v3.11/core#CodeGraph', 'https://conceptkernel.org/ontology/v3.11/core#Seat', 'https://conceptkernel.org/ontology/v3.11/wave#Wave'])
        AND i.body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' = 'urn:ckp:'||p_kernel||'/kernel/ck'
        -- a note on a board is an ordinary record
        AND (i.body->>'type' <> 'https://conceptkernel.org/ontology/v3.11/wave#Wave' OR i.body ? 'https://conceptkernel.org/ontology/v3.11/core#waveState')),
@@ -1429,10 +1491,10 @@ BEGIN
   IF p_rec->>'digest' IS DISTINCT FROM v_sha THEN
     RETURN jsonb_build_object('done', 'refused', 'why', 'damaged', 'hint', 'the record does not have the digest beside it, so somebody or something changed it');
   END IF;
-  IF COALESCE(v_body->>'type' <> ALL (ARRAY[C||'Decision', C||'Vote', C||'Objection', C||'Answer', C||'Proposal', C||'Seat', 'https://conceptkernel.org/ontology/v3.11/wave#Wave']), true)
+  IF COALESCE(v_body->>'type' <> ALL (ARRAY[C||'Decision', C||'Vote', C||'Objection', C||'Answer', C||'Proposal', C||'Seat', C||'CodeGraph', 'https://conceptkernel.org/ontology/v3.11/wave#Wave']), true)
      OR v_id !~ ('^'||lower(v_kind)||'-[0-9]{10,25}$') OR v_body->>'@id' IS DISTINCT FROM 'ckp://'||v_kind||'#'||v_id
      OR (v_kind = 'Wave' AND NOT v_body ? (C||'waveState')) THEN
-    RETURN jsonb_build_object('done', 'refused', 'why', 'not-of-a-copy', 'hint', 'kernel.copy gives claims, votes, objections, answers, proposals, waves and seats, each under the id it was given here');
+    RETURN jsonb_build_object('done', 'refused', 'why', 'not-of-a-copy', 'hint', 'kernel.copy gives claims, votes, objections, answers, proposals, waves, seats and notes about code graphs, each under the id it was given here');
   END IF;
 
   SELECT i.body INTO v_here FROM ckp.instances i WHERE i.id = v_id;
@@ -1723,6 +1785,26 @@ AS $function$
 $function$
 ;
 
+CREATE OR REPLACE FUNCTION ckp._code_graphs(p_wave text, p_workspace text DEFAULT NULL, p_moment text DEFAULT NULL)
+ RETURNS TABLE(iri text, shown jsonb)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT x.iri, x.shown FROM (
+    SELECT DISTINCT ON (w.workspace, i.body->>(C||'graphMoment')) i.body->>'@id' AS iri, w.workspace, i.body->>(C||'graphMoment') AS moment,
+           jsonb_build_object('id', i.body->'@id', 'workspace', w.workspace, 'moment', i.body->(C||'graphMoment'), 'commit', i.body->(C||'graphCommit'),
+             'address', i.body->(C||'graphAddress'), 'digest', i.body->(C||'graphDigest'), 'by', ckp._chat_shown(i.body->>(C||'graphBy')),
+             'at', ckp._utc((SELECT max(t) FROM unnest(ckp._times(i.id, i.body)) t))) AS shown
+      FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
+           JOIN ckp.instances i ON i.body->>'https://conceptkernel.org/ontology/v3.11/core#inWave' = p_wave AND i.body->>'type' = k.C||'CodeGraph'
+           CROSS JOIN LATERAL (SELECT ckp._record_kernel(i.body) AS workspace) w
+     WHERE (p_workspace IS NULL OR w.workspace = p_workspace) AND (p_moment IS NULL OR i.body->>(k.C||'graphMoment') = p_moment)
+     ORDER BY w.workspace, i.body->>(C||'graphMoment'), ckp._nth(i.id) DESC) x
+   ORDER BY x.workspace, array_position(ARRAY['start', 'end', 'release'], x.moment);
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp._seats(p_wave text, p_chat text)
  RETURNS TABLE(iri text, id text, wave text, chat text, workspace text, state text, inviter text, from_ text, nth numeric)
  LANGUAGE sql
@@ -1851,6 +1933,8 @@ DECLARE
   v_place   text;      -- where the design file is, always with its workspace in front
   v_good    boolean;
   v_says    jsonb;     -- what the wave is to say: its goal, its design file
+  v_graph   jsonb := CASE WHEN p_verb = 'wave.update' THEN NULLIF(p_payload->'graph', 'null') END;
+  v_noted   record;    -- the graph this workspace has noted for that moment
   v_res     jsonb;
 BEGIN
   IF NOT ckp._law_declares_decisions() THEN
@@ -1887,9 +1971,20 @@ BEGIN
         'hint', 'the design file of a wave is in a workspace of your user');
     END IF;
   END IF;
+  IF v_graph IS NOT NULL THEN
+    v_good := CASE jsonb_typeof(v_graph) WHEN 'object'
+                THEN v_graph->>'moment' IN ('start', 'end', 'release') AND v_graph->>'commit' ~ '^([0-9a-f]{40}|[0-9a-f]{64})$' AND v_graph->>'digest' ~ '^sha256:[0-9a-f]{64}$'
+                     AND v_graph->>'address' ~ '^(https?://|urn:)[^[:space:]"<>{}|\\^`]+$' AND v_graph->>'address' !~ '^urn:ckp:' AND length(v_graph->>'address') <= 500
+                     AND v_graph - ARRAY['moment', 'commit', 'address', 'digest'] = '{}' END;
+    IF v_good IS NOT TRUE THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'error', 'invalid_graph', 'graph', v_graph,
+        'hint', 'graph is {"moment": "start", "end" or "release", "commit": "<the whole hash>", "address": "<the IRI of the graph>", "digest": "sha256:<its checksum, '
+                '64 characters>"}. The graph itself goes into the database for code graphs, never through the door');
+    END IF;
+  END IF;
   v_says := jsonb_strip_nulls(jsonb_build_object(C||'goal', v_goal, C||'designPlace', v_place, C||'designDigest', v_design->'digest'));
   SELECT jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'missing_param', 'param', x.param) INTO v_res
-    FROM (VALUES ('wave.open', 'name', v_name), ('wave.update', 'design', COALESCE(v_goal, v_place)), ('wave.invite', 'wave', v_ref), ('wave.invite', 'chat', v_other),
+    FROM (VALUES ('wave.open', 'name', v_name), ('wave.update', 'design', COALESCE(v_goal, v_place, v_graph->>'moment')), ('wave.invite', 'wave', v_ref), ('wave.invite', 'chat', v_other),
                  ('wave.join', 'wave', v_ref), ('wave.close', 'wave', v_ref)) x(verb, param, given)
    WHERE x.verb = p_verb AND x.given IS NULL LIMIT 1;
   IF v_res IS NOT NULL THEN RETURN v_res; END IF;
@@ -1948,12 +2043,27 @@ BEGIN
       RETURN jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'missing_param', 'param', 'wave');
     ELSIF v_w->>'state' = 'closed' THEN
       RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'wave_closed', 'wave', v_w);
-    ELSIF v_says = '{}' THEN
-      RETURN jsonb_build_object('ok', true, 'already', true, 'wave', v_w);
     END IF;
-    PERFORM ckp._move_record(v_wave, WAVE, v_says);
-    PERFORM ckp._tell_wave(v_wave, CASE WHEN v_says ? (C||'designAt') THEN 'design' ELSE 'goal' END);
-    RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_wave));
+    IF v_says <> '{}' THEN
+      PERFORM ckp._move_record(v_wave, WAVE, v_says);
+      PERFORM ckp._tell_wave(v_wave, CASE WHEN v_says ? (C||'designAt') THEN 'design' ELSE 'goal' END);
+    END IF;
+    IF v_graph IS NOT NULL THEN
+      SELECT g.* INTO v_noted FROM ckp._code_graphs(v_wave, v_proj, v_graph->>'moment') g;
+      IF v_noted.shown @> v_graph IS NOT TRUE THEN
+        v_says := jsonb_build_object(C||'graphMoment', v_graph->'moment', C||'graphCommit', v_graph->'commit', C||'graphAddress', v_graph->'address',
+                                     C||'graphDigest', v_graph->'digest', C||'graphBy', ckp._login());
+        IF v_noted.iri IS NULL THEN
+          v_id := 'codegraph-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
+          PERFORM ckp._make_record(v_proj, v_id, jsonb_build_object('type', C||'CodeGraph', '@id', 'ckp://CodeGraph#'||v_id, C||'inWave', v_wave) || v_says);
+        ELSE
+          PERFORM ckp._move_record(v_noted.iri, C||'CodeGraph', v_says);
+        END IF;
+      END IF;
+      v_left := (SELECT jsonb_build_object('graph', g.shown) FROM ckp._code_graphs(v_wave, v_proj, v_graph->>'moment') g);
+    END IF;
+    RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_wave)) || COALESCE(v_left, '{}')
+      || CASE WHEN v_says = '{}' THEN '{"already": true}'::jsonb ELSE '{}'::jsonb END;
 
   ELSIF p_verb = 'wave.status' THEN
     v_wave := COALESCE(v_wave, v_mine.wave);
@@ -1974,6 +2084,7 @@ BEGIN
                 SELECT COALESCE(jsonb_agg(ckp._seat(s.iri) ORDER BY s.nth), '[]'::jsonb) FROM s
                  -- 0.6.2: once it is closed, everybody who had one, with the task: that is what remains of it
                  WHERE s.state IN ('offered', 'taken') OR s.iri IN (SELECT had.iri FROM had) OR ckp._wave(v_wave)->>'state' = 'closed'),
+      'graphs', (SELECT COALESCE(jsonb_agg(g.shown ORDER BY g.n), '[]'::jsonb) FROM ckp._code_graphs(v_wave) WITH ORDINALITY g(iri, shown, n)),
       'claims', ckp._wave_knows(v_wave));
 
   ELSIF p_verb = 'wave.close' THEN
@@ -2120,6 +2231,288 @@ BEGIN
   END IF;
   v_settled := ckp._give_up(v_seat.iri, 'left', v_reason);
   RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_seat.wave), 'seat', ckp._seat(v_seat.iri), 'settled', v_settled);
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.reach(p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_from     text := p_payload->>'from';
+  v_from_iri text;
+  v_via      text := p_payload->>'via';
+  v_proj     text := ckp._project();
+  v_iri_re   text := '^[A-Za-z][A-Za-z0-9+.:#/_-]*$';
+  v_max      int  := COALESCE(NULLIF(current_setting('pgrdf.path_max_depth', true),'')::int, 0);
+  v_declared jsonb;
+  v_reached  jsonb;
+BEGIN
+  IF v_from IS NULL OR btrim(v_from) = '' THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'invalid_from', 'sqlstate', '22023', 'from', v_from);
+  END IF;
+  -- id-form: a bare instance id resolves to its @id IRI (the form link/materialize_edge wrote);
+  -- an absolute IRI passes through. An unresolvable bare id has nothing to reach FROM.
+  v_from_iri := ckp._resolve_ref(v_from);
+  IF v_from_iri IS NULL THEN
+    RETURN jsonb_build_object('ok', true, 'from', v_from, 'resolved', NULL, 'via', v_via,
+                              'max_depth', v_max, 'reached', '[]'::jsonb);
+  END IF;
+  IF v_from_iri !~ v_iri_re THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'invalid_from', 'sqlstate', '22023', 'from', v_from, 'resolved', v_from_iri);
+  END IF;
+  -- injection-safe IRI gate on `via` (always).
+  IF v_via IS NULL OR v_via !~ v_iri_re THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'undeclared_predicate', 'sqlstate', '42704', 'via', v_via);
+  END IF;
+  -- T2: `via` MUST be in the kernel's DECLARED predicate set; a kernel that declares none falls
+  -- back to the namespace allowlist (back-compat).
+  v_declared := ckp.declared_predicates(v_proj);
+  IF jsonb_array_length(v_declared) > 0 THEN
+    IF NOT (v_declared @> to_jsonb(v_via)) THEN
+      RETURN jsonb_build_object('ok', false, 'error', 'undeclared_predicate', 'sqlstate', '42704', 'via', v_via, 'declared', v_declared);
+    END IF;
+  ELSIF NOT (v_via LIKE 'https://conceptkernel.org/%' OR v_via LIKE 'urn:ckp:%') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'undeclared_predicate', 'sqlstate', '42704', 'via', v_via);
+  END IF;
+  -- bounded transitive traversal over the materialized link quads — `+` engine-capped.
+  SELECT jsonb_agg(DISTINCT j->>'r') INTO v_reached
+  FROM pgrdf.sparql(format('SELECT ?g ?r WHERE { GRAPH ?g { <%s> <%s>+ ?r } }', v_from_iri, v_via)) j
+  WHERE j->>'g' LIKE 'urn:ckp:%';   -- 0.6.6: and links nothing here
+  RETURN jsonb_build_object('ok', true, 'from', v_from, 'resolved', v_from_iri, 'via', v_via,
+                            'max_depth', v_max, 'reached', COALESCE(v_reached, '[]'::jsonb))
+         || ckp._read_verdict(COALESCE(jsonb_array_length(v_reached), 0));
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.registry_refresh()
+ RETURNS integer
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  r          record;
+  v_kernel   text;
+  v_verb     text;
+  v_epoch    integer;
+  v_delegate boolean;
+  v_count    integer := 0;
+BEGIN
+  FOR r IN
+    SELECT j->>'a'  AS iri,
+           j->>'it' AS in_topic,
+           j->>'ot' AS out_topic,
+           j->>'is' AS in_shape,
+           j->>'pl' AS plane,
+           j->>'ep' AS epoch,
+           j->>'dg' AS delegate
+    FROM pgrdf.sparql($q$
+      PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#>
+      SELECT ?g ?a ?it ?ot ?is ?pl ?ep ?dg WHERE {
+        GRAPH ?g {
+          ?a a ckp:Affordance ; ckp:inTopic ?it .
+          OPTIONAL { ?a ckp:outTopic ?ot }
+          OPTIONAL { ?a ckp:inShape  ?is }
+          OPTIONAL { ?a ckp:plane    ?pl }
+          OPTIONAL { ?a ckp:epoch    ?ep }
+          OPTIONAL { ?a ckp:delegate ?dg }
+        } }
+    $q$) AS j
+    WHERE j->>'g' LIKE 'urn:ckp:%'   -- 0.6.6: a graph from outside declares no command of the door
+  LOOP
+    -- derive kernel + verb from inTopic: input.kernel.<Kernel>.action.<verb>
+    v_kernel := substring(r.in_topic FROM '^input\.kernel\.([^.]+)\.action\.');
+    v_verb   := regexp_replace(r.in_topic, '^input\.kernel\.[^.]+\.action\.', '');
+    CONTINUE WHEN v_kernel IS NULL OR v_verb IS NULL OR v_verb = r.in_topic OR v_verb = '';
+    CONTINUE WHEN ckp._verb_refusal(v_kernel, v_verb) IS NOT NULL;   -- 0.6.0: the record of a replaced one may still be there
+
+    -- typed-literal-safe parses (strip any ^^<datatype> suffix the engine may carry)
+    v_epoch    := COALESCE(NULLIF(split_part(COALESCE(r.epoch,    ''), '^', 1), '')::integer, 1);
+    v_delegate := COALESCE(NULLIF(split_part(COALESCE(r.delegate, ''), '^', 1), '')::boolean, false);
+
+    INSERT INTO ckp.affordance_registry
+      (kernel, verb, affordance_iri, in_topic, out_topic, in_shape, plane, epoch, delegate, refreshed_at)
+    VALUES
+      (v_kernel, v_verb, r.iri, r.in_topic, r.out_topic, r.in_shape,
+       COALESCE(NULLIF(split_part(COALESCE(r.plane,''),'^',1),''), 'instance'),
+       v_epoch, v_delegate, now())
+    ON CONFLICT (kernel, verb) DO UPDATE SET
+      affordance_iri = EXCLUDED.affordance_iri,
+      in_topic   = EXCLUDED.in_topic,
+      out_topic  = EXCLUDED.out_topic,
+      in_shape   = EXCLUDED.in_shape,
+      plane      = EXCLUDED.plane,
+      epoch      = EXCLUDED.epoch,
+      delegate   = EXCLUDED.delegate,
+      refreshed_at = EXCLUDED.refreshed_at;
+    v_count := v_count + 1;
+  END LOOP;
+  RETURN v_count;
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.retire(p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
+  v_id     text := p_payload->>'id';
+  v_reason text := p_payload->>'reason';
+  v_proj   text := ckp._project();
+  v_epoch  int;
+  v_body   jsonb;
+  v_type   text;
+  v_was    text;
+BEGIN
+  IF v_reason IS NULL OR length(btrim(v_reason)) < 1 THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'reason_required', 'sqlstate', '22004', 'id', v_id);
+  END IF;
+  v_id := ckp._resolve_id(v_id);   -- 0.5.3: the id a reply shows works here too
+  SELECT body INTO v_body FROM ckp.instances WHERE id = v_id;
+  IF v_body IS NULL THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'unknown_instance', 'sqlstate', '42704', 'id', v_id);
+  END IF;
+  v_type := v_body->>'type';
+  -- Only a DECLARED retirement blocks a second one. A row carrying the bare
+  -- pre-0.4.55 `retired` key and no ckp:retiredAtEpoch was never retired in any
+  -- way another kernel can read, so letting the sanctioned verb finish the act is
+  -- COMPLETING it, not repeating it and not backfilling it — nothing is invented,
+  -- the declared property is simply moved to where the private key already said
+  -- it was. This is what lets F15's two observed rows close instead of standing
+  -- as scars that every reader has to be told about.
+  IF v_body ? (C||'retiredAtEpoch') THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'already_retired', 'sqlstate', '55000', 'id', v_id,
+      'reason', COALESCE(v_body->>(C||'reason'), v_body->>'retired_reason'));
+  END IF;
+  -- 0.4.55 — RETIREMENT NOW MOVES THE DECLARED PROPERTY, AND STOPS MINTING KEYS.
+  --
+  -- This wrote bare `retired` and `retired_reason` — not IRIs at all, so they
+  -- entered the body as undeclared predicates, which is the E3/R2 fail-open this
+  -- substrate exists to end, committed by the retraction path itself. Worse, the
+  -- DECLARED state never moved: a retired Proposal kept ckp:proposalState
+  -- "pending" forever, so every other kernel reading the gated property saw
+  -- outstanding work that no longer existed.
+  --
+  -- A client found it from outside, and its reasoning is the
+  -- correct one: it counted those proposals as pending "because the declared
+  -- property is the only one another kernel can rely on". A retraction that only
+  -- a private key records is not a retraction — it is a note.
+  --
+  -- 0.5.8 — what ends a wave or a seat is a verb of its own, because others are told of it.
+  IF v_body->>'type' = C||'Seat' OR (v_body->>'type' = 'https://conceptkernel.org/ontology/v3.11/wave#Wave' AND v_body ? (C||'waveState')) THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record', 'id', v_id,
+      'hint', 'a wave is closed with wave.close, and a seat is given up with wave.leave');
+  END IF;
+  IF v_body->>'type' = C||'CodeGraph' THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record', 'id', v_id,
+      'hint', 'what a wave notes about a graph stays. A wrong one is put right with wave.update and the same moment');
+  END IF;
+  IF v_body->>'type' IN (C||'Objection', C||'Answer') THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record', 'id', v_id,
+      'hint', 'an objection is taken back with decision.concede, by the chat that raised it, and what was said to one stays');
+  END IF;
+  -- 0.6.1 — an adoption ends in one way, so that there is one place to look. Retired it stayed in force.
+  IF v_type IN (C||'Adoption', C||'Supersession') THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record', 'id', v_id,
+      'hint', CASE WHEN v_type = C||'Adoption' THEN format('an adoption ends when its module is removed or replaced: kernel.propose_change {op: drop_module} or {op: adopt_module}, or a Supersession with supersedes %s where the agent decides alone', v_body->>'@id')
+                   ELSE 'what was replaced stays so. Adopt the module again if it is to belong to the rules once more' END);
+  END IF;
+  -- Declared vocabulary only, from here:
+  --   ckp:retiredAtEpoch  integer, already honoured by ckp.affordances_of
+  --   ckp:reason          string, the same property FailedMaterialization carries
+  --   ckp:proposalState   for a Proposal, moved to 'rejected' — the enum is
+  --                       (pending applied rejected) and it is sh:in-GATED, so if
+  --                       this value were wrong the seal would refuse and say so.
+  --
+  -- The retraction stays a sealed fact: body' carries it, the seal appends ledger
+  -- + proof, every prior body stays in the chain. Nothing is ever unsealed.
+  v_epoch := COALESCE((SELECT epoch FROM ckp.kernel_epoch WHERE kernel = v_proj), 0);
+  v_was   := v_body->>(C||'proposalState');
+  -- A decision keeps its own reason; why it was withdrawn stands beside it.
+  v_body  := v_body || jsonb_build_object(
+               C||'retiredAtEpoch', to_jsonb(v_epoch),
+               C||CASE WHEN v_type = C||'Decision' THEN 'stateReason' ELSE 'reason' END, btrim(v_reason));
+  IF v_type = C||'Proposal' THEN
+    v_body := v_body || jsonb_build_object(C||'proposalState', 'rejected');
+  END IF;
+  -- 0.5.2 — retiring is a decision too. Where a rule is in force, a proposal is withdrawn by
+  -- the voice that made it or by the kernel's person, a kernel is retired by its person or,
+  -- under 'bot', by its own bot, and a vote is never withdrawn, only cast again.
+  DECLARE
+    v_kernel text := CASE v_type
+        WHEN C||'Kernel'   THEN substring(v_body->>'@id' from '^urn:ckp:([a-z0-9-]+)/kernel$')
+        WHEN C||'Project'  THEN substring(v_body->>'@id' from '^urn:ckp:project:([a-z0-9-]+)$')
+        WHEN C||'Proposal' THEN substring(v_body->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/')
+        WHEN C||'Decision' THEN substring(v_body->>(C||'producedBy') from '^urn:ckp:([a-z0-9-]+)/')
+        WHEN C||'Vote'     THEN (SELECT substring(p.body->>(C||'about') from '^urn:ckp:([a-z0-9-]+)/')
+                                   FROM ckp.instances p WHERE p.body->>'@id' = v_body->>(C||'about')
+                                    AND p.body->>'type' = C||'Proposal' LIMIT 1) END;
+    v_rule   text;
+    v_voice  text;
+    v_role   text;
+    v_may    boolean;
+  BEGIN
+    v_rule := ckp._agreement_rule(v_kernel);
+    IF v_type = C||'Decision' THEN
+      v_was  := v_body->>(C||'decisionState');
+      v_rule := COALESCE(v_rule, 'bot');
+      v_body := v_body || jsonb_build_object(C||'decisionState', 'withdrawn');
+    END IF;
+    IF v_rule IS NOT NULL THEN
+      SELECT w.voice, w.role INTO v_voice, v_role FROM ckp._voice(ckp._me(), v_kernel) w;
+      v_may := CASE v_type
+           WHEN C||'Proposal' THEN v_was IN ('pending', 'draft') AND (v_role = 'person'
+                OR v_voice = (SELECT w.voice FROM ckp._voice(v_body->>(C||'createdBy'), v_kernel) w))
+           WHEN C||'Vote' THEN false
+           -- what a person confirmed, only that person takes back
+           WHEN C||'Decision' THEN v_was IN ('waiting', 'settled') AND (v_role = 'person'
+                OR (v_body->>(C||'basis') <> 'user-confirmed'
+                    AND v_voice = (SELECT w.voice FROM ckp._voice(v_body->>(C||'createdBy'), v_kernel) w)))
+           ELSE v_role = 'person' OR (v_role = 'own-bot' AND v_rule = 'bot') END;
+      IF v_may IS NOT TRUE THEN
+        RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record',
+          'id', v_id, 'hint', CASE v_type
+            WHEN C||'Proposal' THEN 'an open proposal is withdrawn by whoever made it or by the kernel''s person; an applied one is changed by a new proposal'
+            WHEN C||'Vote' THEN 'vote again instead: the latest vote of each voice counts'
+            WHEN C||'Decision' THEN CASE WHEN v_was IN ('waiting', 'settled')
+              THEN 'a decision is withdrawn by the workspace that made it or by its person, and one the person confirmed only by them. A workspace it is shared with records another one that replaces it'
+              ELSE format('this decision is already %s', v_was) END
+            ELSE format('kernel %s has the rule %s, so its person retires it', v_kernel, v_rule)
+              || CASE WHEN ckp._kernel_person(v_kernel) IS NULL THEN '. '||ckp._name_a_person(v_kernel) ELSE '' END END);
+      END IF;
+    END IF;
+    IF v_kernel IS NOT NULL THEN PERFORM set_config('ckp.governed_act', 'on', true);
+    ELSIF ckp._record_refusal(v_id, v_body, ckp._me()) IS NOT NULL THEN
+      RETURN ckp._record_refusal(v_id, v_body, ckp._me()); END IF;
+    IF v_type = C||'Decision' THEN
+      -- it stays in the memory it belongs to, wherever it was withdrawn from
+      PERFORM set_config('ckp.project', v_kernel, true);
+    END IF;
+    PERFORM set_config('ckp.unjudged', '', true), set_config('ckp.retiring', 'on', true);
+    PERFORM ckp.seal(v_id, v_body);
+    PERFORM set_config('ckp.governed_act', '', true), set_config('ckp.retiring', '', true);
+    PERFORM set_config('ckp.project', v_proj, true);
+    IF v_type = C||'Decision' THEN
+      PERFORM ckp._end_objections(v_body->>'@id', 'the claim was withdrawn');
+      PERFORM ckp._tell_workspaces(v_body->>'@id');
+    END IF;
+    IF v_type = C||'Proposal' AND v_was = 'pending' THEN PERFORM ckp._tell_proposal(v_body->>'@id'); END IF;   -- 0.6.3: whoever was asked is not asked any more
+  END;
+  RETURN jsonb_build_object('ok', true, 'id', v_id,
+    'retiredAtEpoch', v_epoch,
+    'declaredStateMoved', (v_type = C||'Proposal'),
+    'reason', btrim(v_reason), 'verified', ckp.verify(v_id)) || ckp._stamped(v_id)
+    || CASE WHEN current_setting('ckp.unjudged', true) = 'on'
+            THEN jsonb_build_object('note', 'the rules of today would refuse this record, so nothing judged it now. It keeps the stamps it had') ELSE '{}' END;
 END;
 $function$
 ;
@@ -2526,6 +2919,81 @@ BEGIN
   END IF;
 
   RETURN v_entry->>'sha';
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.stage_ttl(p_ttl text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_iri       text := 'urn:ckp:stage:'||pg_backend_pid();
+  v_scratch   int;
+  v_quads     bigint;
+  v_forbidden jsonb;
+BEGIN
+  -- 1. STAGE — parse the caller's TTL via the engine into a scratch graph. Never concatenated
+  --    into SQL; a malformed payload fails in the parser, not in our code.
+  PERFORM ckp._store_first();
+  v_scratch := pgrdf.add_graph(v_iri);   -- get-or-create BY IRI (stable id; no fixed-id collision)
+  PERFORM ckp._clear(v_scratch);
+  BEGIN
+    v_quads := pgrdf.parse_turtle(p_ttl, v_scratch, 'urn:ckp:stage#');
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM ckp._clear(v_scratch);
+    RETURN jsonb_build_object('ok', false, 'error', 'parse_error', 'sqlstate', '42601', 'detail', SQLERRM);
+  END;
+
+  -- 2. META-FENCE — admit only ontology-meta predicates (rdf/rdfs/owl/sh). Any other predicate
+  --    (instance data uses ckp:* data predicates; foreign triples use other namespaces) is a
+  --    fence violation. The caller may EXTEND the type ontology, never inject data.
+  SELECT jsonb_agg(DISTINCT j->>'p') INTO v_forbidden
+  FROM pgrdf.sparql(format($q$
+    SELECT ?p WHERE { GRAPH <%s> { ?s ?p ?o }
+      FILTER( !STRSTARTS(STR(?p), "http://www.w3.org/1999/02/22-rdf-syntax-ns#")
+           && !STRSTARTS(STR(?p), "http://www.w3.org/2000/01/rdf-schema#")
+           && !STRSTARTS(STR(?p), "http://www.w3.org/2002/07/owl#")
+           && !STRSTARTS(STR(?p), "http://www.w3.org/ns/shacl#") ) }
+  $q$, v_iri)) j;
+
+  PERFORM ckp._clear(v_scratch);
+
+  IF v_forbidden IS NOT NULL THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'fence_violation', 'sqlstate', '42501',
+                              'forbidden_predicates', v_forbidden, 'staged_quads', v_quads);
+  END IF;
+  RETURN jsonb_build_object('ok', true, 'staged_quads', v_quads, 'fenced', 'ontology-meta-only');
+END;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.validate(ttl text, shapes_graph_id integer)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET pgrdf.auto_analyze TO 'off'
+AS $function$
+DECLARE
+  scratch_id BIGINT := pgrdf.add_graph('urn:ckp:validate-scratch:'||pg_backend_pid());   -- by its name, see ckp._judge
+  report jsonb;
+BEGIN
+  PERFORM ckp._store_first();
+  PERFORM ckp._reap();
+  -- Bench-proven form (2026-08-08): the graph
+  -- is materialized BEFORE validation. pgrdf.validate does not entail and
+  -- entailment is per-graph, so without this the candidate's rdf:type closure
+  -- is invisible to targetClass resolution and a malformed entry can conform
+  -- vacuously — the PASS-10/PASS-17 failure shape, at the innermost gate.
+  PERFORM ckp._clear(scratch_id);
+  PERFORM pgrdf.parse_turtle(ttl, scratch_id, 'urn:ckp:scratch#');
+  PERFORM pgrdf.materialize(scratch_id);
+  report := ckp._validate(scratch_id::int, shapes_graph_id);
+  PERFORM ckp._clear(scratch_id);
+  RETURN COALESCE((report->>'conforms')::boolean, false);
 END;
 $function$
 ;

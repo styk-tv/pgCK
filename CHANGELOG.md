@@ -42,6 +42,21 @@ All notable changes to `pgCK` are logged here.
   goes on working from an old plan.
 - In the law these are `ckp:designPlace`, `designDigest`, `designBy` and `designAt` on a `wave:Wave`.
 
+**A wave notes which graphs of the code belong to it**
+
+- `wave.update` takes `graph`, `{"moment": "start", "commit": "…", "address": "https://…", "digest": "sha256:…"}`: a workspace made
+  the graph of this commit at the start of the wave, at its `end` or for a `release`, and where it is. One for each workspace and
+  moment, and a later note puts an earlier one right. `wave.status` shows them all in `graphs`.
+- It is a record of its own, `ckp:CodeGraph`, so a copy of the workspace has it and a file brings it back. The graph itself never
+  goes through the door. It can be made again from the commit.
+
+**A graph from outside says nothing to the door**
+
+- A graph that is not one of pgCK's own (`urn:ckp:…`) could declare a command of a kernel, and `instance.reach` followed its links.
+  Neither counts any more, and the door leaves such a graph as it is.
+- Loading the rules of a kernel, staging and validating by hand take the lock of the graph store first, as every command does. Two
+  loads at one moment could otherwise give the same new word two numbers, and a question then finds only part of what is there.
+
 ## 0.6.5 — 2027-01-01
 
 **A claim says where it applies**

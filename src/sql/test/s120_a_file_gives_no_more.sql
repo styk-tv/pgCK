@@ -80,8 +80,10 @@ SELECT pg_temp.ok('and nobody was told of each step', NOT EXISTS (SELECT 1 FROM 
 -- one that cannot take effect: a module that is not in this database
 SELECT pg_temp.try('b4', :'me', pg_temp.made(pg_temp.rec('jars', pg_temp.id('t1')), '1700000000000000101', jsonb_build_object(pg_temp.c('proposalOp'), 'adopt_module', 'proposalDetail', '{"module":"urn:ckp:module/s120-nowhere"}'::jsonb), '1 day')) \g /dev/null
 SELECT pg_temp.ok('what cannot take effect is named with the reason', r->>'restored' = '1' AND r->'inForceAgain' = '[]' AND r->'notInForce'->0 @> '{"id":"ckp://Proposal#proposal-1700000000000000101","op":"adopt_module"}' AND r->'notInForce'->0 ?& ARRAY['why', 'hint', 'about'], r::text) FROM res WHERE k = 'b4';
+SELECT max(seq) AS seq FROM ckp.outbox \gset heard_
 SELECT pg_temp.try('b5', :'me', '[]'::jsonb) \g /dev/null
-SELECT pg_temp.ok('and stays named', jsonb_array_length(r->'notInForce') = 1 AND r->'notInForce'->0->>'why' = 'not-tried', r::text) FROM res WHERE k = 'b5';
+SELECT pg_temp.ok('and stays named for whoever asks with no record at all', jsonb_array_length(r->'notInForce') = 1 AND r->'notInForce'->0->>'why' = 'not-tried' AND r->>'restored' = '0', r::text) FROM res WHERE k = 'b5';
+SELECT pg_temp.ok('which tells nobody anything', NOT EXISTS (SELECT 1 FROM ckp.outbox WHERE seq > :heard_seq));
 
 -- ── B. nothing was lost ───────────────────────────────────────────────────────
 SELECT pg_temp.claim('shared', 'zoe-s120-one_a', '{"with":["s120-two"]}'), pg_temp.act('v1', 'zoe-s120-two_a', 'kernel.vote', jsonb_build_object('about', pg_temp.id('shared'), 'value', 'approve')), pg_temp.claim('alone', 'zoe-s120-two_a'),

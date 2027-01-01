@@ -1079,6 +1079,7 @@ DECLARE
   v_iri TEXT := format('urn:ckp:%s/kernel/ck', p_project);
   v_ttl TEXT;
 BEGIN
+  PERFORM ckp._store_first();
   PERFORM pgrdf.add_graph(v_k, v_iri);
   PERFORM pgrdf.clear_graph(v_k);
   v_ttl := pg_read_file(p_path);
@@ -1622,6 +1623,9 @@ $function$
 -- then ends one of the two. So everything that may write takes it at the beginning, and so does
 -- the joining of graphs. Nobody waits longer for it: every write needed that lock before as well.
 -- The number is pgRDF's own (partition.rs), s106 checks that it still is.
+-- 0.6.6: it also keeps one word from getting two numbers. Two that load at once and both bring a word that is
+-- new would each give it one, and a question finds what was said with only one of them (pgRDF's dict.rs says
+-- why its index allows that). So whatever can be called without a command of the door takes it too.
 CREATE OR REPLACE FUNCTION ckp._store_first()
  RETURNS void
  LANGUAGE sql
@@ -8168,7 +8172,7 @@ BEGIN
     res := ckp.authority_of(NULL) || ckp._arrival_report(v_proj)
            || jsonb_build_object('epoch', ckp._epoch_of(v_proj), 'memory', ckp._memory(v_proj), 'proposals', ckp._proposals_waiting(v_proj), 'changedModules', ckp._changed_modules(v_proj),
              -- what this version understands and an older one would store as a field
-             'accepts', '{"instance.create": ["@onlyDeclared"], "decision.record": ["places"], "decision.in_force": ["workspace"], "decision.object": ["ask"], "decision.answer": ["agrees"], "decision.concede": [], "chat.recall": ["chat", "wave", "since"], "wave.open": ["design"], "wave.update": ["wave", "goal", "design"], "kernel.copy": ["since", "after", "limit"], "kernel.restore": ["file", "records", "chats"]}'::jsonb,
+             'accepts', '{"instance.create": ["@onlyDeclared"], "decision.record": ["places"], "decision.in_force": ["workspace"], "decision.object": ["ask"], "decision.answer": ["agrees"], "decision.concede": [], "chat.recall": ["chat", "wave", "since"], "wave.open": ["design"], "wave.update": ["wave", "goal", "design", "graph"], "kernel.copy": ["since", "after", "limit"], "kernel.restore": ["file", "records", "chats"]}'::jsonb,
              'door', (SELECT c.v FROM ckp.config c WHERE c.k = 'door_id')) || ckp._my_wave();
 
   -- 0.4.51 — THE CHECKER SURFACE. Every one of these answered a question this
@@ -8683,6 +8687,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('chat_ambiguous',             '42704', 'more than one chat has this name. Send the `chat` of one of the reply''s `chats`'),
   ('chat_unnamed',               '42501', 'only a chat does this, and this login names none. The reply''s `hint` says what to do'),
   ('not_your_wave',              '42501', 'a wave is closed by the workspace that opened it'),
+  ('invalid_graph',              '22023', 'a wave notes a moment, a commit, an address and a checksum of a code graph, never the graph. The reply''s `hint` says how'),
   ('invalid_design',             '22023', 'the design file of a wave is a place and a checksum, never the text. The reply''s `hint` says how'),
   ('not_your_seat',              '42501', 'a seat is given up by its own workspace, and an invitation is also taken back by the workspace that gave it'),
   ('no_seat',                    '55000', 'this chat is in no wave. It joins one with wave.join, on the word of the user'),
@@ -9841,7 +9846,7 @@ CREATE OR REPLACE FUNCTION ckp._protect_governed(p_id text, p_body jsonb)
 AS $function$
 DECLARE
   C        text := 'https://conceptkernel.org/ontology/v3.11/core#';
-  GOVERNED text[] := ARRAY[C||'Kernel', C||'Project', C||'Vote', C||'Proposal', C||'Decision', C||'Seat', C||'Objection', C||'Answer'];
+  GOVERNED text[] := ARRAY[C||'Kernel', C||'Project', C||'Vote', C||'Proposal', C||'Decision', C||'Seat', C||'Objection', C||'Answer', C||'CodeGraph'];
   WAVE     text := 'https://conceptkernel.org/ontology/v3.11/wave#Wave';
   FIXED    text[] := ARRAY['type', '@id', C||'adopts', C||'intoProject', C||'supersedes'];
   v_type   text := p_body->>'type';
@@ -9865,6 +9870,8 @@ BEGIN
     v_what := 'a wave is opened with wave.open, changed with wave.update and closed with wave.close';
   ELSIF v_type = C||'Seat' THEN
     v_what := 'a seat is offered with wave.invite, taken with wave.join and given up with wave.leave';
+  ELSIF v_type = C||'CodeGraph' THEN
+    v_what := 'the graph of a commit is noted with wave.update {graph}';
   ELSIF v_type IN (C||'Objection', C||'Answer') THEN
     v_what := 'an objection is raised with decision.object, answered with decision.answer and taken back with decision.concede';
   ELSIF v_type = ANY(GOVERNED) THEN
@@ -10595,7 +10602,7 @@ BEGIN
   PERFORM set_config('ckp.requester', COALESCE(v_req, ''), true), set_config('ckp.governed_act', '', true),
           set_config('ckp.project', COALESCE(v_proj, ''), true);
   FOR v_graph IN SELECT DISTINCT j->>'g' FROM pgrdf.sparql(
-                   format('SELECT ?g WHERE { GRAPH ?g { ?s <%squote> ?o } }', C)) j LOOP
+                   format('SELECT ?g WHERE { GRAPH ?g { ?s <%squote> ?o } }', C)) j WHERE j->>'g' LIKE 'urn:ckp:%' LOOP
     PERFORM pgrdf.sparql(format('DELETE WHERE { GRAPH <%s> { ?s <%squote> ?o } }', v_graph, C));
   END LOOP;
   UPDATE ckp.outbox SET payload = convert_to((convert_from(payload, 'UTF8')::jsonb - (C||'quote'))::text, 'UTF8')
@@ -11918,7 +11925,7 @@ AS $function$
     SELECT i.id, i.body FROM ckp.instances i
      WHERE i.body->>'type' = ANY (ARRAY['https://conceptkernel.org/ontology/v3.11/core#Decision', 'https://conceptkernel.org/ontology/v3.11/core#Vote',
              'https://conceptkernel.org/ontology/v3.11/core#Objection', 'https://conceptkernel.org/ontology/v3.11/core#Answer', 'https://conceptkernel.org/ontology/v3.11/core#Proposal',
-             'https://conceptkernel.org/ontology/v3.11/core#Seat', 'https://conceptkernel.org/ontology/v3.11/wave#Wave'])
+             'https://conceptkernel.org/ontology/v3.11/core#CodeGraph', 'https://conceptkernel.org/ontology/v3.11/core#Seat', 'https://conceptkernel.org/ontology/v3.11/wave#Wave'])
        AND i.body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' = 'urn:ckp:'||p_kernel||'/kernel/ck'
        -- a note on a board is an ordinary record
        AND (i.body->>'type' <> 'https://conceptkernel.org/ontology/v3.11/wave#Wave' OR i.body ? 'https://conceptkernel.org/ontology/v3.11/core#waveState')),
@@ -12060,10 +12067,10 @@ BEGIN
   IF p_rec->>'digest' IS DISTINCT FROM v_sha THEN
     RETURN jsonb_build_object('done', 'refused', 'why', 'damaged', 'hint', 'the record does not have the digest beside it, so somebody or something changed it');
   END IF;
-  IF COALESCE(v_body->>'type' <> ALL (ARRAY[C||'Decision', C||'Vote', C||'Objection', C||'Answer', C||'Proposal', C||'Seat', 'https://conceptkernel.org/ontology/v3.11/wave#Wave']), true)
+  IF COALESCE(v_body->>'type' <> ALL (ARRAY[C||'Decision', C||'Vote', C||'Objection', C||'Answer', C||'Proposal', C||'Seat', C||'CodeGraph', 'https://conceptkernel.org/ontology/v3.11/wave#Wave']), true)
      OR v_id !~ ('^'||lower(v_kind)||'-[0-9]{10,25}$') OR v_body->>'@id' IS DISTINCT FROM 'ckp://'||v_kind||'#'||v_id
      OR (v_kind = 'Wave' AND NOT v_body ? (C||'waveState')) THEN
-    RETURN jsonb_build_object('done', 'refused', 'why', 'not-of-a-copy', 'hint', 'kernel.copy gives claims, votes, objections, answers, proposals, waves and seats, each under the id it was given here');
+    RETURN jsonb_build_object('done', 'refused', 'why', 'not-of-a-copy', 'hint', 'kernel.copy gives claims, votes, objections, answers, proposals, waves, seats and notes about code graphs, each under the id it was given here');
   END IF;
 
   SELECT i.body INTO v_here FROM ckp.instances i WHERE i.id = v_id;
@@ -12503,6 +12510,29 @@ AS $function$
 $function$
 ;
 
+-- 0.6.6: the graphs of the code that belong to a wave, as its workspaces noted them: of which commit, where it is
+-- and its checksum. They lie in a database of their own beside this one, and the door never looks into it. One for
+-- each workspace and moment: a later note puts an earlier one right.
+CREATE OR REPLACE FUNCTION ckp._code_graphs(p_wave text, p_workspace text DEFAULT NULL, p_moment text DEFAULT NULL)
+ RETURNS TABLE(iri text, shown jsonb)
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT x.iri, x.shown FROM (
+    SELECT DISTINCT ON (w.workspace, i.body->>(C||'graphMoment')) i.body->>'@id' AS iri, w.workspace, i.body->>(C||'graphMoment') AS moment,
+           jsonb_build_object('id', i.body->'@id', 'workspace', w.workspace, 'moment', i.body->(C||'graphMoment'), 'commit', i.body->(C||'graphCommit'),
+             'address', i.body->(C||'graphAddress'), 'digest', i.body->(C||'graphDigest'), 'by', ckp._chat_shown(i.body->>(C||'graphBy')),
+             'at', ckp._utc((SELECT max(t) FROM unnest(ckp._times(i.id, i.body)) t))) AS shown
+      FROM (SELECT 'https://conceptkernel.org/ontology/v3.11/core#'::text AS C) k
+           JOIN ckp.instances i ON i.body->>'https://conceptkernel.org/ontology/v3.11/core#inWave' = p_wave AND i.body->>'type' = k.C||'CodeGraph'
+           CROSS JOIN LATERAL (SELECT ckp._record_kernel(i.body) AS workspace) w
+     WHERE (p_workspace IS NULL OR w.workspace = p_workspace) AND (p_moment IS NULL OR i.body->>(k.C||'graphMoment') = p_moment)
+     ORDER BY w.workspace, i.body->>(C||'graphMoment'), ckp._nth(i.id) DESC) x
+   ORDER BY x.workspace, array_position(ARRAY['start', 'end', 'release'], x.moment);
+$function$
+;
+
 -- A person's wave by its name or its id. A wave without a state is a note on a board, not this.
 CREATE OR REPLACE FUNCTION ckp._find_wave(p_person text, p_ref text)
  RETURNS text
@@ -12864,6 +12894,8 @@ DECLARE
   v_place   text;      -- where the design file is, always with its workspace in front
   v_good    boolean;
   v_says    jsonb;     -- what the wave is to say: its goal, its design file
+  v_graph   jsonb := CASE WHEN p_verb = 'wave.update' THEN NULLIF(p_payload->'graph', 'null') END;
+  v_noted   record;    -- the graph this workspace has noted for that moment
   v_res     jsonb;
 BEGIN
   IF NOT ckp._law_declares_decisions() THEN
@@ -12900,9 +12932,20 @@ BEGIN
         'hint', 'the design file of a wave is in a workspace of your user');
     END IF;
   END IF;
+  IF v_graph IS NOT NULL THEN
+    v_good := CASE jsonb_typeof(v_graph) WHEN 'object'
+                THEN v_graph->>'moment' IN ('start', 'end', 'release') AND v_graph->>'commit' ~ '^([0-9a-f]{40}|[0-9a-f]{64})$' AND v_graph->>'digest' ~ '^sha256:[0-9a-f]{64}$'
+                     AND v_graph->>'address' ~ '^(https?://|urn:)[^[:space:]"<>{}|\\^`]+$' AND v_graph->>'address' !~ '^urn:ckp:' AND length(v_graph->>'address') <= 500
+                     AND v_graph - ARRAY['moment', 'commit', 'address', 'digest'] = '{}' END;
+    IF v_good IS NOT TRUE THEN
+      RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '22023', 'error', 'invalid_graph', 'graph', v_graph,
+        'hint', 'graph is {"moment": "start", "end" or "release", "commit": "<the whole hash>", "address": "<the IRI of the graph>", "digest": "sha256:<its checksum, '
+                '64 characters>"}. The graph itself goes into the database for code graphs, never through the door');
+    END IF;
+  END IF;
   v_says := jsonb_strip_nulls(jsonb_build_object(C||'goal', v_goal, C||'designPlace', v_place, C||'designDigest', v_design->'digest'));
   SELECT jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'missing_param', 'param', x.param) INTO v_res
-    FROM (VALUES ('wave.open', 'name', v_name), ('wave.update', 'design', COALESCE(v_goal, v_place)), ('wave.invite', 'wave', v_ref), ('wave.invite', 'chat', v_other),
+    FROM (VALUES ('wave.open', 'name', v_name), ('wave.update', 'design', COALESCE(v_goal, v_place, v_graph->>'moment')), ('wave.invite', 'wave', v_ref), ('wave.invite', 'chat', v_other),
                  ('wave.join', 'wave', v_ref), ('wave.close', 'wave', v_ref)) x(verb, param, given)
    WHERE x.verb = p_verb AND x.given IS NULL LIMIT 1;
   IF v_res IS NOT NULL THEN RETURN v_res; END IF;
@@ -12961,12 +13004,27 @@ BEGIN
       RETURN jsonb_build_object('ok', false, 'sqlstate', '22004', 'error', 'missing_param', 'param', 'wave');
     ELSIF v_w->>'state' = 'closed' THEN
       RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '55000', 'error', 'wave_closed', 'wave', v_w);
-    ELSIF v_says = '{}' THEN
-      RETURN jsonb_build_object('ok', true, 'already', true, 'wave', v_w);
     END IF;
-    PERFORM ckp._move_record(v_wave, WAVE, v_says);
-    PERFORM ckp._tell_wave(v_wave, CASE WHEN v_says ? (C||'designAt') THEN 'design' ELSE 'goal' END);
-    RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_wave));
+    IF v_says <> '{}' THEN
+      PERFORM ckp._move_record(v_wave, WAVE, v_says);
+      PERFORM ckp._tell_wave(v_wave, CASE WHEN v_says ? (C||'designAt') THEN 'design' ELSE 'goal' END);
+    END IF;
+    IF v_graph IS NOT NULL THEN
+      SELECT g.* INTO v_noted FROM ckp._code_graphs(v_wave, v_proj, v_graph->>'moment') g;
+      IF v_noted.shown @> v_graph IS NOT TRUE THEN
+        v_says := jsonb_build_object(C||'graphMoment', v_graph->'moment', C||'graphCommit', v_graph->'commit', C||'graphAddress', v_graph->'address',
+                                     C||'graphDigest', v_graph->'digest', C||'graphBy', ckp._login());
+        IF v_noted.iri IS NULL THEN
+          v_id := 'codegraph-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
+          PERFORM ckp._make_record(v_proj, v_id, jsonb_build_object('type', C||'CodeGraph', '@id', 'ckp://CodeGraph#'||v_id, C||'inWave', v_wave) || v_says);
+        ELSE
+          PERFORM ckp._move_record(v_noted.iri, C||'CodeGraph', v_says);
+        END IF;
+      END IF;
+      v_left := (SELECT jsonb_build_object('graph', g.shown) FROM ckp._code_graphs(v_wave, v_proj, v_graph->>'moment') g);
+    END IF;
+    RETURN jsonb_build_object('ok', true, 'wave', ckp._wave(v_wave)) || COALESCE(v_left, '{}')
+      || CASE WHEN v_says = '{}' THEN '{"already": true}'::jsonb ELSE '{}'::jsonb END;
 
   ELSIF p_verb = 'wave.status' THEN
     v_wave := COALESCE(v_wave, v_mine.wave);
@@ -12987,6 +13045,7 @@ BEGIN
                 SELECT COALESCE(jsonb_agg(ckp._seat(s.iri) ORDER BY s.nth), '[]'::jsonb) FROM s
                  -- 0.6.2: once it is closed, everybody who had one, with the task: that is what remains of it
                  WHERE s.state IN ('offered', 'taken') OR s.iri IN (SELECT had.iri FROM had) OR ckp._wave(v_wave)->>'state' = 'closed'),
+      'graphs', (SELECT COALESCE(jsonb_agg(g.shown ORDER BY g.n), '[]'::jsonb) FROM ckp._code_graphs(v_wave) WITH ORDINALITY g(iri, shown, n)),
       'claims', ckp._wave_knows(v_wave));
 
   ELSIF p_verb = 'wave.close' THEN
@@ -13658,7 +13717,8 @@ BEGIN
   END IF;
   -- bounded transitive traversal over the materialized link quads — `+` engine-capped.
   SELECT jsonb_agg(DISTINCT j->>'r') INTO v_reached
-  FROM pgrdf.sparql(format('SELECT ?r WHERE { GRAPH ?g { <%s> <%s>+ ?r } }', v_from_iri, v_via)) j;
+  FROM pgrdf.sparql(format('SELECT ?g ?r WHERE { GRAPH ?g { <%s> <%s>+ ?r } }', v_from_iri, v_via)) j
+  WHERE j->>'g' LIKE 'urn:ckp:%';   -- 0.6.6: and links nothing here
   RETURN jsonb_build_object('ok', true, 'from', v_from, 'resolved', v_from_iri, 'via', v_via,
                             'max_depth', v_max, 'reached', COALESCE(v_reached, '[]'::jsonb))
          || ckp._read_verdict(COALESCE(jsonb_array_length(v_reached), 0));
@@ -14471,7 +14531,7 @@ BEGIN
            j->>'dg' AS delegate
     FROM pgrdf.sparql($q$
       PREFIX ckp: <https://conceptkernel.org/ontology/v3.11/core#>
-      SELECT ?a ?it ?ot ?is ?pl ?ep ?dg WHERE {
+      SELECT ?g ?a ?it ?ot ?is ?pl ?ep ?dg WHERE {
         GRAPH ?g {
           ?a a ckp:Affordance ; ckp:inTopic ?it .
           OPTIONAL { ?a ckp:outTopic ?ot }
@@ -14481,6 +14541,7 @@ BEGIN
           OPTIONAL { ?a ckp:delegate ?dg }
         } }
     $q$) AS j
+    WHERE j->>'g' LIKE 'urn:ckp:%'   -- 0.6.6: a graph from outside declares no command of the door
   LOOP
     -- derive kernel + verb from inTopic: input.kernel.<Kernel>.action.<verb>
     v_kernel := substring(r.in_topic FROM '^input\.kernel\.([^.]+)\.action\.');
@@ -14568,6 +14629,10 @@ BEGIN
   IF v_body->>'type' = C||'Seat' OR (v_body->>'type' = 'https://conceptkernel.org/ontology/v3.11/wave#Wave' AND v_body ? (C||'waveState')) THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record', 'id', v_id,
       'hint', 'a wave is closed with wave.close, and a seat is given up with wave.leave');
+  END IF;
+  IF v_body->>'type' = C||'CodeGraph' THEN
+    RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record', 'id', v_id,
+      'hint', 'what a wave notes about a graph stays. A wrong one is put right with wave.update and the same moment');
   END IF;
   IF v_body->>'type' IN (C||'Objection', C||'Answer') THEN
     RETURN jsonb_build_object('ok', false, 'refused', true, 'sqlstate', '42501', 'error', 'governed_record', 'id', v_id,
@@ -15434,6 +15499,7 @@ DECLARE
 BEGIN
   -- 1. STAGE — parse the caller's TTL via the engine into a scratch graph. Never concatenated
   --    into SQL; a malformed payload fails in the parser, not in our code.
+  PERFORM ckp._store_first();
   v_scratch := pgrdf.add_graph(v_iri);   -- get-or-create BY IRI (stable id; no fixed-id collision)
   PERFORM ckp._clear(v_scratch);
   BEGIN
@@ -15845,6 +15911,7 @@ DECLARE
   scratch_id BIGINT := pgrdf.add_graph('urn:ckp:validate-scratch:'||pg_backend_pid());   -- by its name, see ckp._judge
   report jsonb;
 BEGIN
+  PERFORM ckp._store_first();
   PERFORM ckp._reap();
   -- Bench-proven form (2026-08-08): the graph
   -- is materialized BEFORE validation. pgrdf.validate does not entail and

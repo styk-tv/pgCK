@@ -65,12 +65,12 @@ SELECT pg_temp.ok('a row of one kernel does not serve another', ckp.registry_loo
 DELETE FROM ckp.affordance_registry WHERE kernel = 's110' AND verb = 'kernel.germinate';
 -- an older version kept the record of a replaced verb, and the rows can be made again from the records
 SELECT pgrdf.parse_turtle(format('<ckp://Affordance#%s.%s> a <https://conceptkernel.org/ontology/v3.11/core#Affordance> ; <https://conceptkernel.org/ontology/v3.11/core#inTopic> "input.kernel.%s.action.%s" ; <https://conceptkernel.org/ontology/v3.11/core#plane> "query" .', k, v, k, v),
-         pgrdf.add_graph('urn:s110:records')) FROM (VALUES ('pgck', 'decision.record'), ('pgck', 'pgck.s110'), ('s110', 'kernel.vote')) x(k, v) \g /dev/null
+         pgrdf.add_graph('urn:ckp:s110:records')) FROM (VALUES ('pgck', 'decision.record'), ('pgck', 'pgck.s110'), ('s110', 'kernel.vote')) x(k, v) \g /dev/null
 SELECT ckp.registry_refresh() \g /dev/null
 SELECT pg_temp.ok('rows made again leave the built-in verbs alone', ckp.registry_lookup('s110b', 'decision.record')->>'plane' = 'instance' AND ckp.registry_lookup('s110', 'kernel.vote')->>'kernel' = 'pgck'
                   AND ckp.registry_lookup('pgck', 'pgck.s110')->>'plane' = 'query', ckp.registry_lookup('s110b', 'decision.record')::text);
 DELETE FROM ckp.affordance_registry WHERE verb = 'pgck.s110';
-SELECT pgrdf.clear_graph(pgrdf.graph_id('urn:s110:records')) \g /dev/null
+SELECT pgrdf.clear_graph(pgrdf.graph_id('urn:ckp:s110:records')) \g /dev/null
 
 -- 4. The title of a goal is a title. The board says which types are admitted.
 SELECT pg_temp.ok('a goal of its own', r->>'state' = 'applied', r::text) FROM (SELECT pg_temp.act('kernel.propose_change',

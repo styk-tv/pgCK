@@ -42,7 +42,7 @@ BEGIN
     IF d <> '9a791c6c3d6d07cbeeefb33b677e66e2b643f22d844689501458c5765272282d' THEN
       RAISE EXCEPTION 's65 FAIL (1): v3.11 core (27 shapes) digest %… does not reproduce the founding pin 9a791c6c… — the algorithm drifted from the fleet''s', left(d,16);
     END IF;
-  ELSIF n IN (30, 31, 32, 34, 36) THEN  -- v3.12 line — TWO roots now share this arithmetic (0.4.88)
+  ELSIF n IN (30, 31, 32, 34, 36, 37) THEN  -- v3.12 line — TWO roots now share this arithmetic (0.4.88)
     -- The shape COUNT stopped discriminating on 2026-08-28: wave-3.12-pass-1 added
     -- ckp:transportSegment as a PROPERTY shape on the existing ckp:KernelShape, so
     -- the NodeShape count stayed 30 while the structural digest moved. A single pin
@@ -92,12 +92,14 @@ BEGIN
       -- v3.12 as of release 0.6.5 — + ckp:place and ckp:madeInWave on ckp:DecisionShape; + ckp:Objection
       -- and ckp:Answer with their shapes (36th NodeShape); + the chat on ckp:VoteShape
       'ae7f0a3a88ca9cc1b633ef5a0c52c9a24ec8cf24aeeb714cd8d204804e960356',
-      'e0b0acc0bc6d0b158a388abd3d92aeab9ff2d258846c62cf7552be724958b742'
+      -- v3.12 as of release 0.6.6 — + ckp:restoredFrom and when it had been written; + ckp:designPlace on
+      -- wave:WaveShape; + ckp:CodeGraph with its shape (37th NodeShape)
+      '845f8f0fd2f031a7c043048003760b51fabe48999417398d943c4ceaeb6993e4'
     ) THEN
-      RAISE EXCEPTION E's65 FAIL (1): v3.12 core (30/31/32/34/36 shapes) digest %… is not a KNOWN v3.12 pin.\n  known: 6e38f7bb… (FINAL, published) · 47d24485… (wave-3.12-pass-1, +transportSegment) · 5761473d… (wave-3.12-pass-2, epoch→germinatedAtEpoch) · 2a7b14d8… (wave-3.12-pass-3, +Scope, +orbit) · 5d31e5b9… (release 0.5.2, +agreement) · d38dc90b… (release 0.5.3, +Decision, +session) · 742027ef… (release 0.5.4, +sharedWith, +quoted) · daf5c432… (release 0.5.5, +workingRule) · afb9a81b… (release 0.5.6, +changedBy) · 57ce9f2f… (release 0.5.7, +wayOf) · 7ba1e6ad… (release 0.5.8, +waves) · ae7f0a3a… (release 0.6.5, +place, +Objection) · e0b0acc0… (release 0.6.6, +restoredFrom, +designPlace)\nEither the algorithm drifted, or the root''s bytes moved without adding its pin here. A new root revision adds its digest in the SAME commit as the bytes and the sidecar — never by widening this list to make a run pass.', left(d,16);
+      RAISE EXCEPTION E's65 FAIL (1): v3.12 core (30/31/32/34/36/37 shapes) digest %… is not a KNOWN v3.12 pin.\n  known: 6e38f7bb… (FINAL, published) · 47d24485… (wave-3.12-pass-1, +transportSegment) · 5761473d… (wave-3.12-pass-2, epoch→germinatedAtEpoch) · 2a7b14d8… (wave-3.12-pass-3, +Scope, +orbit) · 5d31e5b9… (release 0.5.2, +agreement) · d38dc90b… (release 0.5.3, +Decision, +session) · 742027ef… (release 0.5.4, +sharedWith, +quoted) · daf5c432… (release 0.5.5, +workingRule) · afb9a81b… (release 0.5.6, +changedBy) · 57ce9f2f… (release 0.5.7, +wayOf) · 7ba1e6ad… (release 0.5.8, +waves) · ae7f0a3a… (release 0.6.5, +place, +Objection) · 845f8f0f… (release 0.6.6, +restoredFrom, +designPlace, +CodeGraph)\nEither the algorithm drifted, or the root''s bytes moved without adding its pin here. A new root revision adds its digest in the SAME commit as the bytes and the sidecar — never by widening this list to make a run pass.', left(d,16);
     END IF;
   ELSE
-    RAISE EXCEPTION 's65 FAIL (1): loaded core carries % NodeShapes — no founding arithmetic (27 v3.11 / 30 v3.12 / 31 v3.12 pass-3 / 32 release 0.5.3 / 34 release 0.5.8 / 36 release 0.6.5); the root is not one this gate knows', n;
+    RAISE EXCEPTION 's65 FAIL (1): loaded core carries % NodeShapes — no founding arithmetic (27 v3.11 / 30 v3.12 / 31 v3.12 pass-3 / 32 release 0.5.3 / 34 release 0.5.8 / 36 release 0.6.5 / 37 release 0.6.6); the root is not one this gate knows', n;
   END IF;
 END $$;
 
@@ -206,9 +208,9 @@ BEGIN
         OR (ns = 32 AND dp = 121)     -- v3.12 at release 0.5.7   (structural 57ce9f2f…, +wayOf)
         OR (ns = 34 AND dp = 129)     -- v3.12 at release 0.5.8   (structural 7ba1e6ad…, +waves)
         OR (ns = 36 AND dp = 138)     -- v3.12 at release 0.6.5   (structural ae7f0a3a…, +place, +Objection)
-        OR (ns = 36 AND dp = 147) )   -- v3.12 at release 0.6.6   (structural e0b0acc0…, +restoredFrom, +designPlace)
+        OR (ns = 37 AND dp = 152) )   -- v3.12 at release 0.6.6   (structural 845f8f0f…, +restoredFrom, +designPlace, +CodeGraph)
   THEN
-    RAISE EXCEPTION 's65 FAIL (5): core arithmetic %/% matches no known founding pair (27/80 v3.11 · 30/94 v3.12 FINAL · 30/95 pass-1 · 30/96 pass-2 · 31/102 pass-3 · 31/103 release 0.5.2 · 32/114 release 0.5.3 · 32/116 release 0.5.4 · 32/118 release 0.5.5 · 32/120 release 0.5.6 · 32/121 release 0.5.7 · 34/129 release 0.5.8 · 36/138 release 0.6.5 · 36/147 release 0.6.6) — methods: asserted sh:NodeShape typing · asserted owl/rdf property declarations', ns, dp; END IF;
+    RAISE EXCEPTION 's65 FAIL (5): core arithmetic %/% matches no known founding pair (27/80 v3.11 · 30/94 v3.12 FINAL · 30/95 pass-1 · 30/96 pass-2 · 31/102 pass-3 · 31/103 release 0.5.2 · 32/114 release 0.5.3 · 32/116 release 0.5.4 · 32/118 release 0.5.5 · 32/120 release 0.5.6 · 32/121 release 0.5.7 · 34/129 release 0.5.8 · 36/138 release 0.6.5 · 37/152 release 0.6.6) — methods: asserted sh:NodeShape typing · asserted owl/rdf property declarations', ns, dp; END IF;
   IF NOT (g ? 'propertyShapes') THEN
     RAISE EXCEPTION 's65 FAIL (5): propertyShapes instrument missing — a count without its method is not a number'; END IF;
 END $$;

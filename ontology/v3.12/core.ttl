@@ -491,6 +491,32 @@ ckp:waveState a owl:DatatypeProperty ;
   rdfs:domain wave:Wave ; rdfs:range xsd:string ;
   rdfs:comment "open · closed. Written by the substrate. A wave without it is a note on a board: nobody joins it." .
 
+# 0.6.6 — what was built, beside what was decided: the graph of a commit, as a tool makes it from the code.
+ckp:CodeGraph a rdfs:Class ;
+  rdfs:subClassOf ckp:Instance ;
+  rdfs:label "Code graph" ;
+  rdfs:comment "That a workspace made the graph of one of its commits for a wave, and where it is. The graph itself is never recorded: it lies in a database of its own, and can be made again from the commit." .
+
+ckp:graphMoment a owl:DatatypeProperty ;
+  rdfs:domain ckp:CodeGraph ; rdfs:range xsd:string ;
+  rdfs:comment "start · end · release: when in the wave the commit was the last one. A workspace has one graph for each." .
+
+ckp:graphCommit a owl:DatatypeProperty ;
+  rdfs:domain ckp:CodeGraph ; rdfs:range xsd:string ;
+  rdfs:comment "The commit it was made from, by its whole hash." .
+
+ckp:graphAddress a owl:ObjectProperty ;
+  rdfs:domain ckp:CodeGraph ;
+  rdfs:comment "The name of the graph in the database for code graphs, as the tool that made it gives it." .
+
+ckp:graphDigest a owl:DatatypeProperty ;
+  rdfs:domain ckp:CodeGraph ; rdfs:range xsd:string ;
+  rdfs:comment "The checksum of the file it was loaded from." .
+
+ckp:graphBy a owl:DatatypeProperty ;
+  rdfs:domain ckp:CodeGraph ; rdfs:range xsd:string ;
+  rdfs:comment "Who noted it last, by the whole name they signed in with." .
+
 ckp:Seat a rdfs:Class ;
   rdfs:subClassOf ckp:Instance ;
   rdfs:label "Seat" ;
@@ -1213,6 +1239,15 @@ wave:WaveShape a sh:NodeShape ;
   sh:property [ sh:path ckp:designBy     ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:designAt     ; sh:maxCount 1 ; sh:datatype xsd:dateTime ] ;
   sh:property [ sh:path ckp:waveState ; sh:maxCount 1 ; sh:in ( "open" "closed" ) ] .
+
+ckp:CodeGraphShape a sh:NodeShape ;
+  sh:targetClass ckp:CodeGraph ;
+  sh:property [ sh:path ckp:inWave       ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+  sh:property [ sh:path ckp:graphMoment  ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "start" "end" "release" ) ] ;
+  sh:property [ sh:path ckp:graphCommit  ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^([0-9a-f]{40}|[0-9a-f]{64})$" ] ;
+  sh:property [ sh:path ckp:graphAddress ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+  sh:property [ sh:path ckp:graphDigest  ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^sha256:[0-9a-f]{64}$" ] ;
+  sh:property [ sh:path ckp:graphBy      ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] .
 
 ckp:SeatShape a sh:NodeShape ;
   sh:targetClass ckp:Seat ;
