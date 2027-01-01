@@ -373,6 +373,46 @@ await check('chats join a wave by name, and a claim of the wave asks who is in i
   await heard(two, 'two', 'ended');
   must(![one, two, three].some((c) => /(first|second|third) words|the client|the law/.test(JSON.stringify(c.got.filter((m) => m.subject.startsWith('event.'))))), 'an event has the words or the task');
 });
+await check('what speaks against a claim reaches the chat that made it, and the person has the last word', async () => {
+  const [ka, kb, kc] = [`speak-a-${run}`, `speak-b-${run}`, `speak-c-${run}`], topic = `speak-${run}`;
+  const [one, two, other, third] = await Promise.all([[ka, 'one'], [ka, 'two'], [kb, 'other'], [kc, 'third']].map(([k, chat]) => connect(bot(ann, k, chat, `check/${k}`))));
+  await Promise.all([[one, ka], [two, ka], [other, kb], [third, kc]].map(([c, k]) => c.call(k, 'authority.mine')));
+  for (const [c, k] of [[one, ka], [other, kb], [third, kc]]) c.listen(`event.kernel.${k}.objection`);
+  const told = async (c, what) => {
+    for (let t = Date.now(); ; await sleep(20)) {
+      const m = c.got.find((x) => x.subject.endsWith('.objection') && x.data.what === what);
+      if (m) return m.data;
+      must(Date.now() - t < 5000, `not told "${what}" in 5 s, only ${JSON.stringify(c.got.filter((x) => x.subject.endsWith('.objection')).map((x) => x.data))}`);
+    }
+  };
+  const d = await one.call(ka, 'decision.record', { topic, decision: 'One queue', reason: 'r', with: [kb], places: ['file:queue.js'] });
+  must((await other.call(kb, 'kernel.vote', { about: d.id, value: 'approve' })).decision?.state === 'settled', d);
+  const against = { about: d.id, reason: 'it blocks the readers', restsOn: ['test:readers wait'] };
+  must((await one.call(ka, 'decision.object', against)).error === 'own_claim', 'a chat objected to its own claim');
+  must((await other.call(kb, 'decision.object', { ...against, restsOn: [] })).error === 'invalid_rests_on', 'it rests on nothing');
+  const o = await other.call(kb, 'decision.object', against);
+  must(o.objection?.state === 'open' && o.decision.state === 'settled' && o.decision.disputed?.length === 1, o);
+  const first = await told(one, 'raised');
+  must(first.id === o.objection.id && first.about === d.id && first.reason === against.reason && first.chat === 'one', first);
+  const inForce = (await two.call(ka, 'decision.in_force')).decisions.find((x) => x.id === d.id);
+  must(inForce?.disputed?.[0].id === o.objection.id, inForce);
+  must((await one.call(ka, 'authority.mine')).memory.concerns.some((x) => x.kind === 'disputed'), 'the workspace is not reminded');
+  await two.call(ka, 'decision.answer', { objection: o.objection.id, reason: 'not since the last change', restsOn: ['commit:abc1234'] });
+  must((await told(other, 'answered')).reason === 'not since the last change', 'the answer did not arrive');
+  must(!(await two.call(ka, 'decision.in_force')).decisions.find((x) => x.id === d.id).disputed, 'answered, and still disputed');
+  must((await other.call(kb, 'decision.object', { ...against, reason: 'it still does' })).error === 'ask_required', 'nobody else was asked');
+  must((await other.call(kb, 'decision.object', { ...against, reason: 'it still does', ask: kc })).objection?.round === 2, 'not kept');
+  await told(third, 'kept');
+  must((await other.call(kb, 'decision.object', { ...against, reason: 'again' })).already, 'it did not wait for the answer');
+  await third.call(kc, 'decision.answer', { objection: o.objection.id, reason: 'I see it too, ask the person', restsOn: ['test:readers wait'] });
+  must((await other.call(kb, 'decision.object', { ...against, reason: 'so it is' })).objection?.round === 3, 'not with the person');
+  must((await two.call(ka, 'authority.mine')).memory.needsYou.some((x) => x.id === d.id), 'the person is not asked');
+  me.close(); me = await connect(person(ann));       // it ends with this check
+  const end = await me.call(ka, 'kernel.vote', { about: o.objection.id, value: 'approve' });
+  must(end.ok && !(await two.call(ka, 'decision.in_force')).decisions.some((x) => x.id === d.id), end);
+  await told(other, 'ended');
+  must(![one, other, third].some((c) => c.got.some((x) => x.subject.endsWith('.objection') && x.data.chat && x.data.chat !== { [ka]: 'one', [kb]: 'other', [kc]: 'third' }[x.subject.split('.')[2]])), 'somebody else was told');
+});
 await check('another workspace may not change a record, unless its type is shared', async () => {
   const [ka, kb] = [`with-a-${run}`, `with-b-${run}`];
   const [a, b] = await Promise.all([ka, kb].map((k) => connect(bot(ann, k, 'claude', `check/${k}`))));

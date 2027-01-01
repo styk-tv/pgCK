@@ -20,6 +20,24 @@ All notable changes to `pgCK` are logged here.
 - `accepts` in `authority.mine` names `places` and `decision.in_force`.
 - After the update the law has to be loaded once, as with every update: `CALL ckp.boot()`. The door does that when it starts.
 
+**What speaks against a claim stands beside it until it is answered**
+
+- `decision.object {about, reason, restsOn}`: a chat says what speaks against a claim that holds for its workspace, and names one
+  to eight things the other side can look at: `function:`, `file:`, `command:`, `claim:`, `commit:`, `test:`. The claim stays in
+  force and is shown as `disputed` with what speaks against it, wherever claims are shown. A claim that still waits for
+  someone's yes is not settled while an objection to it is open (`waitingFor: ["objection"]`). No chat objects to its own claim.
+- `decision.answer {objection, reason, restsOn}`: who knows better answers, and the objection is over. The chat that made the claim
+  can answer too, and then the objection stays until the one who raised it says so. `decision.concede {objection}` takes it back.
+- Who is not satisfied with an answer objects again. Then another workspace answers: those who share the claim, or the one
+  named in `ask` (`ask_required` lists them). After that it is for the person, and so it is at once when there is no other
+  workspace, or with `ask: "person"`. The person votes on the objection: yes, it is right, and the claim is over; no, and the
+  claim stands, confirmed by them. Their vote on the claim itself ends every objection to it.
+- A new text for the claim carries what is open along. Whoever objected looks whether it still holds.
+- Nobody waits or asks around: `event.kernel.<workspace>.objection` tells the chat that made the claim, the one that objected and the
+  workspace that is asked (`what`: raised, answered, kept, conceded, ended, replaced). `memory.concerns` in `authority.mine` has
+  what a workspace has to answer (`disputed`), `memory.needsYou` what only the person can. `decision.recall {id}` gives a claim with every
+  objection it ever had, and the answers to them.
+
 **Small things from trying 0.6.4**
 
 - An app can name its connections with the header `Ck-Client` (up to 128 characters), and then only the calls with the same login

@@ -121,6 +121,7 @@ SUITE=(
   s113_a_module_by_agreement.sql
   s114_what_a_change_does.sql
   s115_where_a_claim_applies.sql
+  s116_what_speaks_against_a_claim.sql
   s115_only_the_rules_about_it.sql
 )
 
