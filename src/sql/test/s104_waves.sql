@@ -104,7 +104,7 @@ SELECT pg_temp.want('B7 other people''s waves are not found', 'b7', $$r->>'error
 SELECT pg_temp.act('b8', 'kay-s104-two_c', 'wave.join', jsonb_build_object('wave', pg_temp.r('a2')->'wave'->>'id', 'quote', 'zebra two', 'task', 'tests', 'threadName', 'Gamma'));
 SELECT pg_temp.want('B8 joining by its id', 'b8', $$r->'seat' @> '{"state":"taken","workspace":"s104-two","chat":"c"}'$$);
 SELECT pg_temp.act('b9', 'kay-s104-two_c', 'wave.status');
-SELECT pg_temp.want('B9 everybody in it sees who does what', 'b9', $$pg_temp.seats(r) = 'one:a:taken two:c:taken' AND r->'claims' = '{"settled":0,"waiting":[]}'
+SELECT pg_temp.want('B9 everybody in it sees who does what', 'b9', $$pg_temp.seats(r) = 'one:a:taken two:c:taken' AND r->'claims' = '{"settled":0,"waiting":[],"made":[],"disputed":[]}'
   AND (SELECT count(*) FROM jsonb_array_elements(r->'seats') s WHERE s->>'mine' = 'true' AND s->>'chat' = 'c' AND s->>'quote' = 'zebra two') = 1
   AND (SELECT s->>'task' = 'giraffe verbs' AND s->>'quoted' = 'true' AND NOT s ? 'quote' AND NOT s ? 'mine' FROM jsonb_array_elements(r->'seats') s WHERE s->>'chat' = 'a')$$);
 SELECT pg_temp.act('b10', 'kay-s104-three_d', 'wave.status');

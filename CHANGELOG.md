@@ -32,11 +32,26 @@ All notable changes to `pgCK` are logged here.
   named in `ask` (`ask_required` lists them). After that it is for the person, and so it is at once when there is no other
   workspace, or with `ask: "person"`. The person votes on the objection: yes, it is right, and the claim is over; no, and the
   claim stands, confirmed by them. Their vote on the claim itself ends every objection to it.
-- A new text for the claim carries what is open along. Whoever objected looks whether it still holds.
+- `agrees: true` with `decision.answer`: the objection is right. That ends nothing. The workspace of the claim replaces it, or
+  answers once more, and then it is for the person.
+- A new text for the claim carries what is open along. Whoever objected looks whether that is enough, and takes it back or keeps it.
 - Nobody waits or asks around: `event.kernel.<workspace>.objection` tells the chat that made the claim, the one that objected and the
-  workspace that is asked (`what`: raised, answered, kept, conceded, ended, replaced). `memory.concerns` in `authority.mine` has
-  what a workspace has to answer (`disputed`), `memory.needsYou` what only the person can. `decision.recall {id}` gives a claim with every
-  objection it ever had, and the answers to them.
+  workspace that is asked (`what`: raised, answered, agreed, kept, conceded, ended, replaced), and how the objection stands now.
+  `memory.concerns` in `authority.mine` has what a workspace has to do about one (`disputed`, with `need`), `memory.needsYou` what only the
+  person can. `decision.recall {id}` gives a claim with every objection it ever had, and the answers to them.
+- When the person turns a claim down, `event.kernel.<workspace>.claim` tells its own workspace too, not only those that share it.
+
+**What a wave has brought, and what a chat did**
+
+- `wave.status`, `wave.join` and `wave.close` give in `claims` also those its chats `made` while they were in it, and which of them are
+  `disputed`. Whoever joins later reads what was settled before.
+- `chat.recall {chat?, wave?, since?}`: each claim a chat wrote, voted on, objected to or answered for, once, with what it did, how
+  the claim stands now and what has replaced it. Of this chat, of another one of the workspace by its name or id, or of all its
+  chats in one wave. With its name, its client, its waves and its task in each. So a chat, or whoever takes its place, can go on where
+  it was. `since` takes the `ledger` of the last reply and gives only what has changed.
+- `kernel.vote` and `kernel.propose_change` take `thread`, `threadName` and `tool`, as `decision.record` does, and the record of a vote has
+  the wave its chat was in.
+- A chat that is named by its own id and one that is named as it signed in, with the program in front, are the same one.
 
 **Small things from trying 0.6.4**
 

@@ -381,8 +381,8 @@ ckp:place a owl:DatatypeProperty ;
   rdfs:comment "Where this applies, by name, one value for each: function: and the name of a function, file: and a file or folder, command: and the first words of a command. A file or function is in the repository of the workspace that made the decision, or of the one named in front with a slash. The substrate only keeps the names, it opens and runs nothing." .
 
 ckp:madeInWave a owl:ObjectProperty ;
-  rdfs:domain ckp:Decision ; rdfs:range wave:Wave ;
-  rdfs:comment "The wave its chat had a seat in when it was made. Noted by the substrate, and nobody is asked because of it: that is ckp:inWave." .
+  rdfs:range wave:Wave ;
+  rdfs:comment "The wave its chat had a seat in when a decision, a vote, an objection or an answer was made. Noted by the substrate, and nobody is asked because of it: that is ckp:inWave." .
 
 ckp:threadId a owl:DatatypeProperty ;
   rdfs:range xsd:string ;
@@ -409,7 +409,7 @@ ckp:Objection a rdfs:Class ;
 ckp:Answer a rdfs:Class ;
   rdfs:subClassOf ckp:Instance ;
   rdfs:label "Answer" ;
-  rdfs:comment "What a chat says to an objection, and what that rests on. With ckp:keeps it comes from the one who raised it, for whom the answer before was not enough." .
+  rdfs:comment "What a chat says to an objection, and what that rests on. With ckp:keeps it comes from the one who raised it, for whom the answer before was not enough. With ckp:agrees it says that the objection is right." .
 
 ckp:restsOn a owl:DatatypeProperty ;
   rdfs:range xsd:string ;
@@ -434,6 +434,10 @@ ckp:raisedAbout a owl:ObjectProperty ;
 ckp:keeps a owl:DatatypeProperty ;
   rdfs:domain ckp:Answer ; rdfs:range xsd:boolean ;
   rdfs:comment "True when whoever raised the objection keeps it after an answer." .
+
+ckp:agrees a owl:DatatypeProperty ;
+  rdfs:domain ckp:Answer ; rdfs:range xsd:boolean ;
+  rdfs:comment "True when this says that the objection is right. It ends nothing: the workspace that made the decision replaces it, or answers, and then the person is asked." .
 
 # 0.5.8 — WAVES. A wave is the type the wave module already has. The core declares it too, so that
 # a chat can join one without its kernel adopting anything. An invitation is a seat that is offered.
@@ -1086,6 +1090,7 @@ ckp:VoteShape a sh:NodeShape ;
   sh:property [ sh:path ckp:voteValue ; sh:minCount 1 ; sh:maxCount 1 ;
                 sh:in ( "approve" "reject" ) ] ;
   sh:property [ sh:path ckp:reason    ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] ;
+  sh:property [ sh:path ckp:madeInWave  ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:threadId    ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:threadName  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:threadTool  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
@@ -1106,6 +1111,7 @@ ckp:ObjectionShape a sh:NodeShape ;
   sh:property [ sh:path ckp:raisedAbout ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:stateReason ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:quote       ; sh:maxCount 0 ] ;
+  sh:property [ sh:path ckp:madeInWave  ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:threadId    ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:threadName  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:threadTool  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
@@ -1118,7 +1124,9 @@ ckp:AnswerShape a sh:NodeShape ;
   sh:property [ sh:path ckp:restsOn     ; sh:minCount 1 ; sh:maxCount 8 ; sh:datatype xsd:string ;
                 sh:pattern "^([a-z0-9-]+/)?(function|file|command|claim|commit|test):.+$" ] ;
   sh:property [ sh:path ckp:keeps       ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
+  sh:property [ sh:path ckp:agrees      ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
   sh:property [ sh:path ckp:quote       ; sh:maxCount 0 ] ;
+  sh:property [ sh:path ckp:madeInWave  ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:threadId    ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:threadName  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
   sh:property [ sh:path ckp:threadTool  ; sh:maxCount 1 ; sh:datatype xsd:string ] ;

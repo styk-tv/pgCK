@@ -414,6 +414,31 @@ await check('what speaks against a claim reaches the chat that made it, and the 
   const meant = { [ka]: ['one', 'two'], [kb]: ['other'], [kc]: ['third', undefined] };      // two answered, so it hears what became of that
   for (const c of [one, other, third]) for (const x of c.got) if (x.subject.endsWith('.objection')) must(meant[x.subject.split('.')[2]].includes(x.data.chat), x);
 });
+await check('another workspace finds that an objection is right, and a chat that comes later reads what was done', async () => {
+  const [ka, kb] = [`did-a-${run}`, `did-b-${run}`], topic = `did-${run}`, wave = `did ${run}`;
+  const [one, two, other] = await Promise.all([[ka, 'one'], [ka, 'two'], [kb, 'other']].map(([k, chat]) => connect(bot(ann, k, chat, `check/${k}`))));
+  await Promise.all([one.call(ka, 'authority.mine', { threadName: 'First' }), two.call(ka, 'authority.mine'), other.call(kb, 'authority.mine')]);
+  one.listen(`event.kernel.${ka}.objection`);
+  await one.call(ka, 'wave.open', { name: wave });
+  await one.call(ka, 'wave.join', { wave, quote: 'go', task: 'the queue' });
+  const d = await one.call(ka, 'decision.record', { topic, decision: 'One queue', reason: 'r' });
+  must(d.decision?.madeIn === wave, d);
+  const against = { about: d.id, reason: 'it blocks the readers', restsOn: ['test:readers wait'] };
+  const o = await two.call(ka, 'decision.object', against);
+  await one.call(ka, 'decision.answer', { objection: o.objection.id, reason: 'not any more', restsOn: ['commit:abc1234'] });
+  await two.call(ka, 'decision.object', { ...against, reason: 'it still does', ask: kb });
+  const a = await other.call(kb, 'decision.answer', { objection: o.objection.id, agrees: true, reason: 'I see it too', restsOn: ['test:readers wait'] });
+  must(a.objection?.state === 'open' && a.objection.asks.join() === ka, a);
+  for (let t = Date.now(); !one.got.some((x) => x.data.what === 'agreed' && x.data.round === 2); await sleep(20)) must(Date.now() - t < 5000, 'the chat that made the claim was not told');
+  const seen = (await other.call(kb, 'wave.join', { wave, quote: 'go' })).claims;
+  must(seen?.made?.length === 1 && seen.disputed[0]?.id === d.id && seen.disputed[0].disputed[0].answers.at(-1).agrees === true, seen);
+  const n = await one.call(ka, 'decision.record', { topic, decision: 'Two queues', reason: 'two of us saw it', replaces: d.id });
+  const did = await two.call(ka, 'chat.recall', { chat: 'first', wave });
+  must(did.chats[0]?.chat === 'one' && did.chats[0].waves[0].task === 'the queue' && did.claims.length === 2, did);
+  const old = did.claims.find((x) => x.id === d.id);
+  must(old.state === 'replaced' && old.replacedBy === n.id && old.did.map((x) => x.what).join() === 'wrote,answered', old);
+  must(!(await two.call(ka, 'chat.recall', { chat: 'first', since: did.ledger })).claims.length, 'nothing was new');
+});
 await check('another workspace may not change a record, unless its type is shared', async () => {
   const [ka, kb] = [`with-a-${run}`, `with-b-${run}`];
   const [a, b] = await Promise.all([ka, kb].map((k) => connect(bot(ann, k, 'claude', `check/${k}`))));

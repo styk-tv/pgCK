@@ -105,7 +105,7 @@ SELECT pg_temp.ok('nobody else gives in for it', r @> '{"ok":false,"error":"not_
 SELECT pg_temp.act('b5', 'kay-s116-one_b', 'decision.concede', jsonb_build_object('objection', pg_temp.id('a1'), 'reason', 'I had read the old one')) \g /dev/null
 SELECT pg_temp.ok('it takes it back', r->'objection' @> '{"state":"conceded","stateReason":"I had read the old one"}' AND pg_temp.told('b5') = 'one:a:conceded' AND NOT r->'decision'->'disputed' @> jsonb_build_array(jsonb_build_object('id', pg_temp.id('a1'))), r::text) FROM res WHERE k = 'b5';
 SELECT pg_temp.answer('b6', pg_temp.id('a9'), 'kay-s116-one_x') \g /dev/null
-SELECT pg_temp.ok('the answer of a chat that did neither ends it', r->'objection'->>'state' = 'answered' AND NOT r->'decision' ? 'disputed' AND pg_temp.told('b6') = 'one:a-after-clear:answered', r::text) FROM res WHERE k = 'b6';
+SELECT pg_temp.ok('the answer of a chat that did neither ends it', r->'objection'->>'state' = 'answered' AND NOT r->'decision' ? 'disputed' AND pg_temp.told('b6') = 'one:a:ended one:a-after-clear:answered', r::text) FROM res WHERE k = 'b6';
 SELECT pg_temp.answer('b7', pg_temp.id('a9'), 'kay-s116-one_b'), pg_temp.answer('b8', 'ckp://Objection#none'), pg_temp.answer('b9', pg_temp.id('a11'), 'kay-s116-three_d'), pg_temp.answer('b10', pg_temp.id('a11'), p_more => '{"restsOn":[]}') \g /dev/null
 SELECT pg_temp.ok('one that is over has no more answers', pg_temp.r('b7')->>'error' = 'objection_over' AND pg_temp.r('b8')->>'error' = 'unknown_objection', pg_temp.r('b7')::text);
 SELECT pg_temp.ok('who does not hold to the claim has none', pg_temp.r('b9')->>'error' = 'not_asked' AND pg_temp.r('b10')->>'error' = 'invalid_rests_on', pg_temp.r('b9')::text);
@@ -124,7 +124,7 @@ SELECT pg_temp.ok('the first workspace has had its turn', r->>'error' = 'not_ask
 SELECT pg_temp.act('c8', 'kay-s116-two_c', 'authority.mine') \g /dev/null
 SELECT pg_temp.ok('a new chat of the asked one finds it', r->'memory'->'concerns' @> jsonb_build_array(jsonb_build_object('kind', 'disputed', 'id', pg_temp.id('keep'), 'objection', pg_temp.id('c1'), 'need', 'answer', 'topic', 'keep', 'from', 's116-one')), r->'memory'->>'concerns') FROM res WHERE k = 'c8';
 SELECT pg_temp.answer('c9', pg_temp.id('c1'), 'kay-s116-two_c', '{"reason":"Both are right, they differ in time"}') \g /dev/null
-SELECT pg_temp.ok('its answer ends it', r->'objection'->>'state' = 'answered' AND NOT r->'decision' ? 'disputed' AND pg_temp.told('c9') = 'one:b:answered', r::text) FROM res WHERE k = 'c9';
+SELECT pg_temp.ok('its answer ends it', r->'objection'->>'state' = 'answered' AND NOT r->'decision' ? 'disputed' AND pg_temp.told('c9') = 'one:a:ended one:b:answered', r::text) FROM res WHERE k = 'c9';
 SELECT pg_temp.object('c10', pg_temp.id('keep'), p_more => '{"reason":"Still not"}') \g /dev/null
 SELECT pg_temp.ok('kept a second time it is the person''s', r->'objection' @> '{"state":"open","round":3,"asks":["person"]}' AND r->'decision'->>'state' = 'settled', r::text) FROM res WHERE k = 'c10';
 SELECT pg_temp.answer('c11', pg_temp.id('c1'), 'kay-s116-two_c') \g /dev/null
@@ -135,12 +135,14 @@ SELECT pg_temp.act('c13', 'kay-s116-one_x', 'kernel.vote', jsonb_build_object('a
 SELECT pg_temp.ok('an agent does not vote on it', r @> '{"ok":false,"error":"not_asked"}' AND r->>'hint' LIKE '%decision.answer%', r::text) FROM res WHERE k = 'c13';
 SELECT pg_temp.act('c14', 'kay', 'kernel.vote', jsonb_build_object('about', pg_temp.id('c1'), 'value', 'reject', 'reason', 'leave it')) \g /dev/null
 SELECT pg_temp.ok('the person turns it down, and the claim stands on their word', r->>'ok' = 'true' AND r->'decision' @> '{"state":"settled","basis":"user-confirmed"}' AND NOT r->'decision' ? 'disputed' AND r->'objection'->>'state' = 'ended'
-  AND pg_temp.told('c14') = 'one:b:ended' AND pg_temp.proved(pg_temp.id('keep')), r::text) FROM res WHERE k = 'c14';
+  AND pg_temp.told('c14') = 'one:a:ended one:b:ended' AND (SELECT bool_and(body->>'reason' = 'leave it') FROM told WHERE k = 'c14' AND subject LIKE '%.objection') AND pg_temp.proved(pg_temp.id('keep')), r::text) FROM res WHERE k = 'c14';
 SELECT pg_temp.claim('wrong'), pg_temp.object('c15', pg_temp.id('wrong')), pg_temp.answer('c16', pg_temp.id('c15')), pg_temp.object('c17', pg_temp.id('wrong'), p_more => '{"ask":"person"}') \g /dev/null
 SELECT pg_temp.ok('the person can be asked at once', r->'objection' @> '{"round":3,"asks":["person"]}', r::text) FROM res WHERE k = 'c17';
 SELECT pg_temp.act('c18', 'lou', 'kernel.vote', jsonb_build_object('about', pg_temp.id('c15'), 'value', 'approve')), pg_temp.act('c19', 'kay', 'kernel.vote', jsonb_build_object('about', pg_temp.id('c15'), 'value', 'approve')) \g /dev/null
 SELECT pg_temp.ok('another person''s word is not theirs', pg_temp.r('c18')->>'error' = 'not_asked', pg_temp.r('c18')::text);
 SELECT pg_temp.ok('they say that it is right, and the claim is out of force', r->'decision'->>'state' = 'rejected' AND r->'objection'->>'state' = 'ended' AND pg_temp.proved(pg_temp.id('c15')), r::text) FROM res WHERE k = 'c19';
+SELECT pg_temp.ok('and every chat of the workspace hears that', pg_temp.told('c19') = 'one:a:ended one:b:ended' AND (SELECT body @> jsonb_build_object('id', pg_temp.id('wrong'), 'state', 'rejected', 'vote', '{"by":"person:local-kay","value":"reject"}'::jsonb) FROM told WHERE k = 'c19' AND subject = 'event.kernel.s116-one.claim'),
+  (SELECT jsonb_agg(body) FROM told WHERE k = 'c19')::text);
 SELECT pg_temp.act('c20', 'kay', 'kernel.vote', jsonb_build_object('about', pg_temp.id('c15'), 'value', 'approve')) \g /dev/null
 SELECT pg_temp.ok('once', r->>'error' = 'objection_over', r::text) FROM res WHERE k = 'c20';
 SELECT pg_temp.claim('small', p_who => 'lou-s116-sole_e'), pg_temp.object('c21', pg_temp.id('small'), 'lou-s116-sole_f'), pg_temp.answer('c22', pg_temp.id('c21'), 'lou-s116-sole_e'), pg_temp.object('c23', pg_temp.id('small'), 'lou-s116-sole_f') \g /dev/null
@@ -160,7 +162,7 @@ SELECT pg_temp.claim('open-two', '{"with":["s116-two"]}'), pg_temp.object('d4', 
 SELECT pg_temp.act('d5', 'kay-s116-one_b', 'decision.concede', jsonb_build_object('objection', pg_temp.id('d4'))) \g /dev/null
 SELECT pg_temp.ok('or taken back', r->'decision'->>'state' = 'settled' AND r->'objection'->>'state' = 'conceded', r::text) FROM res WHERE k = 'd5';
 SELECT pg_temp.claim('open-three', '{"ask":true}'), pg_temp.object('d6', pg_temp.id('open-three')), pg_temp.act('d7', 'kay', 'kernel.vote', jsonb_build_object('about', pg_temp.id('open-three'), 'value', 'approve')) \g /dev/null
-SELECT pg_temp.ok('the person settles it over the objection', r->'decision'->>'state' = 'settled' AND NOT r->'decision' ? 'disputed' AND pg_temp.told('d7') = 'one:b:ended', r::text) FROM res WHERE k = 'd7';
+SELECT pg_temp.ok('the person settles it over the objection', r->'decision'->>'state' = 'settled' AND NOT r->'decision' ? 'disputed' AND pg_temp.told('d7') = 'one:a:ended one:b:ended', r::text) FROM res WHERE k = 'd7';
 SELECT pg_temp.claim('open-four', '{"with":["s116-two"]}'), pg_temp.object('d8', pg_temp.id('open-four'), 'kay-s116-two_c'), pg_temp.act('d9', 'kay-s116-two_cc', 'kernel.vote', jsonb_build_object('about', pg_temp.id('open-four'), 'value', 'approve')) \g /dev/null
 SELECT pg_temp.ok('a yes of the chat beside it does not wipe it out', r->'decision'->>'state' = 'waiting' AND r->'decision'->'disputed'->0->>'chat' = 'c', r::text) FROM res WHERE k = 'd9';
 
@@ -171,6 +173,9 @@ SELECT pg_temp.ok('on a new text it stays open', r->'decision'->>'state' = 'sett
 SELECT pg_temp.ok('until the one who raised it has looked', pg_temp.told('e2') = 'one:b:replaced' AND (SELECT body @> jsonb_build_object('id', pg_temp.id('e1'), 'about', pg_temp.r('e2')->>'id', 'replaces', pg_temp.id('text'), 'decision', 'Better words') FROM told WHERE k = 'e2'), pg_temp.told('e2'));
 SELECT pg_temp.act('e3', 'kay-s116-one_b', 'decision.recall', jsonb_build_object('id', pg_temp.id('e1'))) \g /dev/null
 SELECT pg_temp.ok('it says which text it was about', r->'objections'->0 @> jsonb_build_object('about', pg_temp.r('e2')->>'id', 'raisedAbout', pg_temp.id('text')), r::text) FROM res WHERE k = 'e3';
+SELECT pg_temp.object('e3b', pg_temp.r('e2')->>'id', p_more => '{"reason":"Nor is this"}'), pg_temp.act('e3c', 'kay-s116-one_x', 'authority.mine') \g /dev/null
+SELECT pg_temp.ok('it can keep it against the new text', r->>'error' = 'ask_required' AND r->'objection'->>'round' = '1', r::text) FROM res WHERE k = 'e3b';
+SELECT pg_temp.ok('and its workspace is told that it has to look', r->'memory'->'concerns' @> jsonb_build_array(jsonb_build_object('objection', pg_temp.id('e1'), 'id', pg_temp.r('e2')->>'id', 'need', 'enough')), r->'memory'->>'concerns') FROM res WHERE k = 'e3c';
 SELECT pg_temp.act('e4', 'kay-s116-one_b', 'decision.record', jsonb_build_object('topic', 'text', 'decision', 'My own words', 'reason', 'r', 'replaces', pg_temp.r('e2')->>'id')) \g /dev/null
 SELECT pg_temp.ok('whoever objects and writes it anew has no objection left, and the other chat hears of it', NOT r->'decision' ? 'disputed' AND pg_temp.told('e4') = 'one:a:replaced', r::text||pg_temp.told('e4')) FROM res WHERE k = 'e4';
 SELECT pg_temp.act('e5', 'kay-s116-one_b', 'decision.record', jsonb_build_object('topic', 'text', 'decision', 'My own, shorter', 'reason', 'r', 'replaces', pg_temp.r('e4')->>'id')) \g /dev/null
@@ -196,5 +201,45 @@ SELECT pg_temp.claim('ours', '{"with":["s116-two"]}'), pg_temp.act('f7', 'kay-s1
        pg_temp.act('f9', 'kay-s116-two_cc', 'authority.mine'), pg_temp.answer('f10', pg_temp.id('f8')), pg_temp.act('f11', 'kay-s116-two_cc', 'authority.mine'), pg_temp.act('f12', 'kay-s116-one_x', 'authority.mine') \g /dev/null
 SELECT pg_temp.ok('the turn goes from one workspace to the other', NOT pg_temp.r('f9')->'memory'->'concerns' @> jsonb_build_array(jsonb_build_object('objection', pg_temp.id('f8'))) AND NOT pg_temp.r('f12')->'memory'->'concerns' @> jsonb_build_array(jsonb_build_object('objection', pg_temp.id('f8')))
   AND pg_temp.r('f11')->'memory'->'concerns' @> jsonb_build_array(jsonb_build_object('objection', pg_temp.id('f8'), 'need', 'enough', 'from', 's116-one')), pg_temp.r('f11')->'memory'->>'concerns');
+-- ── G. a wave shows what it has brought, and what is disputed of it ─────────
+SELECT pg_temp.act('g1', 'kay-s116-one_a', 'wave.open', '{"name":"s116 Wave"}'), pg_temp.act('g2', 'kay-s116-one_a', 'wave.join', '{"wave":"s116 Wave","quote":"join it"}') \g /dev/null
+SELECT pg_temp.ok('a new one has brought nothing', r->'claims' = '{"settled":0,"waiting":[],"made":[],"disputed":[]}', r::text) FROM res WHERE k = 'g2';
+SELECT pg_temp.claim('in-it'), pg_temp.claim('for-all', '{"wave":true}'), pg_temp.claim('old-text'), pg_temp.claim('beside', p_who => 'kay-s116-one_b') \g /dev/null
+SELECT pg_temp.claim('new-text', jsonb_build_object('topic', 'old-text', 'replaces', pg_temp.id('old-text'))), pg_temp.object('g3', pg_temp.id('in-it')) \g /dev/null
+SELECT pg_temp.act('g4', 'kay-s116-two_c', 'wave.join', '{"wave":"s116 Wave","quote":"you too"}'), pg_temp.act('g5', 'kay-s116-two_c', 'wave.join', '{"wave":"s116 Wave","task":"t"}'), pg_temp.act('g6', 'kay-s116-one_a', 'wave.status') \g /dev/null
+SELECT pg_temp.ok('who joins, and who looks, reads what its chats have claimed, newest first', r->>'ok' = 'true' AND jsonb_path_query_array(r, '$.claims.made[*].id') = jsonb_build_array(pg_temp.id('new-text'), pg_temp.id('for-all'), pg_temp.id('in-it'))
+  AND r->'claims'->'settled' = '1' AND r->'claims'->'made'->0 @> '{"topic":"old-text","decision":"The claim new-text","from":"s116-one"}', r::text) FROM res WHERE k IN ('g4', 'g5', 'g6');
+SELECT pg_temp.ok('and what is disputed of it, with the reason', jsonb_array_length(r->'claims'->'disputed') = 1 AND r->'claims'->'disputed'->0 @> jsonb_build_object('id', pg_temp.id('in-it'), 'topic', 'in-it',
+  'disputed', jsonb_build_array(jsonb_build_object('id', pg_temp.id('g3'), 'reason', 'It is not so', 'chat', 'b'))), r->>'claims') FROM res WHERE k IN ('g4', 'g6');
+SELECT pg_temp.act('g7', 'kay-s116-one_b', 'decision.concede', jsonb_build_object('objection', pg_temp.id('g3'))), pg_temp.act('g8', 'kay-s116-one_a', 'wave.close', '{"wave":"s116 Wave","reason":"done"}') \g /dev/null
+SELECT pg_temp.ok('closing it says the same', jsonb_array_length(r->'claims'->'made') = 3 AND r->'claims'->'disputed' = '[]' AND r->'waiting' = '[]', r::text) FROM res WHERE k = 'g8';
+-- ── H. somebody else finds that the objection is right ────────────────────────
+SELECT pg_temp.claim('right'), pg_temp.object('h1', pg_temp.id('right')), pg_temp.answer('h2', pg_temp.id('h1'), 'kay-s116-one_x', '{"agrees":true,"reason":"I see it too"}') \g /dev/null
+SELECT pg_temp.ok('a chat beside them agrees with it, and that ends nothing', r->'objection' @> '{"state":"open","round":1,"answers":[{"agrees":true,"reason":"I see it too","chat":"x"}]}' AND r->'decision'->>'state' = 'settled'
+  AND NOT r->'decision'->'disputed'->0 ? 'answered' AND pg_temp.told('h2') = 'one:a:agreed', r::text) FROM res WHERE k = 'h2';
+SELECT pg_temp.answer('h3', pg_temp.id('h1'), p_more => '{"agrees":true}') \g /dev/null
+SELECT pg_temp.ok('the one who made the claim changes it instead', r->>'error' = 'own_claim' AND r->>'hint' LIKE '%replaces%', r::text) FROM res WHERE k = 'h3';
+SELECT pg_temp.answer('h4', pg_temp.id('h1')), pg_temp.object('h5', pg_temp.id('right'), p_more => '{"reason":"Still not","ask":"s116-two"}'), pg_temp.answer('h6', pg_temp.id('h1'), 'kay-s116-two_c', '{"agrees":true,"reason":"It is as they say"}') \g /dev/null
+SELECT pg_temp.ok('an event says how the objection stands, so nobody has to ask', (SELECT body @> '{"what":"answered","state":"open","round":1}' FROM told WHERE k = 'h4') AND (SELECT bool_and(body @> '{"what":"kept","state":"open","round":2,"asks":["s116-two"]}') FROM told WHERE k = 'h5')
+  AND (SELECT bool_and(body @> '{"state":"answered"}') FROM told WHERE k = 'b6'), (SELECT jsonb_agg(body) FROM told WHERE k IN ('h4', 'h5'))::text);
+SELECT pg_temp.ok('the one that was asked finds it right, and it is for the workspace of the claim again', r->'objection' @> '{"state":"open","round":2,"asks":["s116-one"]}' AND pg_temp.told('h6') = 'one:a:agreed', r::text) FROM res WHERE k = 'h6';
+SELECT pg_temp.object('h7', pg_temp.id('right'), p_more => '{"reason":"See"}'), pg_temp.act('h8', 'kay-s116-one_x', 'authority.mine'), pg_temp.act('h9', 'kay-s116-two_cc', 'authority.mine'), pg_temp.answer('h10', pg_temp.id('h1'), 'kay-s116-two_cc') \g /dev/null
+SELECT pg_temp.ok('it knows that it has to change something', pg_temp.r('h8')->'memory'->'concerns' @> jsonb_build_array(jsonb_build_object('objection', pg_temp.id('h1'), 'need', 'change')) AND NOT pg_temp.r('h9')->'memory'->'concerns' @> jsonb_build_array(jsonb_build_object('objection', pg_temp.id('h1')))
+  AND pg_temp.r('h7')->>'already' = 'true' AND pg_temp.r('h10')->>'error' = 'not_asked', pg_temp.r('h8')->'memory'->>'concerns');
+SELECT pg_temp.answer('h11', pg_temp.id('h1'), p_more => '{"reason":"It holds all the same"}'), pg_temp.act('h12', 'kay-s116-one_x', 'authority.mine') \g /dev/null
+SELECT pg_temp.ok('when it does not, the person is asked', r->'objection' @> '{"state":"open","round":3,"asks":["person"]}' AND pg_temp.told('h11') = 'one:b:answered' AND pg_temp.r('h12')->'memory'->'needsYou' @> jsonb_build_array(jsonb_build_object('id', pg_temp.id('right'))), r::text) FROM res WHERE k = 'h11';
+SELECT pg_temp.act('h13', 'kay-s116-one_a', 'decision.record', jsonb_build_object('topic', 'right', 'decision', 'As they say', 'reason', 'two of us saw it', 'replaces', pg_temp.id('right'))) \g /dev/null
+SELECT pg_temp.ok('a new text leaves nothing for the person, and the two sides look first', r->'decision'->'disputed'->0 @> '{"round":1,"answered":true}' AND NOT r->'decision'->'disputed'->0 ? 'asks' AND pg_temp.told('h13') = 'one:b:replaced', r::text) FROM res WHERE k = 'h13';
+SELECT pg_temp.act('h14', 'kay-s116-one_b', 'decision.concede', jsonb_build_object('objection', pg_temp.id('h1'), 'reason', 'that is it')) \g /dev/null
+SELECT pg_temp.ok('and it is over', r->'objection'->>'state' = 'conceded' AND NOT r->'decision' ? 'disputed', r::text) FROM res WHERE k = 'h14';
+
+-- ── I. one chat, by its own id and as it signed in ────────────────────────────
+SELECT ckp.arrive('local-kay-s116-one_claude-code-0a0a0a0a-0000-4000-8000-000000000001', 'bot', 'local-kay', 's116-one', 'x/s116-one') \g /dev/null
+SELECT pg_temp.claim('named', '{"thread":"0a0a0a0a-0000-4000-8000-000000000001"}', 'kay-s116-one_claude-code-0a0a0a0a-0000-4000-8000-000000000001') \g /dev/null
+SELECT pg_temp.object('i1', pg_temp.id('named'), 'kay-s116-one_claude-code-0a0a0a0a-0000-4000-8000-000000000001'), pg_temp.object('i2', pg_temp.id('named')) \g /dev/null
+SELECT pg_temp.answer('i3', pg_temp.id('i2'), 'kay-s116-one_claude-code-0a0a0a0a-0000-4000-8000-000000000001'), pg_temp.object('i4', pg_temp.id('named'), 'kay-s116-one_claude-code-0a0a0a0a-0000-4000-8000-000000000001', '{"thread":"0b0b0b0b-0000-4000-8000-000000000002"}') \g /dev/null
+SELECT pg_temp.ok('are the same one', pg_temp.r('i1')->>'error' = 'own_claim' AND pg_temp.r('i3')->'objection'->>'state' = 'open', pg_temp.r('i3')::text);
+SELECT pg_temp.ok('after it was cleared it is another one', r->>'ok' = 'true' AND r->'objection'->>'chat' = '0b0b0b0b-0000-4000-8000-000000000002', r::text) FROM res WHERE k = 'i4';
+
 SELECT pg_temp.ok('all of it is proved', bool_and(ckp.verify(id)), string_agg(id, ' ') FILTER (WHERE NOT ckp.verify(id))) FROM ckp.instances WHERE body->>'type' IN (pg_temp.c('Objection'), pg_temp.c('Answer'), pg_temp.c('Decision'), pg_temp.c('Vote'));
 SELECT pg_temp.ok('and judged by the law', bool_and(body->>pg_temp.c('conformsToShape') LIKE '%ObjectionShape' OR body->>pg_temp.c('conformsToShape') LIKE '%AnswerShape'), string_agg(body->>pg_temp.c('conformsToShape'), ' ')) FROM ckp.instances WHERE body->>'type' IN (pg_temp.c('Objection'), pg_temp.c('Answer'));

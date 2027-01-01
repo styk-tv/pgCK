@@ -73,6 +73,7 @@ BEGIN
   FOR v IN SELECT * FROM (VALUES
     ('adoption.check',    '{}'::jsonb),
     ('affordances',       '{}'),
+    ('chat.recall',       '{}'),
     ('concept.match',     '{"term":"Decision"}'),
     ('decision.in_force', '{}'),
     ('decision.recall',   '{"topic":"wood"}'),
