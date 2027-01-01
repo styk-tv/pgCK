@@ -2,8 +2,10 @@
 //
 //   node check.mjs <key folder>      (tools/test-door.sh runs this)
 //   DOOR=127.0.0.1:8787 node check.mjs <key folder> --no-realm      a door without a realm
+//   DOOR_DB=pgck-door-db node check.mjs <key folder>                also stops and crashes this database container
 //
 // Kernel names carry a random part, so it can be run again on the same door.
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -520,8 +522,12 @@ await check('a graph of the code is loaded in parts, and a question about it hol
     ['SELECT ?s WHERE { SERVICE <http://nats:8222/> { ?s ?p ?o } }', 'unsupported_question', 'SERVICE'], [`INSERT DATA { GRAPH <${g}> { <urn:a> <urn:b> <urn:c> } }`, 'not_a_question'],
     ['SELECT ?s WHERE {', 'not_a_question'], [`SELECT ?s WHERE { GRAPH <${g}> { ?s ?p ?o FILTER(${'('.repeat(9000)}1) } }`, 'unsupported_question', 'too many levels']]) {
     const r = await ask(b, kb, q);
-    must(r.ok === false && r.refused && r.error === error && r.found === found && r.hint && r.sqlstate === '22023', r);
+    must(r.ok === false && r.refused && r.error === error && r.code === error && r.found === found && r.hint && r.sqlstate === '22023', r);
   }
+  const far = await ask(b, kb, `SELECT ?x WHERE { GRAPH <${g}> { <urn:f:1500> <urn:calls>+ ?x } }`);
+  must(far.ok && far.rows.length === 500 && far.more === false, [far.rows?.length, far.more, far.error]);
+  const tooFar = await ask(b, kb, `SELECT ?x WHERE { GRAPH <${g}> { <urn:f:1> <urn:calls>+ ?x } }`);
+  must(tooFar.error === 'question_too_large' && tooFar.code === tooFar.error && !tooFar.rows, tooFar);
   // deep, and still allowed: what reads it after that has to bear it too
   const deep = await ask(b, kb, `SELECT ?s WHERE { ${'{'.repeat(90)} GRAPH <${g}> { ?s <urn:calls> <urn:f:7> FILTER(${'1+'.repeat(60)}1 > 0) } ${'}'.repeat(90)} }`);
   must(deep.ok && deep.rows?.length === 1 || deep.error === 'code_failed', deep);
@@ -532,7 +538,7 @@ await check('a graph of the code is loaded in parts, and a question about it hol
   await sleep(500);
   const [behind, read, write] = [took(ask(b, kb, `ASK { GRAPH <${g}> { ?s ?p ?o } }`)), took(a2.call(ka, 'decision.in_force')), took(b.call(kb, 'decision.record', { topic: 'x', decision: 'd', reason: 'r' }))];
   const [l, w, r, d] = await Promise.all([long, behind, read, write]);
-  must(l.r.error === 'took_too_long' && l.ms > 9_500 && l.ms < 11_500, l);
+  must(l.r.error === 'took_too_long' && l.r.code === 'took_too_long' && l.ms > 9_500 && l.ms < 11_500, l);
   must((w.r.answer === true || w.r.error === 'door_busy') && w.ms < 12_500, w);
   must(r.r.ok && d.r.ok && r.ms < 4_000 && d.ms < 6_000, [r.ms, d.ms]);
   console.log(`        a question of 10 s ended after ${l.ms} ms; meanwhile a read came after ${r.ms - 500} ms and a write after ${d.ms - 500} ms`);
@@ -611,6 +617,38 @@ await check('the broker ends a connection when its token expires', async () => {
   const end = await Promise.race([c.gone.then(() => 'closed'), sleep(8000).then(() => 'still open after 8 s')]);
   must(end === 'closed', end);
 });
+if (process.env.DOOR_DB) {
+  const db = (...a) => execFileSync('docker', ['exec', process.env.DOOR_DB, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const sql = (q) => db('psql', '-U', 'pgck', '-d', 'pgck', '-qtAc', q);
+  const WORKERS = `FROM pg_stat_activity WHERE backend_type IN ('pgck-bridge', 'pgck-code')`;
+  const back = async (was) => {
+    for (let i = 0; i < 60; i++) {
+      await sleep(500);
+      let pids = [];
+      try { pids = sql(`SELECT pid ${WORKERS}`).split('\n').filter(Boolean); } catch { continue; }
+      if (pids.length !== 2 || pids.some((p) => was.includes(p))) continue;
+      const k = `back-${crypto.randomBytes(3).toString('hex')}`;   // a login, a new kernel, and both workers answer
+      try {
+        const c = await connect(bot(ann, k, 'one', `check/${k}`));
+        for (let j = 0; j < 20 && (await c.call(k, 'code.graphs')).error === 'code_away'; j++) await sleep(500);
+        return await c.call(k, 'code.graphs');
+      } catch { /* not yet */ }
+    }
+    throw new Error('not both workers came back');
+  };
+  for (const [name, stop] of [
+    ['both workers come back after they were asked to stop', () => sql(`SELECT count(pg_terminate_backend(pid)) ${WORKERS}`)],
+    ['both workers come back after a crash of the server', () => db('sh', '-c', `kill -SEGV ${sql(`SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'`)}`)]]) {
+    await check(name, async () => {
+      const was = sql(`SELECT pid ${WORKERS}`).split('\n');
+      must(was.length === 2, was);
+      stop();
+      const t = Date.now(), r = await back(was);
+      must(r.ok && Array.isArray(r.graphs), r);
+      console.log(`        answered again after ${((Date.now() - t) / 1000).toFixed(1)} s`);
+    });
+  }
+}
 
 for (const c of open) c.close();
 console.log(failed ? `door: ${failed} of ${passed + failed} checks FAILED` : `door: PASS (${passed} checks)`);

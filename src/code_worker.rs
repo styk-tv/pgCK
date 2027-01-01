@@ -277,8 +277,7 @@ fn not_asked(why: Refusal) -> Value {
 }
 
 fn refusal(error: &str, sqlstate: &str, hint: &str, more: Value) -> Value {
-    let mut r =
-        json!({"ok": false, "refused": true, "error": error, "sqlstate": sqlstate, "hint": hint});
+    let mut r = json!({"ok": false, "refused": true, "error": error, "code": error, "sqlstate": sqlstate, "hint": hint});
     if let (Some(r), Value::Object(more)) = (r.as_object_mut(), more) {
         r.extend(more);
     }
@@ -295,7 +294,7 @@ fn busy() -> Value {
 }
 
 fn failed(told: &str) -> Value {
-    json!({"ok": false, "error": "code_failed", "hint": told})
+    json!({"ok": false, "error": "code_failed", "code": "code_failed", "hint": told})
 }
 
 /// Every reply of the door carries what the caller called its request.
@@ -412,8 +411,8 @@ mod tests {
     fn a_refused_question_says_what_is_in_the_way() {
         let r = not_asked(Refusal::Unsupported("FROM"));
         assert_eq!(
-            (&r["found"], &r["sqlstate"]),
-            (&json!("FROM"), &json!("22023"))
+            (&r["found"], &r["sqlstate"], &r["code"]),
+            (&json!("FROM"), &json!("22023"), &r["error"])
         );
         assert!(r["hint"]
             .as_str()

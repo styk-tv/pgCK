@@ -77,6 +77,8 @@ CREATE TEMP TABLE res (k text PRIMARY KEY, r jsonb);
 CREATE FUNCTION pg_temp.want(p_what text, p_k text, p_cond text) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE v boolean; v_r jsonb; BEGIN
   SELECT r INTO v_r FROM res WHERE k = p_k; EXECUTE 'SELECT '||p_cond INTO v USING v_r;
+  -- as in every refusal of the door
+  IF v_r->>'ok' = 'false' AND v_r->>'code' IS DISTINCT FROM v_r->>'error' THEN RAISE EXCEPTION 's123 FAIL (%, no code): %', p_what, v_r; END IF;
   IF v IS TRUE THEN RAISE NOTICE 's123 PASS (%)', p_what; ELSE RAISE EXCEPTION 's123 FAIL (%): %', p_what, v_r; END IF; END $$;
 -- each in a transaction of its own, as the worker does it
 CREATE PROCEDURE pg_temp.act(p_k text, p_ws text, p_verb text, p_call jsonb DEFAULT '{}', p_kind text DEFAULT NULL) LANGUAGE plpgsql AS $$
@@ -144,6 +146,13 @@ SELECT pg_temp.want('B15 a question changes nothing, whatever it is', 'q7', $$$1
 SELECT pg_temp.want('B16 it runs as somebody who may only read', 'q7', $$(SELECT pg_get_userbyid(p.proowner) = 'ck_code_reader' AND p.prosecdef FROM pg_proc p WHERE p.oid = 'code.ask(text,int)'::regprocedure)
   AND NOT (SELECT rolsuper OR rolcanlogin OR rolcreaterole FROM pg_roles WHERE rolname = 'ck_code_reader') AND NOT has_table_privilege('ck_code_reader', 'pgrdf._pgrdf_quads', 'INSERT, UPDATE, DELETE, TRUNCATE')
   AND NOT has_schema_privilege('ck_code_reader', 'pgrdf', 'CREATE')$$);
+-- pgRDF follows 64 steps and then only warns, which nobody sees here
+CALL pg_temp.act('q10', 'one', 'code.query', '{"query":"SELECT ?x WHERE { GRAPH <https://x.org/one> { <urn:f:1> <urn:calls>+ ?x } }"}');
+SELECT pg_temp.want('B16a a long chain is followed to its end', 'q10', $$$1->'more' = 'false' AND jsonb_array_length($1->'rows') = 200$$);
+CALL pg_temp.act('l15', 'one', 'code.load', pg_temp.part('long', 1, 1100));
+CALL pg_temp.act('q11', 'one', 'code.query', '{"query":"SELECT ?x WHERE { GRAPH <https://x.org/long> { <urn:f:1> <urn:calls>+ ?x } }"}');
+SELECT pg_temp.want('B16b or refused where the engine does not reach it', 'q11', $$$1 @> '{"ok":false,"refused":true,"error":"question_too_large","sqlstate":"54000"}' AND NOT $1 ? 'rows'$$);
+CALL pg_temp.act('d3', 'one', 'code.drop', '{"graph":"https://x.org/long"}');
 -- what the time limit does. The worker sets it; here the session does.
 SET statement_timeout = 300;
 CALL pg_temp.act('t1', 'one', 'code.query', '{"query":"SELECT (count(*) AS ?n) WHERE { GRAPH <https://x.org/one> { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i . ?j ?k ?l } }"}');

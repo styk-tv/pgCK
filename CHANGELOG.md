@@ -68,6 +68,17 @@ All notable changes to `pgCK` are logged here.
 - Every workspace of the door can read all of them.
 - A second worker of pgCK answers these. A question of 10 seconds does not hold up what others ask the door meanwhile.
 
+**The door comes back by itself**
+
+- When any process of the database crashed, or the door's worker was asked to stop, PostgreSQL never started that worker again. The
+  page was still there and nobody answered until the database was restarted by hand. Now it is back within a few seconds.
+
+**A long chain is whole, or refused**
+
+- A path with `+` or `*` was followed over 64 steps and then cut, and the reply looked complete. `instance.reach`, the questions a
+  kernel registered and `code.query` now follow 1,024 steps, and what goes further is refused: `question_too_large`.
+- `instance.reach` looks only at the graphs in which the chain begins. Before, it walked through every chain in every graph.
+
 **The client in the door file**
 
 - `compose/door.yml` fetches CK.Lib.Js 1.8.0.

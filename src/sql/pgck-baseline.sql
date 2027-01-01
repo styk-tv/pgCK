@@ -8735,6 +8735,7 @@ INSERT INTO ckp.refusal_registry (code, sqlstate, teaches) VALUES
   ('not_complete',               '55000', 'the code graph has another number of statements than `done` says. The reply has both'),
   ('invalid_line',               '22023', 'a code graph is loaded as N-Triples in whole lines, without nodes that have no name. The reply''s `line` is the first that is not'),
   ('word_has_two_numbers',       'XX001', 'the database for code graphs is damaged, so nothing is loaded into it. Make it anew and load the graphs again'),
+  ('question_too_large',         '54000', 'this question goes further than the engine follows: a chain of 1024 steps, or a million pairs on one path. Nothing is shown, because a part of it would look like all of it. Name the graph and where the path begins or ends, or ask for fewer steps at a time'),
   ('took_too_long',              '57014', 'what concerns code graphs ends after 10 seconds, with the waiting. Nothing was changed'),
   ('invalid_design',             '22023', 'the design file of a wave is a place and a checksum, never the text. The reply''s `hint` says how'),
   ('not_your_seat',              '42501', 'a seat is given up by its own workspace, and an invitation is also taken back by the workspace that gave it'),
@@ -13793,11 +13794,15 @@ END;
 $function$
 ;
 
+-- 0.6.6: pgRDF cuts a path after path_max_depth steps and only warns, and a warning reaches nobody who asks through
+-- the door. So it goes as far as it can, and what is longer is refused.
 CREATE OR REPLACE FUNCTION ckp.reach(p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET pgrdf.path_max_depth TO '1024'
+ SET pgrdf.on_path_truncation TO 'error'
 AS $function$
 DECLARE
   v_from     text := p_payload->>'from';
@@ -13837,9 +13842,16 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'undeclared_predicate', 'sqlstate', '42704', 'via', v_via);
   END IF;
   -- bounded transitive traversal over the materialized link quads — `+` engine-capped.
-  SELECT jsonb_agg(DISTINCT j->>'r') INTO v_reached
-  FROM pgrdf.sparql(format('SELECT ?g ?r WHERE { GRAPH ?g { <%s> <%s>+ ?r } }', v_from_iri, v_via)) j
-  WHERE j->>'g' LIKE 'urn:ckp:%';   -- 0.6.6: and links nothing here
+  -- First the graphs where it begins: with GRAPH ?g on the path itself, pgRDF walks from every node of every graph, and a
+  -- chain that has nothing to do with this one would make it too large. A graph from outside links nothing here.
+  BEGIN
+    SELECT jsonb_agg(DISTINCT w.j->>'r') INTO v_reached
+    FROM (SELECT DISTINCT b.j->>'g' AS g FROM pgrdf.sparql(format('SELECT ?g WHERE { GRAPH ?g { <%s> <%s> ?o } }', v_from_iri, v_via)) b(j)
+           WHERE b.j->>'g' ~ '^urn:ckp:[^<>"{}|^`\\[:space:]]+$' OFFSET 0) a
+    CROSS JOIN LATERAL pgrdf.sparql(format('SELECT ?r WHERE { GRAPH <%s> { <%s> <%s>+ ?r } }', a.g, v_from_iri, v_via)) w(j);
+  EXCEPTION WHEN program_limit_exceeded THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'question_too_large', 'sqlstate', '54000', 'from', v_from, 'via', v_via);
+  END;
   RETURN jsonb_build_object('ok', true, 'from', v_from, 'resolved', v_from_iri, 'via', v_via,
                             'max_depth', v_max, 'reached', COALESCE(v_reached, '[]'::jsonb))
          || ckp._read_verdict(COALESCE(jsonb_array_length(v_reached), 0));
@@ -14907,11 +14919,14 @@ END;
 $function$
 ;
 
+-- The two settings: see ckp.reach.
 CREATE OR REPLACE FUNCTION ckp.run_query_affordance(p_verb text, p_payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'ckp', 'public', 'pg_temp'
+ SET pgrdf.path_max_depth TO '1024'
+ SET pgrdf.on_path_truncation TO 'error'
 AS $function$
 DECLARE
   -- The plan is keyed by (kernel, verb, epoch). Reading it under a hard-coded
@@ -14964,7 +14979,9 @@ BEGIN
   RETURN jsonb_build_object('ok', true, 'verb', p_verb,
                             'count', COALESCE(jsonb_array_length(v_rows), 0),
                             'rows', COALESCE(v_rows, '[]'::jsonb));
-EXCEPTION WHEN OTHERS THEN
+EXCEPTION WHEN program_limit_exceeded THEN
+  RETURN jsonb_build_object('ok', false, 'error', 'question_too_large', 'sqlstate', '54000', 'verb', p_verb);
+WHEN OTHERS THEN
   RETURN jsonb_build_object('ok', false, 'error', SQLERRM, 'sqlstate', SQLSTATE);
 END;
 $function$

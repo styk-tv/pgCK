@@ -129,6 +129,7 @@ SUITE=(
   s121_a_foreign_graph_says_nothing.sql
   s122_a_wave_notes_its_code_graphs.sql
   s123_code_graphs_beside_the_door.sql
+  s124_a_long_chain_is_whole.sql
   s115_only_the_rules_about_it.sql
 )
 

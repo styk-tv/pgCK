@@ -27,7 +27,7 @@ CREATE OR REPLACE FUNCTION code.refused(p_error text, p_sqlstate text, p_hint te
  RETURNS jsonb
  LANGUAGE sql
  IMMUTABLE
-AS $$ SELECT jsonb_build_object('ok', false, 'refused', true, 'error', p_error, 'sqlstate', p_sqlstate, 'hint', p_hint) || p_more $$;
+AS $$ SELECT jsonb_build_object('ok', false, 'refused', true, 'error', p_error, 'code', p_error, 'sqlstate', p_sqlstate, 'hint', p_hint) || p_more $$;
 
 CREATE OR REPLACE FUNCTION code.shown(g code.graphs)
  RETURNS jsonb
@@ -94,11 +94,15 @@ END;
 $$;
 
 -- As the role that only reads. Rows end at p_limit or at 900 kB, what one message may have, and `more` says so.
+-- pgRDF cuts a path after path_max_depth steps and only warns, which nobody would see: it goes as far as it can,
+-- and what is longer is an error.
 CREATE OR REPLACE FUNCTION code.ask(p_query text, p_limit int)
  RETURNS jsonb
  LANGUAGE sql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'pg_temp'
+ SET pgrdf.path_max_depth TO '1024'
+ SET pgrdf.on_path_truncation TO 'error'
 AS $$
   WITH r AS MATERIALIZED (SELECT x.j, x.n FROM pgrdf.sparql(p_query) WITH ORDINALITY x(j, n) LIMIT p_limit + 1),
        s AS MATERIALIZED (SELECT r.j, r.n, r.n <= p_limit AND sum(octet_length(r.j::text) + 2) OVER (ORDER BY r.n) <= 900000 AS fits FROM r)
@@ -143,9 +147,11 @@ BEGIN
 EXCEPTION WHEN query_canceled OR OTHERS THEN
   -- words first seen in a load that was undone stay in the engine's cache, with numbers that no longer exist
   IF p_verb = 'code.load' THEN PERFORM pgrdf.shmem_reset(); END IF;
-  RETURN jsonb_build_object('req', p_call->'req') || CASE SQLSTATE
-    WHEN 'CK067' THEN SQLERRM::jsonb
-    WHEN '57014' THEN code.refused('took_too_long', '57014', CASE p_verb WHEN 'code.query' THEN 'it did not finish in time, with the waiting for others. Ask for less: fewer patterns, or a pattern that names more'
+  RETURN jsonb_build_object('req', p_call->'req') || CASE
+    WHEN SQLSTATE = 'CK067' THEN SQLERRM::jsonb
+    WHEN SQLSTATE = '54000' AND p_verb = 'code.query' THEN code.refused('question_too_large', '54000', 'this question goes further than the engine follows, and a part of the answer would look like all of it. '
+      'A path with + or * has at most 1024 steps and a million pairs: name its graph and where it begins or ends, or ask for fewer steps at a time. With GRAPH ?g it begins everywhere. The engine says: '||SQLERRM)
+    WHEN SQLSTATE = '57014' THEN code.refused('took_too_long', '57014', CASE p_verb WHEN 'code.query' THEN 'it did not finish in time, with the waiting for others. Ask for less: fewer patterns, or a pattern that names more'
                                                                          ELSE 'it did not finish in time, and nothing was changed. Send it again' END)
     ELSE code.refused('code_failed', SQLSTATE, SQLERRM) END;
 END;

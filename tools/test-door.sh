@@ -35,5 +35,5 @@ stack up -d --wait --quiet-pull >"$DOOR_STATE/up.log" 2>&1 || {
   tail -5 "$DOOR_STATE/up.log"
   for c in setup law db; do docker logs --tail 10 "pgck-door-$c" 2>&1 | grep -v '://'; done
   echo "door FAIL: it did not start" >&2; exit 1; }
-node tests/door/check.mjs "$DOOR_STATE" || { docker logs --tail 40 pgck-door-db 2>&1 | grep -i pgck | grep -v '://'; exit 1; }
+DOOR_DB=pgck-door-db node tests/door/check.mjs "$DOOR_STATE" || { docker logs --tail 40 pgck-door-db 2>&1 | grep -i pgck | grep -v '://'; exit 1; }
 [ "$mode" != up ] || echo "door: running on http://127.0.0.1:$PGCK_PORT — 'just test-door down' removes it"

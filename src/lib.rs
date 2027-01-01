@@ -577,11 +577,13 @@ pub extern "C-unwind" fn _PG_init() {
         .set_library("pgck")
         .enable_spi_access()
         .set_start_time(BgWorkerStartTime::RecoveryFinished)
+        // without it PostgreSQL forgets the worker when any process crashes, and nobody answers any more
+        .set_restart_time(Some(Duration::from_secs(5)))
         .load();
 }
 
 /// Background worker entrypoint. It parks on the latch, starts the embedded
-/// NATS Core listener once, and exits cleanly on SIGTERM. Later stages add the
+/// NATS Core listener once, and ends on SIGTERM. Later stages add the
 /// governed SPI dispatch bridge (see `bgworker`).
 #[no_mangle]
 #[pg_guard]
@@ -606,6 +608,14 @@ pub extern "C-unwind" fn pgck_bridge_main(_arg: pg_sys::Datum) {
         bgworker::tick();
     }
     log!("pgck: bridge worker exiting");
+    exit_to_return();
+}
+
+/// A worker that was asked to stop ends with 1, as those of PostgreSQL do: then it is started again
+/// while the server runs. One that ends with 0 is done for good.
+fn exit_to_return() {
+    // SAFETY: the way any server process ends, on its own thread and outside a transaction.
+    unsafe { pg_sys::proc_exit(1) }
 }
 
 /// The worker of the database for code graphs (see `code_worker`).
@@ -624,6 +634,7 @@ pub extern "C-unwind" fn pgck_code_main(_arg: pg_sys::Datum) {
         code_worker::tick();
     }
     log!("pgck: code worker exiting");
+    exit_to_return();
 }
 
 /// Extension version. The minimal real thing a PG client can call:
