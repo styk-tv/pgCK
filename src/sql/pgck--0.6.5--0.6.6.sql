@@ -18,6 +18,7 @@ DROP FUNCTION IF EXISTS ckp._seats(text, text);
 
 
 ALTER TABLE ckp.ledger ADD COLUMN IF NOT EXISTS stands numeric;
+ALTER TABLE ckp.orbit_job ADD COLUMN IF NOT EXISTS seen text;
 INSERT INTO ckp.config(k,v) VALUES ('door_id', gen_random_uuid()::text) ON CONFLICT (k) DO NOTHING;
 
 INSERT INTO ckp.affordance_registry (kernel, verb, in_topic, plane) VALUES
@@ -271,6 +272,82 @@ AS $function$
    WHERE i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Proposal'
      AND substring(i.body->>'https://conceptkernel.org/ontology/v3.11/core#about' from '^urn:ckp:([a-z0-9-]+)/') = p_project
      AND (p_state = 'all' OR i.body->>'https://conceptkernel.org/ontology/v3.11/core#proposalState' = p_state)
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp._orbit_mark(p_kernel text)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT concat_ws(':', (SELECT e.epoch FROM ckp.kernel_epoch e WHERE e.kernel = p_kernel), count(*), ckp._micros(max(x.ts_updated)))
+    FROM (SELECT i.ts_updated FROM ckp.instances i
+           WHERE i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Signal'
+             AND i.body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' = 'urn:ckp:'||p_kernel||'/kernel/ck'
+          UNION ALL
+          SELECT i.ts_updated FROM ckp.instances i WHERE i.body->>'@id' = 'urn:ckp:'||p_kernel||'/kernel') x;
+$function$
+;
+
+CREATE OR REPLACE FUNCTION ckp.orbit_drain(p_max integer DEFAULT 4)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  r record; v_res jsonb; v_done int := 0; v_failed int := 0; v_report jsonb := '[]'::jsonb; v_mark text;
+BEGIN
+  -- 0.4.109 (C-11) — BOUNDED, ATTEMPT-COUNTED, FAIR. At most p_max jobs per
+  -- drain and AT MOST ONE PER KERNEL — round-robin, so the wait scales with
+  -- how many kernels are busy, never with how much the busiest one queued
+  -- (SUBSTRATE-SCOPE §4.2). A failing job counts its attempts and at five is
+  -- parked as 'failed' with its last error — re-selected-forever presents as
+  -- THE LOOP WORKING (0.4.80), and a parked job is visible where a spinning
+  -- one is not. The work itself is the DRAFT-only score tick: even executed,
+  -- a crossing seals no vote and applies nothing.
+  FOR r IN
+    SELECT DISTINCT ON (kernel) id, kernel, crossing_at, attempt_count
+      FROM ckp.orbit_job
+     WHERE state = 'queued'
+     ORDER BY kernel, crossing_at
+     LIMIT GREATEST(p_max, 1)
+  LOOP
+    BEGIN
+      PERFORM 1 FROM ckp.orbit_job WHERE id = r.id FOR UPDATE SKIP LOCKED;
+      IF NOT FOUND THEN CONTINUE; END IF;
+      PERFORM ckp._store_first();
+      -- 0.6.6: nothing new since the last crossing, so nothing is computed and nothing recorded. The job itself
+      -- shows that the schedule runs. One kernel without a single signal had written a Run every minute.
+      v_mark := ckp._orbit_mark(r.kernel);
+      IF v_mark = (SELECT j.seen FROM ckp.orbit_job j WHERE j.kernel = r.kernel AND j.state = 'done' AND j.seen IS NOT NULL ORDER BY j.crossing_at DESC LIMIT 1) THEN
+        UPDATE ckp.orbit_job SET state='done', done_at=now(), attempt_count=attempt_count+1, seen=v_mark WHERE id = r.id;
+        v_done := v_done + 1;
+        v_report := v_report || jsonb_build_object('kernel', r.kernel, 'job', r.id, 'state', 'done', 'nothingNew', true);
+        CONTINUE;
+      END IF;
+      v_res := ckp.score_tick(r.kernel);
+      IF (v_res->>'ok')::boolean IS TRUE THEN
+        UPDATE ckp.orbit_job SET state='done', done_at=now(), attempt_count=attempt_count+1, seen=v_mark WHERE id = r.id;
+        v_done := v_done + 1;
+        v_report := v_report || jsonb_build_object('kernel', r.kernel, 'job', r.id, 'state', 'done',
+                                                   'drafted', v_res->'drafted');
+      ELSE
+        RAISE EXCEPTION '%', COALESCE(v_res->>'error','score_tick refused');
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      UPDATE ckp.orbit_job
+         SET attempt_count = attempt_count + 1,
+             last_error = SQLERRM,
+             state = CASE WHEN attempt_count + 1 >= 5 THEN 'failed' ELSE 'queued' END
+       WHERE id = r.id;
+      v_failed := v_failed + 1;
+      v_report := v_report || jsonb_build_object('kernel', r.kernel, 'job', r.id, 'state', 'attempt_failed', 'error', SQLERRM);
+    END;
+  END LOOP;
+  RETURN jsonb_build_object('ok', true, 'done', v_done, 'failed', v_failed, 'report', v_report);
+END;
 $function$
 ;
 

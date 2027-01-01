@@ -177,6 +177,8 @@ CREATE TABLE IF NOT EXISTS ckp.orbit_job (
   done_at       timestamptz,
   UNIQUE (kernel, crossing_at)
 );
+-- 0.6.6 — what there was to compute from at this crossing, so that the next one knows whether anything is new
+ALTER TABLE ckp.orbit_job ADD COLUMN IF NOT EXISTS seen text;
 
 CREATE TABLE IF NOT EXISTS ckp.kernel_epoch (
   kernel text NOT NULL,
@@ -7580,6 +7582,23 @@ END;
 $function$
 ;
 
+-- 0.6.6 — what a score is computed from: the signals of the kernel, its own record with the weights, its epoch.
+-- While this stays the same, computing again gives the same scores.
+CREATE OR REPLACE FUNCTION ckp._orbit_mark(p_kernel text)
+ RETURNS text
+ LANGUAGE sql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'ckp', 'public', 'pg_temp'
+AS $function$
+  SELECT concat_ws(':', (SELECT e.epoch FROM ckp.kernel_epoch e WHERE e.kernel = p_kernel), count(*), ckp._micros(max(x.ts_updated)))
+    FROM (SELECT i.ts_updated FROM ckp.instances i
+           WHERE i.body->>'type' = 'https://conceptkernel.org/ontology/v3.11/core#Signal'
+             AND i.body->>'https://conceptkernel.org/ontology/v3.11/core#producedBy' = 'urn:ckp:'||p_kernel||'/kernel/ck'
+          UNION ALL
+          SELECT i.ts_updated FROM ckp.instances i WHERE i.body->>'@id' = 'urn:ckp:'||p_kernel||'/kernel') x;
+$function$
+;
+
 CREATE OR REPLACE FUNCTION ckp.orbit_drain(p_max integer DEFAULT 4)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -7587,7 +7606,7 @@ CREATE OR REPLACE FUNCTION ckp.orbit_drain(p_max integer DEFAULT 4)
  SET search_path TO 'ckp', 'public', 'pg_temp'
 AS $function$
 DECLARE
-  r record; v_res jsonb; v_done int := 0; v_failed int := 0; v_report jsonb := '[]'::jsonb;
+  r record; v_res jsonb; v_done int := 0; v_failed int := 0; v_report jsonb := '[]'::jsonb; v_mark text;
 BEGIN
   -- 0.4.109 (C-11) — BOUNDED, ATTEMPT-COUNTED, FAIR. At most p_max jobs per
   -- drain and AT MOST ONE PER KERNEL — round-robin, so the wait scales with
@@ -7608,9 +7627,18 @@ BEGIN
       PERFORM 1 FROM ckp.orbit_job WHERE id = r.id FOR UPDATE SKIP LOCKED;
       IF NOT FOUND THEN CONTINUE; END IF;
       PERFORM ckp._store_first();
+      -- 0.6.6: nothing new since the last crossing, so nothing is computed and nothing recorded. The job itself
+      -- shows that the schedule runs. One kernel without a single signal had written a Run every minute.
+      v_mark := ckp._orbit_mark(r.kernel);
+      IF v_mark = (SELECT j.seen FROM ckp.orbit_job j WHERE j.kernel = r.kernel AND j.state = 'done' AND j.seen IS NOT NULL ORDER BY j.crossing_at DESC LIMIT 1) THEN
+        UPDATE ckp.orbit_job SET state='done', done_at=now(), attempt_count=attempt_count+1, seen=v_mark WHERE id = r.id;
+        v_done := v_done + 1;
+        v_report := v_report || jsonb_build_object('kernel', r.kernel, 'job', r.id, 'state', 'done', 'nothingNew', true);
+        CONTINUE;
+      END IF;
       v_res := ckp.score_tick(r.kernel);
       IF (v_res->>'ok')::boolean IS TRUE THEN
-        UPDATE ckp.orbit_job SET state='done', done_at=now(), attempt_count=attempt_count+1 WHERE id = r.id;
+        UPDATE ckp.orbit_job SET state='done', done_at=now(), attempt_count=attempt_count+1, seen=v_mark WHERE id = r.id;
         v_done := v_done + 1;
         v_report := v_report || jsonb_build_object('kernel', r.kernel, 'job', r.id, 'state', 'done',
                                                    'drafted', v_res->'drafted');

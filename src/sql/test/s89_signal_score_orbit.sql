@@ -79,6 +79,22 @@ BEGIN
     RAISE EXCEPTION 's89 (c) FAIL — the failing job did not park with its error (state %, attempts %)', g.state, g.attempt_count; END IF;
   RAISE NOTICE 's89 (c) PASS — one detection, fair drain, the failing job parked at % attempts with its error kept', g.attempt_count;
 
+  -- (d) 0.6.6: a crossing with nothing new is done and records nothing.
+  SELECT count(*) INTO n FROM ckp.instances WHERE body->>(C||'runOf') = 'urn:ckp:s89k/kernel/ck';
+  INSERT INTO ckp.orbit_job(kernel, crossing_at) VALUES ('s89k', now() + interval '1 second');
+  d := ckp.orbit_drain(4);
+  IF (SELECT count(*) FROM ckp.instances WHERE body->>(C||'runOf') = 'urn:ckp:s89k/kernel/ck') <> n
+     OR NOT d->'report' @> '[{"kernel":"s89k","state":"done","nothingNew":true}]'
+     OR EXISTS (SELECT 1 FROM ckp.orbit_job WHERE kernel='s89k' AND state <> 'done') THEN
+    RAISE EXCEPTION 's89 (d) FAIL — a crossing without anything new left a record, or was not done: %', d; END IF;
+  PERFORM ckp.seal('s89-s2', jsonb_build_object('type',C||'Signal','@id','ckp://Signal#s89-s2',
+    C||'about','urn:cand:s89-hot', C||'signalPolarity','dissent'));
+  INSERT INTO ckp.orbit_job(kernel, crossing_at) VALUES ('s89k', now() + interval '2 seconds');
+  d := ckp.orbit_drain(4);
+  IF (SELECT count(*) FROM ckp.instances WHERE body->>(C||'runOf') = 'urn:ckp:s89k/kernel/ck') <> n + 1 OR d->'report' @> '[{"nothingNew":true}]' THEN
+    RAISE EXCEPTION 's89 (d) FAIL — a new signal was not computed at the next crossing: %', d; END IF;
+  RAISE NOTICE 's89 (d) PASS — nothing new, nothing recorded; a new signal is computed at the next crossing';
+
   DELETE FROM ckp.orbit_job WHERE kernel LIKE 's89%';
   DELETE FROM ckp.instances WHERE body->>(C||'about') LIKE 'urn:cand:s89%' OR id LIKE 's89-%';
   PERFORM set_config('ckp.project',COALESCE(prev_proj,''),true);

@@ -50,6 +50,11 @@ All notable changes to `pgCK` are logged here.
 - It is a record of its own, `ckp:CodeGraph`, so a copy of the workspace has it and a file brings it back. The graph itself never
   goes through the door. It can be made again from the commit.
 
+**A schedule records only what is new**
+
+- A kernel with an orbit computed its scores at every crossing and recorded a Run each time, also when there was no new signal.
+  With a period of a minute that was 1,440 records a day that said nothing. Such a crossing is now ticked off without a record.
+
 **A graph from outside says nothing to the door**
 
 - A graph that is not one of pgCK's own (`urn:ckp:…`) could declare a command of a kernel, and `instance.reach` followed its links.
