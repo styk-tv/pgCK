@@ -3,7 +3,7 @@
 All notable changes to `pgCK` are logged here.
 
 
-## 0.6.5 — in progress
+## 0.6.5 — 2027-01-01
 
 **A claim says where it applies**
 
