@@ -241,7 +241,7 @@ mod tests {
     fn a_question_about_named_graphs_is_taken() {
         for text in [
             format!("SELECT ?s WHERE {{ {G} {{ ?s ?p ?o }} }}"),
-            format!("SELECT ?g (count(*) AS ?n) WHERE {{ GRAPH ?g {{ ?s a ?t }} }} GROUP BY ?g ORDER BY DESC(?n)"),
+            "SELECT ?g (count(*) AS ?n) WHERE { GRAPH ?g { ?s a ?t } } GROUP BY ?g ORDER BY DESC(?n)".to_string(),
             format!("SELECT ?s WHERE {{ {{ {G} {{ ?s <urn:a>/<urn:b>* ?o }} }} UNION {{ {G} {{ ?s <urn:c> 1 }} }} }}"),
             // the pattern in EXISTS is about the same graph, as SPARQL has it
             format!("SELECT ?s WHERE {{ {G} {{ ?s ?p ?o FILTER NOT EXISTS {{ ?s <urn:b> ?x }} }} }}"),
