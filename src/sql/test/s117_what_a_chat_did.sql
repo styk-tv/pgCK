@@ -31,7 +31,7 @@ CREATE FUNCTION pg_temp.did(p_k text) RETURNS text LANGUAGE sql AS $$
 
 SELECT ckp.arrive('local-kay', 'human', NULL, NULL, NULL), ckp.arrive('local-lou', 'human', NULL, NULL, NULL) \g /dev/null
 SELECT ckp.arrive('local-kay-s117-'||w||'_'||c, 'bot', 'local-kay', 's117-'||w, 'x/s117-'||w)
-  FROM (VALUES ('one','a'), ('one','b'), ('one','claude-code-0c0c0c0c-0000-4000-8000-000000000001'), ('two','c')) x(w, c) \g /dev/null
+  FROM (VALUES ('one','a'), ('one','b'), ('one','claude-code-0c0c0c0c-0000-4000-8000-000000000001'), ('two','c'), ('two','d')) x(w, c) \g /dev/null
 SELECT ckp.arrive('local-lou-s117-far_e', 'bot', 'local-lou', 's117-far', 'x/s117-far') \g /dev/null
 
 -- ── A. one chat ───────────────────────────────────────────────────────────────
@@ -59,8 +59,19 @@ SELECT pg_temp.ok('the client is the last one it came with', r->'chats'->0->>'cl
 SELECT pg_temp.ok('a vote is sealed with its chat', body @> jsonb_build_object(pg_temp.c('threadId'), 'a', pg_temp.c('threadName'), 'Alpha', pg_temp.c('threadTool'), 'claude-code', pg_temp.c('client'), 'try 2') AND ckp.verify(id) AND body->>pg_temp.c('conformsToShape') LIKE '%VoteShape', body::text)
   FROM ckp.instances WHERE body->>'@id' = 'ckp://Vote#'||regexp_replace(pg_temp.r('v2')->>'vote', '^.*#', '');
 SELECT pg_temp.claim('mine-new', 'kay-s117-one_b', jsonb_build_object('topic', 'mine', 'replaces', pg_temp.id('mine'))), pg_temp.act('a3', 'kay-s117-one_b', 'chat.recall', '{"chat":"alpha"}'), pg_temp.act('a4', 'kay-s117-one_b', 'chat.recall', '{"chat":"a"}') \g /dev/null
+SELECT pg_temp.act('a5', 'kay-s117-one_b', 'chat.recall', '{"chat":"b"}') \g /dev/null
+SELECT pg_temp.ok('an objection stays with the text it was raised against, and says where it stands now', pg_temp.did('a5') LIKE 'mine:objected mine:wrote %' OR pg_temp.did('a5') LIKE 'mine:wrote mine:objected %', pg_temp.did('a5'));
+SELECT pg_temp.ok('which is nowhere when whoever raised it wrote the new one', r->'claims' @> jsonb_build_array(jsonb_build_object('id', pg_temp.id('mine'), 'state', 'replaced', 'did', jsonb_build_array(jsonb_build_object('what', 'objected', 'state', 'ended')))), r::text) FROM res WHERE k = 'a5';
 SELECT pg_temp.ok('another chat of the workspace asks for it, by its name or its id', r->>'ok' = 'true' AND pg_temp.did(k) = 'mine:wrote,answered shared:voted,voted theirs:objected', r::text) FROM res WHERE k IN ('a3', 'a4');
 SELECT pg_temp.ok('and learns what has taken over since', pg_temp.of('a3', 'mine') @> jsonb_build_object('state', 'replaced', 'replacedBy', pg_temp.id('mine-new'), 'id', pg_temp.id('mine')) AND NOT pg_temp.of('a3', 'mine') ? 'disputed', pg_temp.of('a3', 'mine')::text);
+
+SELECT pg_temp.claim('moved', 'kay-s117-two_c'), pg_temp.act('m1', 'kay-s117-two_d', 'decision.object', jsonb_build_object('about', pg_temp.id('moved'), 'reason', 'No', 'restsOn', '["test:s117"]'::jsonb)),
+       pg_temp.act('m2', 'kay-s117-two_c', 'decision.answer', jsonb_build_object('objection', pg_temp.id('m1'), 'reason', 'Yes', 'restsOn', '["test:s117"]'::jsonb)),
+       pg_temp.claim('moved-on', 'kay-s117-two_c', jsonb_build_object('topic', 'moved', 'replaces', pg_temp.id('moved'))), pg_temp.act('m3', 'kay-s117-two_d', 'chat.recall'), pg_temp.act('m4', 'kay-s117-two_c', 'chat.recall') \g /dev/null
+SELECT pg_temp.ok('with a new text it says which one it is held against now', jsonb_array_length(r->'claims') = 1 AND r->'claims'->0 @> jsonb_build_object('id', pg_temp.id('moved'), 'state', 'replaced', 'replacedBy', pg_temp.id('moved-on'))
+  AND r->'claims'->0->'did'->0 @> jsonb_build_object('what', 'objected', 'state', 'open', 'movedTo', pg_temp.id('moved-on')), r::text) FROM res WHERE k = 'm3';
+SELECT pg_temp.ok('and an answer stays with the text it was given for', r->'claims' @> jsonb_build_array(jsonb_build_object('id', pg_temp.id('moved'), 'did', jsonb_build_array(jsonb_build_object('what', 'wrote'), jsonb_build_object('what', 'answered'))))
+  AND (SELECT jsonb_array_length(x->'did') FROM jsonb_array_elements(r->'claims') x WHERE x->>'id' = pg_temp.id('moved-on')) = 1, r::text) FROM res WHERE k = 'm4';
 
 -- by the id of its client or as it signed in, and after it was cleared
 SELECT pg_temp.claim('first', 'kay-s117-one_claude-code-0c0c0c0c-0000-4000-8000-000000000001', '{"thread":"0c0c0c0c-0000-4000-8000-000000000001"}'),

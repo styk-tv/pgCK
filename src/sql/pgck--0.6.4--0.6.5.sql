@@ -1981,7 +1981,7 @@ BEGIN
         END IF;
       END IF;
       v_id := 'answer-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
-      PERFORM ckp._seal_own(v_id, jsonb_build_object('type', C||'Answer', '@id', 'ckp://Answer#'||v_id, C||'about', v_iri, C||'reason', v_reason, C||'restsOn', v_rests, C||'keeps', true) || ckp._sent_from(p_payload));
+      PERFORM ckp._seal_own(v_id, jsonb_build_object('type', C||'Answer', '@id', 'ckp://Answer#'||v_id, C||'about', v_iri, C||'raisedAbout', v_about, C||'reason', v_reason, C||'restsOn', v_rests, C||'keeps', true) || ckp._sent_from(p_payload));
       PERFORM ckp._move_record(v_iri, C||'Objection', jsonb_build_object(C||'objectionState', 'open', C||'round', v_round,
         C||'asks', CASE WHEN v_round = 2 THEN (SELECT jsonb_agg('urn:ckp:'||n.name||'/kernel' ORDER BY n.ord) FROM unnest(v_asks) WITH ORDINALITY n(name, ord)) END));
       -- those who answered hear it, the chat that made the claim, and the workspaces that are asked now
@@ -2031,7 +2031,7 @@ BEGIN
       'hint', 'this chat made the claim. When the objection is right, replace the claim with decision.record and `replaces`, or withdraw it with instance.retire');
   END IF;
   v_id := 'answer-'||(extract(epoch from clock_timestamp())*1e9)::bigint::text;
-  PERFORM ckp._seal_own(v_id, jsonb_build_object('type', C||'Answer', '@id', 'ckp://Answer#'||v_id, C||'about', v_iri, C||'reason', v_reason, C||'restsOn', v_rests)
+  PERFORM ckp._seal_own(v_id, jsonb_build_object('type', C||'Answer', '@id', 'ckp://Answer#'||v_id, C||'about', v_iri, C||'raisedAbout', v_about, C||'reason', v_reason, C||'restsOn', v_rests)
     || CASE WHEN v_agrees THEN jsonb_build_object(C||'agrees', true) ELSE '{}'::jsonb END || ckp._sent_from(p_payload));
   IF v_agrees THEN
     -- It ends nothing. The claim belongs to its workspace, which changes it or answers once more.
@@ -2248,9 +2248,8 @@ BEGIN
   RETURN (
     WITH act AS MATERIALIZED (
       SELECT i.id, i.body, i.ts_created, ckp._nth(i.id) AS nth, substring(i.body->>'type' from '#(.*)$') AS kind,
-             CASE i.body->>'type' WHEN C||'Decision' THEN i.body->>'@id'
-                                  WHEN C||'Answer' THEN (SELECT o.body->>(C||'about') FROM ckp.instances o WHERE o.body->>'@id' = i.body->>(C||'about') AND o.body->>'type' = C||'Objection')
-                                  ELSE i.body->>(C||'about') END AS about
+             -- each act stays with the text it was about, also when a new one has taken over
+             CASE i.body->>'type' WHEN C||'Decision' THEN i.body->>'@id' ELSE COALESCE(i.body->>(C||'raisedAbout'), i.body->>(C||'about')) END AS about
         FROM ckp.instances i
        WHERE i.body->>'type' = ANY (ARRAY[C||'Decision', C||'Vote', C||'Objection', C||'Answer']) AND ckp._record_kernel(i.body) = v_proj
          AND (v_chat IS NULL OR ckp._same_chat(ckp._chat_in(i.body), v_chat) OR i.body->>(C||'session') = v_chat)
@@ -2268,7 +2267,8 @@ BEGIN
                'reason',   CASE WHEN a.kind <> 'Decision' THEN a.body->>(C||'reason') END,
                'restsOn',  a.body->(C||'restsOn'),
                'objection', CASE a.kind WHEN 'Objection' THEN a.body->>'@id' WHEN 'Answer' THEN a.body->>(C||'about') END,
-               'state',    a.body->>(C||'objectionState'))) ORDER BY a.nth) AS acts
+               'state',    a.body->>(C||'objectionState'),
+               'movedTo',  CASE WHEN a.kind = 'Objection' AND a.body ? (C||'raisedAbout') THEN a.body->>(C||'about') END)) ORDER BY a.nth) AS acts
         FROM act a GROUP BY a.about),
     claim AS MATERIALIZED (
       SELECT d.*, i.id, i.body, i.body->>(C||'decisionState') AS state, ckp._record_kernel(i.body) AS kernel
@@ -2278,7 +2278,7 @@ BEGIN
        WHERE v_since IS NULL OR m.last > v_since
           OR EXISTS (SELECT 1 FROM ckp.ledger l WHERE l.instance_id = m.id AND l.seq > v_since)
           OR EXISTS (SELECT 1 FROM ckp.instances o JOIN ckp.ledger l ON l.instance_id = o.id AND l.seq > v_since
-                      WHERE o.body->>(C||'about') = m.about AND o.body->>'type' = C||'Objection')
+                      WHERE m.about IN (o.body->>(C||'about'), o.body->>(C||'raisedAbout')) AND o.body->>'type' = C||'Objection')
           OR EXISTS (SELECT 1 FROM ckp.instances o CROSS JOIN LATERAL ckp._answers(o.body->>'@id') w
                       WHERE o.body->>(C||'about') = m.about AND o.body->>'type' = C||'Objection' AND w.nth > v_since))
     SELECT jsonb_build_object('ok', true, 'kernel', v_proj, 'ledger', (SELECT max(l.seq) FROM ckp.ledger l),

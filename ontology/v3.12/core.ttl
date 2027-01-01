@@ -428,8 +428,8 @@ ckp:asks a owl:ObjectProperty ;
   rdfs:comment "A workspace that is to answer it, one value for each." .
 
 ckp:raisedAbout a owl:ObjectProperty ;
-  rdfs:domain ckp:Objection ; rdfs:range ckp:Decision ;
-  rdfs:comment "The text it was raised against, when a new one has taken over since." .
+  rdfs:range ckp:Decision ;
+  rdfs:comment "The text it was said about: of an objection when a new one has taken over since, of an answer always." .
 
 ckp:keeps a owl:DatatypeProperty ;
   rdfs:domain ckp:Answer ; rdfs:range xsd:boolean ;
@@ -1123,6 +1123,7 @@ ckp:AnswerShape a sh:NodeShape ;
   sh:property [ sh:path ckp:reason      ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:minLength 1 ] ;
   sh:property [ sh:path ckp:restsOn     ; sh:minCount 1 ; sh:maxCount 8 ; sh:datatype xsd:string ;
                 sh:pattern "^([a-z0-9-]+/)?(function|file|command|claim|commit|test):.+$" ] ;
+  sh:property [ sh:path ckp:raisedAbout ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
   sh:property [ sh:path ckp:keeps       ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
   sh:property [ sh:path ckp:agrees      ; sh:maxCount 1 ; sh:datatype xsd:boolean ] ;
   sh:property [ sh:path ckp:quote       ; sh:maxCount 0 ] ;

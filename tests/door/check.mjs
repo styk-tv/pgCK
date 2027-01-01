@@ -436,7 +436,7 @@ await check('another workspace finds that an objection is right, and a chat that
   const did = await two.call(ka, 'chat.recall', { chat: 'first', wave });
   must(did.chats[0]?.chat === 'one' && did.chats[0].waves[0].task === 'the queue' && did.claims.length === 2, did);
   const old = did.claims.find((x) => x.id === d.id);
-  must(old.state === 'replaced' && old.replacedBy === n.id && old.did.map((x) => x.what).join() === 'wrote,answered', old);
+  must(old.state === 'replaced' && old.replacedBy === n.id && old.did.map((x) => x.what).join() === 'wrote,answered', did);
   must(!(await two.call(ka, 'chat.recall', { chat: 'first', since: did.ledger })).claims.length, 'nothing was new');
 });
 await check('another workspace may not change a record, unless its type is shared', async () => {
